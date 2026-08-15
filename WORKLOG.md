@@ -65,7 +65,7 @@
 
 ## 当前状态
 
-- 板子 `/opt/douyin-spark/` 生产就绪：cron 00:00、窗口 23:30-00:30、自愈 rc=3 冷启动链完整、测试 17/17。
-- **2026-08-15 起本仓库是 git repo**（自愈前后自动 commit，改动有版本库兜底）；`health_check.py` 健康检查待部署到板子（含 `notify_cmd` 与 `15 1 * * *` cron）。
+- 板子 `/opt/douyin-spark/` **已于 2026-08-15 同步新版代码**（src/ 架构 + git 历史 + health_check + ruff 配置；cron 主任务 00:00 + 健康检查 01:15 双条就位）；板子真机 dry-run 通过（Python 3.11、7 人发现、state 幂等、内存 878/1483MB）。
+- 板子时区 Asia/Shanghai（北京时间口径，cron 00:00 北京命中窗口 23:30-00:30）；UTC 口径已废弃。
 - 本机 WSL 同款调试环境；agent 层（code-reviewer/architect）待重启 opencode 后试跑验证。
-- **时间口径已定**：全部按**北京时间**（板子 Asia/Shanghai 本地时）判定——窗口 23:30-00:30、state 日期、健康检查；cron 00:00 北京命中。UTC 口径已废弃（2026-08-15 反转）。
+- **留意项**：『韩维辰爱玩热拉』8/15 显示灰色 need（9 天）但 state 已记为今日发送，今晚会被跳过；若明日火花断更说明今晨发送未生效，需排查发送链路。
