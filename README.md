@@ -1,0 +1,85 @@
+# douyin-spark · 抖音自动续火花
+
+一个跑在 OrangePi Zero 3 上的无人值守脚本：每天自动给**有火花且需续**的抖音好友发一条"续火花"，维持火苗不断。
+
+> **免责声明**：本项目仅供个人学习与自动化实践使用。请遵守《抖音用户协议》，并谨慎控制发送频率。使用本脚本产生的任何账号异常、风控、封禁或其他后果，均由使用者自行承担，作者概不负责。
+
+## 工作原理
+
+1. **定时触发**：cron 每天 00:00 调用 `run_cron.sh` 启动 `spark.py`（脚本内部自带 ±5 分钟抖动），非窗口期直接退出。
+2. **窗口校验**：`send_window` 配置允许发送的起止时间（HH:MM），只有窗口内才继续。
+3. **登录态复用**：优先以 `runtime/storage.json` 中的 cookie/localStorage 恢复登录；若失效，`auto_login` 开启时读取 `.env` 中的账号密码自动重登，密码登录失败时记录退避时间，避免频繁触发风控。
+4. **自动发现好友**：扫描聊天列表，只处理「火花需续」(need) 的好友；已续火花(active) 的好友自动跳过。不再支持置顶分组或 config 指定好友列表。
+5. **固定发送"续火花"**：优先发送抖音内置"续火花"表情，表情发送失败时以文字"续火花"兜底。
+6. **幂等**：`runtime/state.json` 记录每天已发好友，同一天不重复发送。
+
+## 目录结构
+
+```
+douyin-spark/
+├── spark.py               # 主程序：窗口校验、自动发现、表情/文字发送、幂等
+├── spark_status.py        # 火花检测（3策略：CSS class / 文字特征 / 图标扫描）
+├── login.py               # 扫码/密码登录、登录态存取、自动重登、二维码截图
+├── self_heal.py           # 自愈：pi(轻量agent) + opencode zen 免费模型修代码
+├── logutil.py             # 日志（控制台 + 持久文件句柄，轮转友好）
+├── run_cron.sh            # cron 入口包装脚本（承载 shell 逻辑，规避 cron 对 % 的解析）
+├── test_self_heal.py      # self_heal.py 单测（unittest）
+├── config.example.json    # 配置模板，复制为 config.json 后修改
+├── requirements.txt       # 依赖：playwright
+├── logrotate.conf         # logrotate 配置模板（部署时手动复制到 /etc/logrotate.d/）
+├── runtime/               # 运行时生成物（gitignored）：spark.log / storage.json / state.json / heal_* / 二维码
+├── .pi/
+│   ├── maintainer.md      # pi 的无人值守修复 Agent 提示词
+│   └── models.json        # pi 自定义 provider（opencode zen，免费模型）
+├── docs/
+│   ├── deployment.md      # 部署到 OrangePi + cron + 内存优化
+│   ├── operations.md      # 配置说明 + 登录管理 + 运维/FAQ
+│   ├── self-heal.md       # 自愈机制详解
+│   └── decisions/         # 架构决策记录（ADR）
+├── README.md              # 本文档：快速开始 + 入口
+└── WORKLOG.md             # 项目工作日志（会话/事故/决策时间线）
+```
+
+## 本机快速开始（Linux x86）
+
+先在本机把链路跑通，再部署到板子。
+
+```bash
+cd douyin-spark
+
+# 0. 安装 pi 自愈引擎（需要 Node.js 18+；zen provider 已内置在 .pi/models.json）
+npm install -g --ignore-scripts @earendil-works/pi-coding-agent
+
+# 1. 创建虚拟环境并安装依赖
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+
+# 2. 安装 chromium（playwright 依赖）
+.venv/bin/playwright install chromium
+
+# 3. 生成配置文件
+cp config.example.json config.json   # 编辑配置（好友自动发现，无需填列表）
+
+# 4. 填写登录凭据（非必需，扫码登录可跳过）
+cp .env.example .env 2>/dev/null     # 存在则编辑；否则手动创建
+chmod 600 .env                       # 权限收紧，保护账号密码
+
+# 5. 扫码登录（有头模式，会弹浏览器窗口）
+.venv/bin/python login.py            # 手机抖音扫码 → 生成 runtime/storage.json
+
+# 6. 演练验证（不真正发送，仅测定位链路）
+.venv/bin/python spark.py --dry-run
+
+# 7. 手动真实跑一次
+.venv/bin/python spark.py
+```
+
+## 文档导航
+
+| 文档 | 内容 |
+| ---- | ---- |
+| [docs/deployment.md](docs/deployment.md) | 部署到 OrangePi、cron 配置、内存优化、ssh-mcp 操作约定 |
+| [docs/operations.md](docs/operations.md) | config.json 配置、登录管理、常见问题、日常维护 |
+| [docs/self-heal.md](docs/self-heal.md) | 自愈机制（运行时自愈 + AI 修复 + 视觉诊断 + 保底重跑） |
+| [docs/decisions/2026-08-09-self-heal-pi-design.md](docs/decisions/2026-08-09-self-heal-pi-design.md) | 自愈重写架构决策（ADR） |
+| [WORKLOG.md](WORKLOG.md) | 项目工作日志：会话时间线、事故复盘、关键决策 |

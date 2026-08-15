@@ -1,0 +1,269 @@
+"""scheduler.py 单测：两阶段调度、抖动、窗口校验、退出码语义。"""
+
+from __future__ import annotations
+
+import unittest
+from datetime import datetime
+from unittest.mock import MagicMock, patch
+
+from src.config import in_window
+from src.scheduler import _HEALABLE_ERRORS, process_friend, run
+
+
+class TestInWindow(unittest.TestCase):
+    """复用 config.py 的测试，这里只测关键边界"""
+
+    def test_cross_midnight_window(self):
+        # 23:30 - 00:30 跨午夜
+        now = datetime(2026, 8, 14, 0, 15)
+        self.assertTrue(in_window(now, "23:30", "00:30"))
+
+        now = datetime(2026, 8, 13, 22, 00)
+        self.assertFalse(in_window(now, "23:30", "00:30"))
+
+        now = datetime(2026, 8, 14, 1, 00)
+        self.assertFalse(in_window(now, "23:30", "00:30"))
+
+    def test_same_day_window(self):
+        now = datetime(2026, 8, 13, 12, 00)
+        self.assertTrue(in_window(now, "10:00", "14:00"))
+
+        now = datetime(2026, 8, 13, 9, 00)
+        self.assertFalse(in_window(now, "10:00", "14:00"))
+
+        now = datetime(2026, 8, 13, 15, 00)
+        self.assertFalse(in_window(now, "10:00", "14:00"))
+
+
+class TestProcessFriend(unittest.TestCase):
+    def setUp(self):
+        self.page = MagicMock()
+        self.cfg = {"block_resources": True}
+
+    @patch("src.scheduler.wait_chat_ui")
+    @patch("src.scheduler.wait_chat_list")
+    @patch("src.scheduler.click_friend")
+    @patch("src.scheduler.send_sticker")
+    @patch("src.scheduler.confirm_send")
+    def test_process_friend_success_sticker(self, mock_confirm, mock_sticker, mock_click, mock_wait_list, mock_wait_ui):
+        mock_wait_ui.return_value = True
+        mock_click.return_value = MagicMock()
+        mock_sticker.return_value = (True, "表情已发送")
+        mock_confirm.return_value = (True, "确认成功")
+
+        with patch("login.is_logged_in", return_value=True):
+            status, sent = process_friend(self.page, self.cfg, "好友J", False)
+
+        self.assertEqual(status, "ok")
+        self.assertTrue(sent)
+
+    @patch("src.scheduler.wait_chat_ui")
+    @patch("src.scheduler.wait_chat_list")
+    @patch("src.scheduler.click_friend")
+    @patch("src.scheduler.send_sticker")
+    @patch("src.scheduler.send_message")
+    @patch("src.scheduler.confirm_send")
+    def test_process_friend_fallback_to_text(self, mock_confirm, mock_msg, mock_sticker, mock_click, mock_wait_list, mock_wait_ui):
+        mock_wait_ui.return_value = True
+        mock_click.return_value = MagicMock()
+        mock_sticker.return_value = (False, "表情失败")
+        mock_msg.return_value = (True, "策略A 生效")
+        mock_confirm.return_value = (True, "确认成功")
+
+        with patch("login.is_logged_in", return_value=True):
+            status, sent = process_friend(self.page, self.cfg, "好友J", False)
+
+        self.assertEqual(status, "ok")
+        self.assertTrue(sent)
+        mock_msg.assert_called_once()
+
+    @patch("src.scheduler.wait_chat_ui")
+    @patch("src.scheduler.wait_chat_list")
+    @patch("src.scheduler.click_friend")
+    def test_process_friend_click_fails(self, mock_click, mock_wait_list, mock_wait_ui):
+        mock_wait_ui.return_value = True
+        mock_click.return_value = None
+
+        with patch("login.is_logged_in", return_value=True):
+            status, sent = process_friend(self.page, self.cfg, "好友J", False)
+
+        self.assertEqual(status, "fail")
+        self.assertFalse(sent)
+
+    @patch("src.scheduler.wait_chat_ui")
+    @patch("src.scheduler.wait_chat_list")
+    def test_process_friend_logged_out(self, mock_wait_list, mock_wait_ui):
+        mock_wait_ui.return_value = True
+
+        with patch("login.is_logged_in", return_value=False):
+            status, sent = process_friend(self.page, self.cfg, "好友J", False)
+
+        self.assertEqual(status, "logged_out")
+        self.assertFalse(sent)
+
+    def test_process_friend_dry_run(self):
+        with patch("src.scheduler.wait_chat_ui", return_value=True), \
+             patch("src.scheduler.wait_chat_list"), \
+             patch("src.scheduler.click_friend", return_value=MagicMock()), \
+             patch("login.is_logged_in", return_value=True):
+            status, sent = process_friend(self.page, self.cfg, "好友J", True)
+
+        self.assertEqual(status, "ok")
+        self.assertFalse(sent)
+
+
+class TestHealableErrors(unittest.TestCase):
+    def test_healable_errors_tuple(self):
+        self.assertIn(TimeoutError, _HEALABLE_ERRORS)
+        self.assertIn(OSError, _HEALABLE_ERRORS)
+        self.assertIn(ConnectionError, _HEALABLE_ERRORS)
+        self.assertIn(BrokenPipeError, _HEALABLE_ERRORS)
+
+
+class TestRunArgumentParsing(unittest.TestCase):
+    @patch("src.scheduler.sync_playwright")
+    def test_force_flag(self, mock_playwright):
+        p = MagicMock()
+        mock_playwright.return_value.__enter__.return_value = p
+
+        with patch("sys.argv", ["spark.py", "--force"]), \
+             patch("src.scheduler.load_config", return_value={"send_window": {"start": "23:30", "end": "00:30"}}), \
+             patch("src.scheduler.load_state", return_value={"date": "2026-08-13", "sent": []}), \
+             patch("src.scheduler.write_state"), \
+             patch("src.scheduler.open_session") as mock_open, \
+             patch("src.scheduler.discover_pending_friends", return_value=[]), \
+             patch("src.scheduler.close_session"), \
+             patch("src.scheduler.memory_report"):
+            mock_open.return_value = (MagicMock(), MagicMock(), MagicMock())
+
+            try:
+                run()
+            except SystemExit as e:
+                self.assertEqual(e.code, 0)
+
+
+class TestRunBrowserReuse(unittest.TestCase):
+    """browser_reuse=True 时共享单个浏览器, 仅关 context, 结束后关 browser。"""
+
+    def setUp(self):
+        self.p = MagicMock()
+        self.patcher_playwright = patch("src.scheduler.sync_playwright")
+        self.mock_playwright = self.patcher_playwright.start()
+        self.mock_playwright.return_value.__enter__.return_value = self.p
+        self.cfg = {
+            "send_window": {"start": "23:30", "end": "00:30"},
+            "browser_reuse": True,
+        }
+        self.addCleanup(self.patcher_playwright.stop)
+
+    @patch("src.scheduler.memory_report")
+    @patch("src.scheduler.save_session_state")
+    @patch("src.scheduler.process_friend", return_value=("ok", True))
+    def test_reuses_shared_browser(self, mock_process, mock_save, mock_mem):
+        with patch("src.scheduler.close_session") as mock_close:
+            shared_browser_obj = MagicMock()
+
+            def fake_open(p, cfg, browser=None):
+                if browser is None:
+                    return shared_browser_obj, MagicMock(), MagicMock()
+                return browser, MagicMock(), MagicMock()
+
+            with patch("sys.argv", ["spark.py", "--force"]), \
+                 patch("src.scheduler.load_config", return_value=self.cfg), \
+                 patch("src.scheduler.load_state", return_value={"date": "2026-08-13", "sent": []}), \
+                 patch("src.scheduler.write_state"), \
+                 patch("src.scheduler.open_session", side_effect=fake_open) as mock_open, \
+                 patch("src.scheduler.discover_pending_friends", return_value=["A", "B"]):
+                run()
+
+            # 发现阶段1次 + 每好友1次 = 3 次
+            self.assertEqual(mock_open.call_count, 3)
+            # 好友A: browser=None(首次启动, 之后成为共享) ; 好友B: 复用共享 browser
+            self.assertIsNone(mock_open.call_args_list[1].kwargs.get("browser"))
+            self.assertEqual(mock_open.call_args_list[2].kwargs.get("browser"), shared_browser_obj)
+
+            # 共4次 close: 发现阶段1次 + 每好友1次(仅关context) + 最后关共享browser
+            self.assertEqual(mock_close.call_count, 4)
+            # 每好友(调用1,2)仅关 context(None, fctx), 不关共享 browser
+            for call in mock_close.call_args_list[1:3]:
+                self.assertIsNone(call.args[0])
+                self.assertIsNotNone(call.args[1])
+            # 最后(调用3)关闭共享 browser
+            final_call = mock_close.call_args_list[-1]
+            self.assertEqual(final_call.args[0], shared_browser_obj)
+            self.assertIsNone(final_call.args[1])
+
+    @patch("src.scheduler.memory_report")
+    @patch("src.scheduler.save_session_state")
+    def test_critical_fail_discards_shared_browser(self, mock_save, mock_mem):
+        """W1: 关键故障且 AI 自愈失败后, 故障共享浏览器必须被丢弃, 下个好友全新重建。"""
+        created = []
+
+        def fake_open(p, cfg, browser=None):
+            if browser is None:
+                nb = MagicMock()
+                created.append(nb)
+                return nb, MagicMock(), MagicMock()
+            return browser, MagicMock(), MagicMock()
+
+        def process_raise(page, cfg, name, dry_run):
+            raise OSError("Target closed")
+
+        with patch("src.scheduler.close_session"), \
+             patch("src.scheduler.self_heal", return_value=False), \
+             patch("src.debug.dump_page", return_value=""), \
+             patch("src.scheduler.free_page_memory"), \
+             patch("src.scheduler.process_friend", side_effect=process_raise), \
+             patch("sys.argv", ["spark.py", "--force"]), \
+             patch("src.scheduler.load_config", return_value=self.cfg), \
+             patch("src.scheduler.load_state", return_value={"date": "2026-08-13", "sent": []}), \
+             patch("src.scheduler.write_state"), \
+             patch("src.scheduler.open_session", side_effect=fake_open) as mock_open, \
+             patch("src.scheduler.discover_pending_friends", return_value=["A", "B"]):
+            run()
+
+        # 5 次启动: 发现 + A首启 + A重试重建 + A自愈重试重建 + B全新
+        self.assertEqual(len(created), 5)
+        # 每次重建都是不同浏览器实例
+        self.assertIsNot(created[1], created[2])
+        self.assertIsNot(created[2], created[3])
+        # 好友B(最后一次)走全新浏览器(None → 新建), 不复用故障浏览器
+        self.assertIsNone(mock_open.call_args_list[-1].kwargs.get("browser"))
+
+
+class TestRunDefaultBrowser(unittest.TestCase):
+    """reuse=False 默认路径: 每好友独立浏览器, 每次都全新启动。"""
+
+    def setUp(self):
+        self.p = MagicMock()
+        self.patcher_playwright = patch("src.scheduler.sync_playwright")
+        self.mock_playwright = self.patcher_playwright.start()
+        self.mock_playwright.return_value.__enter__.return_value = self.p
+        self.cfg = {"send_window": {"start": "23:30", "end": "00:30"}}
+        self.addCleanup(self.patcher_playwright.stop)
+
+    @patch("src.scheduler.memory_report")
+    @patch("src.scheduler.save_session_state")
+    @patch("src.scheduler.process_friend", return_value=("ok", True))
+    def test_default_mode_launches_fresh_browser_per_friend(self, mock_process, mock_save, mock_mem):
+        with patch("src.scheduler.close_session"):
+            def fake_open(p, cfg, browser=None):
+                self.assertIsNone(browser, "默认模式不得复用浏览器")
+                return MagicMock(), MagicMock(), MagicMock()
+
+            with patch("sys.argv", ["spark.py", "--force"]), \
+                 patch("src.scheduler.load_config", return_value=self.cfg), \
+                 patch("src.scheduler.load_state", return_value={"date": "2026-08-13", "sent": []}), \
+                 patch("src.scheduler.write_state"), \
+                 patch("src.scheduler.open_session", side_effect=fake_open) as mock_open, \
+                 patch("src.scheduler.discover_pending_friends", return_value=["A", "B"]):
+                run()
+
+            # 发现阶段 + 每好友各一次 = 3 次
+            self.assertEqual(mock_open.call_count, 3)
+            for call in mock_open.call_args_list:
+                self.assertIsNone(call.kwargs.get("browser"))
+
+
+if __name__ == "__main__":
+    unittest.main()

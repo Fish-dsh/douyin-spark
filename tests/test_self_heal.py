@@ -1,0 +1,273 @@
+"""self_heal.py 单测: 冷却 / 脱敏 / 报告解析 / 备份回滚 / py_compile。
+
+运行: .venv/bin/python -m unittest test_self_heal -v
+"""
+
+from __future__ import annotations
+
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+import logutil
+import self_heal
+
+
+class TestRedact(unittest.TestCase):
+    def test_phone(self):
+        self.assertNotIn("13800138000", self_heal._redact("联系 13800138000 号"))
+        self.assertIn("REDACTED", self_heal._redact("联系 13800138000 号"))
+
+    def test_token(self):
+        line = "cookie: abc.def.ghi"
+        self.assertNotIn("abc.def.ghi", self_heal._redact(line))
+
+    def test_plain_line_unchanged(self):
+        self.assertEqual(self_heal._redact("普通日志行 spark.py:1082"), "普通日志行 spark.py:1082")
+
+
+class TestSignatureAndCooldown(unittest.TestCase):
+    def test_signature_stable(self):
+        a = self_heal._error_signature("process_friend", "boom")
+        b = self_heal._error_signature("process_friend", "boom")
+        self.assertEqual(a, b)
+        self.assertNotEqual(a, self_heal._error_signature("process_friend", "boom2"))
+
+    def test_cooldown_same_day(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self_heal._COOLDOWN_FILE = Path(tmp) / ".heal_cooldown"
+            sig = self_heal._error_signature("t", "m")
+            self.assertFalse(self_heal._in_cooldown(sig))
+            self_heal._record_cooldown(sig)
+            self.assertTrue(self_heal._in_cooldown(sig))
+
+
+class TestParseReport(unittest.TestCase):
+    def test_full_report(self):
+        text = """## 根因
+选择器失效。
+
+## 改动
+- spark_status.py: 新增 class 候选
+
+## 验证
+- py_compile: 通过
+
+## 结论
+已修复
+"""
+        r = self_heal._parse_report(text)
+        self.assertIn("选择器失效", r["root_cause"])
+        self.assertEqual(len(r["changes"]), 1)
+        self.assertTrue(r["verified"])
+        self.assertIn("已修复", r["conclusion"])
+
+    def test_empty(self):
+        r = self_heal._parse_report("")
+        self.assertFalse(r["verified"])
+
+
+class TestBackupRollback(unittest.TestCase):
+    def _make_project(self, tmp: Path):
+        (tmp / "spark.py").write_text("print('orig-spark')\n", encoding="utf-8")
+        (tmp / "spark_status.py").write_text("print('orig-status')\n", encoding="utf-8")
+
+    def test_backup_rollback(self):
+        with tempfile.TemporaryDirectory() as tmpd:
+            proj = Path(tmpd) / "proj"
+            proj.mkdir()
+            self._make_project(proj)
+            old_dir = self_heal._PROJECT_DIR
+            old_backup = self_heal._BACKUP_DIR
+            self_heal._PROJECT_DIR = proj
+            self_heal._BACKUP_DIR = proj / "heal_backups"
+            try:
+                bak = self_heal._backup()
+                self.assertTrue((bak / "spark.py").is_file())
+
+                (proj / "spark.py").write_text("print('broken')\n", encoding="utf-8")
+                self.assertEqual((proj / "spark.py").read_text(), "print('broken')\n")
+
+                self_heal._rollback(bak)
+                self.assertEqual((proj / "spark.py").read_text(), "print('orig-spark')\n")
+                self.assertEqual((proj / "spark_status.py").read_text(), "print('orig-status')\n")
+            finally:
+                self_heal._PROJECT_DIR = old_dir
+                self_heal._BACKUP_DIR = old_backup
+
+
+class TestCollectContext(unittest.TestCase):
+    def test_sensitive_excluded(self):
+        with tempfile.TemporaryDirectory() as tmpd:
+            proj = Path(tmpd) / "proj"
+            proj.mkdir()
+            (proj / "spark.py").write_text("print(1)\n", encoding="utf-8")
+            (proj / ".env").write_text("DOUYIN_ACCOUNT=secret_phone\n", encoding="utf-8")
+            old = self_heal._PROJECT_DIR
+            self_heal._PROJECT_DIR = proj
+            # Mock LOG_FILE to avoid reading real log file which contains ".env" from other tests
+            old_log_file = logutil.LOG_FILE
+            logutil.LOG_FILE = proj / "nonexistent.log"
+            try:
+                bundle = self_heal._collect_context("t", "m")
+                self.assertIn("spark.py", bundle)
+                self.assertNotIn("secret_phone", bundle)
+                self.assertNotIn(".env", bundle)
+            finally:
+                self_heal._PROJECT_DIR = old
+                logutil.LOG_FILE = old_log_file
+
+
+class TestPyCompile(unittest.TestCase):
+    def test_bad_py_fails(self):
+        with tempfile.TemporaryDirectory() as tmpd:
+            proj = Path(tmpd) / "proj"
+            proj.mkdir()
+            (proj / "bad.py").write_text("def f(:\n", encoding="utf-8")
+            old = self_heal._PROJECT_DIR
+            self_heal._PROJECT_DIR = proj
+            try:
+                self.assertFalse(self_heal._py_compile())
+            finally:
+                self_heal._PROJECT_DIR = old
+
+    def test_good_py_passes(self):
+        with tempfile.TemporaryDirectory() as tmpd:
+            proj = Path(tmpd) / "proj"
+            proj.mkdir()
+            (proj / "good.py").write_text("x = 1\n", encoding="utf-8")
+            old = self_heal._PROJECT_DIR
+            self_heal._PROJECT_DIR = proj
+            try:
+                self.assertTrue(self_heal._py_compile())
+            finally:
+                self_heal._PROJECT_DIR = old
+
+
+class TestSelfHealCooldownBeforeVerify(unittest.TestCase):
+    """C3: 冷却必须在权威验证之前记录, 防验证子进程触发嵌套递归自愈。"""
+
+    def test_cooldown_engaged_during_verify(self):
+        with tempfile.TemporaryDirectory() as tmpd:
+            proj = Path(tmpd) / "proj"
+            proj.mkdir()
+            (proj / "spark.py").write_text("x = 1\n", encoding="utf-8")
+            (proj / "spark_status.py").write_text("y = 1\n", encoding="utf-8")
+            old = (self_heal._PROJECT_DIR, self_heal._BACKUP_DIR, self_heal._COOLDOWN_FILE)
+            self_heal._PROJECT_DIR = proj
+            self_heal._BACKUP_DIR = proj / "heal_backups"
+            self_heal._COOLDOWN_FILE = proj / ".heal_cooldown"
+
+            captured: dict = {}
+
+            def fake_report(_bundle):
+                return "## 根因\nx\n\n## 改动\n- spark.py: x\n\n## 验证\n- 通过\n\n## 结论\n修复\n"
+
+            def fake_compile():
+                captured["cooled"] = self_heal._in_cooldown(sig)
+                return True
+
+            def fake_dryrun():
+                return "ok"
+
+            orig = (self_heal._run_pi, self_heal._py_compile, self_heal._dry_run,
+                    self_heal._backup, self_heal._rollback)
+            self_heal._run_pi = fake_report
+            self_heal._py_compile = fake_compile
+            self_heal._dry_run = fake_dryrun
+            self_heal._backup = lambda: proj / "heal_backups" / "t"
+            self_heal._rollback = lambda _bak: None
+            try:
+                sig = self_heal._error_signature("discover", "三策略全未命中")
+                self.assertTrue(self_heal.self_heal("discover", "三策略全未命中"))
+                self.assertTrue(
+                    captured.get("cooled"),
+                    "验证期间冷却应已生效(防止 dry-run 子进程触发嵌套递归自愈)",
+                )
+            finally:
+                (self_heal._run_pi, self_heal._py_compile, self_heal._dry_run,
+                 self_heal._backup, self_heal._rollback) = orig
+                (self_heal._PROJECT_DIR, self_heal._BACKUP_DIR,
+                 self_heal._COOLDOWN_FILE) = old
+
+
+class TestRunCron(unittest.TestCase):
+    """run_cron.sh 退出码 3 → 冷却后冷启动重跑(最多 3 次)的语义。"""
+
+    FAKE_SPARK = "#!/bin/bash\n" \
+        "count=$(cat count 2>/dev/null || echo 0)\n" \
+        "count=$((count + 1))\n" \
+        "echo $count > count\n" \
+        "if [ $count -le 2 ]; then exit 3; fi\n" \
+        "exit 0\n"
+    FAKE_SPARK_ALWAYS3 = "#!/bin/bash\ncount=$(cat count 2>/dev/null || echo 0); echo $((count+1)) > count; exit 3\n"
+
+    def _setup(self, tmpd, spark_src):
+        proj = Path(tmpd) / "spark-dir"
+        proj.mkdir()
+        (proj / "spark.py").write_text(spark_src, encoding="utf-8")
+        (proj / "count").write_text("0", encoding="utf-8")
+        (proj / "spark.log").write_text("", encoding="utf-8")
+        bin_dir = proj / ".venv" / "bin"
+        bin_dir.mkdir(parents=True)
+        fake_py = bin_dir / "python"
+        fake_py.write_text("#!/bin/bash\nexec bash \"$@\"\n", encoding="utf-8")
+        fake_py.chmod(0o755)
+        src = Path(__file__).resolve().parent.joinpath("run_cron.sh").read_text(encoding="utf-8")
+        src = src.replace("/opt/douyin-spark", str(proj)).replace("sleep 180", "sleep 0")
+        src = src.replace("/tmp/run_cron.err", str(proj / "run_cron.err"))
+        (proj / "run_cron.sh").write_text(src, encoding="utf-8")
+        return proj
+
+    def test_rc3_reruns_then_success(self):
+        with tempfile.TemporaryDirectory() as tmpd:
+            proj = self._setup(tmpd, self.FAKE_SPARK)
+            r = subprocess.run(["bash", str(proj / "run_cron.sh")],
+                               capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.returncode, 0)
+            self.assertEqual((proj / "count").read_text().strip(), "3")
+
+    def test_rc3_always_fails_after_3(self):
+        with tempfile.TemporaryDirectory() as tmpd:
+            proj = self._setup(tmpd, self.FAKE_SPARK_ALWAYS3)
+            r = subprocess.run(["bash", str(proj / "run_cron.sh")],
+                               capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.returncode, 1)
+            self.assertEqual((proj / "count").read_text().strip(), "3")
+
+
+class TestOomDetection(unittest.TestCase):
+    """dry-run 失败时区分「内存压力假失败」与「代码真失败」。"""
+
+    def test_detects_oom_signs(self):
+        self.assertTrue(self_heal._looks_like_oom("Chromium: out of memory"))
+        self.assertTrue(self_heal._looks_like_oom("Renderer process crashed"))
+        self.assertTrue(self_heal._looks_like_oom("javascript heap out of memory"))
+        self.assertTrue(self_heal._looks_like_oom("Killed"))
+
+    def test_not_oom_signs(self):
+        self.assertFalse(self_heal._looks_like_oom("Timeout waiting for element"))
+        self.assertFalse(self_heal._looks_like_oom("登录态失效"))
+        self.assertFalse(self_heal._looks_like_oom(""))
+
+
+class TestVisionDiagnose(unittest.TestCase):
+    """视觉诊断: 降级/不阻塞/上下文并入。"""
+
+    def test_missing_path_returns_empty(self):
+        self.assertEqual(self_heal._vision_diagnose(""), "")
+        self.assertEqual(self_heal._vision_diagnose("/nonexistent/x.png"), "")
+
+    def test_bundle_includes_vision_section(self):
+        bundle = self_heal._collect_context("t", "m", vision="看到会话列表, 昵称正常")
+        self.assertIn("## 页面视觉诊断", bundle)
+        self.assertIn("看到会话列表", bundle)
+
+    def test_bundle_without_vision(self):
+        bundle = self_heal._collect_context("t", "m")
+        self.assertNotIn("看到会话列表", bundle)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,80 @@
+"""好友发现编排：自动发现待续火花好友、自愈触发、pending 过滤。"""
+
+from __future__ import annotations
+
+from playwright.sync_api import Page
+
+from logutil import log
+from self_heal import self_heal
+from spark_status import (
+    SparkDiscoveryError,
+    discover_friends_with_spark,
+)
+from spark_status import (
+    _wait_for_streaks as wait_for_streaks,
+)
+
+from .debug import dump_page
+
+
+class HealRetryFailed(Exception):
+    """自愈成功但本进程内重试发现仍失败; 调用方应冷启动重跑(退出码 3)。"""
+
+
+def discover_pending_friends(
+    page: Page,
+    cfg: dict,
+    state: dict,
+    today: str,
+    force: bool,
+    dry_run: bool,
+) -> list[str]:
+    """发现阶段：自动发现有火花且需续的好友，返回待发送昵称列表。"""
+    log("[auto] 自动发现有火花且需续的好友")
+
+    try:
+        discovered = discover_friends_with_spark(page)
+    except SparkDiscoveryError as exc:
+        log(f"[heal] 火花发现策略全失效, 触发 AI 自愈: {exc}")
+        shot = dump_page(page)
+        if self_heal("discover", str(exc), extra="好友发现返回空", screenshot_path=shot):
+            discovered = None
+            for attempt in (0, 1):
+                try:
+                    if attempt == 0:
+                        log("[heal] 修复成功, reload 重试发现")
+                        page.reload(wait_until="domcontentloaded", timeout=30000)
+                    else:
+                        log("[heal] reload 重试仍失败, 冷重开页面再试")
+                        page.goto("https://www.douyin.com/chat", wait_until="domcontentloaded", timeout=30000)
+                    page.wait_for_timeout(2000)
+                    wait_for_streaks(page, 60000)
+                    discovered = discover_friends_with_spark(page)
+                    break
+                except Exception:
+                    if attempt == 1:
+                        raise HealRetryFailed(
+                            "自愈成功但本进程重试发现仍失败, 需冷启动重跑"
+                        )
+            if discovered is None:
+                raise SparkDiscoveryError("自愈后重试发现仍未成功")
+        else:
+            raise
+
+    pending = []
+    for d in discovered:
+        name = d["name"]
+        if not force and name in state["sent"]:
+            log(f"【{name}】今日已发送过, 跳过")
+            continue
+        if d["status"] == "active":
+            log(f"【{name}】火花已续({d['streak_days']}天), 跳过")
+            continue
+        if d["status"] != "need":
+            log(f"【{name}】状态={d['status']}, 非待续火花, 跳过")
+            continue
+        log(f"【{name}】需要续火花({d['streak_days']}天), 待发送")
+        pending.append(name)
+
+    log(f"[auto] 待发送 {len(pending)} 个好友")
+    return pending

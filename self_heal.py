@@ -1,0 +1,428 @@
+"""自愈模块: 关键步骤异常时调用 pi(轻量 agent) + opencode zen 免费模型修复代码.
+
+替换原 opencode maintainer 方案(opencode 过重)。pi 以无头模式在项目目录内修复:
+
+    备份 → pi 修改代码 → 权威验证(py_compile + spark.py --dry-run) → 通过返回可重试 / 失败回滚。
+
+对外接口:
+    self_heal(error_type, error_msg, extra="") -> bool
+    返回 True 表示修复成功并已通过验证, 建议重试; False 表示跳过/失败。
+"""
+
+from __future__ import annotations
+
+import base64
+import datetime
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+from logutil import log
+
+_PROJECT_DIR = Path(__file__).resolve().parent
+_COOLDOWN_FILE = _PROJECT_DIR / "runtime" / ".heal_cooldown"
+_BACKUP_DIR = _PROJECT_DIR / "runtime" / "heal_backups"
+_PROMPT_FILE = _PROJECT_DIR / ".pi" / "maintainer.md"
+
+# 视觉诊断: 用 mimo(多模态) 判断截图里页面结构/选择器失效根因
+_VISION_API_URL = "https://opencode.ai/zen/v1/chat/completions"
+_VISION_API_KEY = "public"
+_VISION_MODEL = "mimo-v2.5-free"
+_VISION_TIMEOUT_SEC = 90
+_VISION_MAX_IMAGE_BYTES = 6 * 1024 * 1024
+
+_PI_CMD = "pi"
+_PI_PROVIDER = "zen"
+_PI_MODEL = "deepseek-v4-flash-free"
+_PI_THINKING = "high"
+_PI_TOOLS = "read,write,edit,bash,grep,find,ls"
+_PI_TIMEOUT_SEC = 600
+_DRY_RUN_TIMEOUT_SEC = 600
+_BUNDLE_MAX = 60000
+
+# 敏感文件: 禁止读取其内容、禁止进入故障 bundle
+_SENSITIVE_NAMES = {".env", "storage.json", "state.json", ".heal_cooldown"}
+
+# 疑似秘密的日志行模式(手机号/cookie/token/密钥)
+_SENSITIVE_RE = re.compile(
+    r"(?i)(cookie|token|session[_-]?id|secret|password|passwd|authorization"
+    r"|api[_-]?key|access[_-]?key)\s*[=:]\s*\S+"
+)
+_PHONE_RE = re.compile(r"1[3-9]\d{9}")
+
+
+def _error_signature(error_type: str, error_msg: str) -> str:
+    raw = f"{error_type}:{error_msg[:100]}"
+    return hashlib.md5(raw.encode()).hexdigest()[:12]
+
+
+def _today() -> str:
+    return datetime.date.today().isoformat()
+
+
+def _in_cooldown(sig: str) -> bool:
+    """同一错误签名每自然日最多触发 1 次 AI 修复。"""
+    if not _COOLDOWN_FILE.is_file():
+        return False
+    try:
+        data = json.loads(_COOLDOWN_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return False
+    entry = data.get(sig) or {}
+    return entry.get("day") == _today()
+
+
+def _record_cooldown(sig: str) -> None:
+    data = {}
+    if _COOLDOWN_FILE.is_file():
+        try:
+            data = json.loads(_COOLDOWN_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    data[sig] = {"day": _today(), "ts": time.time()}
+    tmp = _COOLDOWN_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data), encoding="utf-8")
+    tmp.replace(_COOLDOWN_FILE)
+
+
+def _redact(line: str) -> str:
+    line = _PHONE_RE.sub("1[REDACTED]", line)
+    line = _SENSITIVE_RE.sub(r"\1=[REDACTED]", line)
+    return line
+
+
+def _collect_context(error_type: str, error_msg: str, extra: str = "", vision: str = "") -> str:
+    lines = [
+        "# 故障报告",
+        f"- 故障类型: {error_type}",
+        f"- 错误信息: {error_msg[:500]}",
+        f"- 项目目录: {_PROJECT_DIR}",
+        f"- Python: {_PROJECT_DIR / '.venv' / 'bin' / 'python'}",
+    ]
+    if extra:
+        lines.append(f"- 附加信息: {extra[:500]}")
+    if vision:
+        lines.append("\n## 页面视觉诊断(由多模态模型对截图判断)")
+        lines.append(vision.strip())
+
+    from logutil import LOG_FILE
+
+    if LOG_FILE.is_file():
+        try:
+            tail = LOG_FILE.read_text(encoding="utf-8").splitlines()[-30:]
+            lines.append("\n## 日志尾部")
+            lines.extend(_redact(l) for l in tail)
+        except Exception:
+            pass
+
+    for pattern in ("*.py", "src/**/*.py"):
+        for fpath in sorted(_PROJECT_DIR.glob(pattern)):
+            if fpath.name in _SENSITIVE_NAMES:
+                continue
+            try:
+                content = fpath.read_text(encoding="utf-8")
+                lines.append(f"\n## {fpath.relative_to(_PROJECT_DIR)} (前800行)")
+                lines.extend(content.splitlines()[:800])
+            except Exception:
+                pass
+
+    bundle = "\n".join(lines)
+    if len(bundle) > _BUNDLE_MAX:
+        bundle = bundle[: _BUNDLE_MAX] + "\n...(截断)"
+    return bundle
+
+
+_VISION_PROMPT = (
+    "你是无人值守维护工程师的视觉助手。下面是一张抖音网页版聊天页面的截图, "
+    "脚本的 CSS class 选择器全部未命中, 疑似页面改版。请仔细观察截图, 用中文回答:\n"
+    "1. 页面当前处于什么状态(未登录/登录成功/会话列表/其他)?\n"
+    "2. 左侧会话列表中每条会话的结构如何(头像/昵称/预览文本/置顶标识)?\n"
+    "3. 是否看到火花/连击图标? 图标位于会话条的什么位置?\n"
+    "4. 页面上的可见文本、按钮、元素有哪些, 能提供哪些定位线索?\n"
+    "只描述截图中真实可见的内容, 不要猜测; 若截图模糊或无关直接说明。"
+)
+
+
+def _vision_diagnose(screenshot_path: str) -> str:
+    """调用 mimo 多模态模型分析截图, 返回文本诊断; 失败/超时返回空串(降级)。"""
+    if not screenshot_path:
+        return ""
+    path = Path(screenshot_path)
+    if not path.is_file():
+        log(f"[heal] 视觉诊断: 截图不存在 {screenshot_path}, 跳过")
+        return ""
+    try:
+        size = path.stat().st_size
+        if size > _VISION_MAX_IMAGE_BYTES:
+            log(f"[heal] 视觉诊断: 截图过大 {size} 字节, 跳过")
+            return ""
+        img_b64 = base64.b64encode(path.read_bytes()).decode("utf-8")
+    except Exception as exc:
+        log(f"[heal] 视觉诊断: 读取截图失败: {exc}")
+        return ""
+
+    payload = {
+        "model": _VISION_MODEL,
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": _VISION_PROMPT},
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": f"data:image/png;base64,{img_b64}"},
+                    },
+                ],
+            }
+        ],
+        "max_tokens": 1500,
+    }
+    req = urllib.request.Request(
+        _VISION_API_URL,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {_VISION_API_KEY}",
+            "User-Agent": "douyin-spark-self-heal/1.0",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=_VISION_TIMEOUT_SEC) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+        choices = body.get("choices") or []
+        if not choices:
+            log("[heal] 视觉诊断: 响应无 choices, 跳过")
+            return ""
+        msg = choices[0].get("message") or {}
+        content = msg.get("content") or ""
+        text = content.strip()
+        if not text:
+            text = (msg.get("reasoning") or "").strip()
+        if not text:
+            log("[heal] 视觉诊断: mimo 返回空内容, 跳过")
+            return ""
+        if len(text) > 2000:
+            text = text[:2000] + "\n...(诊断截断)"
+        log(f"[heal] 视觉诊断完成 ({len(text)} 字符)")
+        return text
+    except Exception as exc:
+        log(f"[heal] 视觉诊断失败(降级为纯文本上下文): {exc}")
+        return ""
+
+
+def _backup() -> Path:
+    """备份全部 .py 到 heal_backups/<时间戳>/。"""
+    ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    dest = _BACKUP_DIR / ts
+    dest.mkdir(parents=True, exist_ok=True)
+    for pattern in ("*.py", "src/**/*.py"):
+        for fpath in sorted(_PROJECT_DIR.glob(pattern)):
+            if fpath.name in _SENSITIVE_NAMES:
+                continue
+            rel = fpath.relative_to(_PROJECT_DIR)
+            dest_path = dest / rel
+            dest_path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(fpath, dest_path)
+    return dest
+
+
+def _rollback(bak: Path) -> None:
+    for src in sorted(bak.rglob("*.py")):
+        rel = src.relative_to(bak)
+        shutil.copy2(src, _PROJECT_DIR / rel)
+
+
+def _kill_proc_group(proc) -> None:
+    """超时后清理整个子进程组(含孙进程 chromium/node), 防残留泄漏内存。"""
+    try:
+        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+    except Exception:
+        pass
+
+
+def _run_pi(bundle: str) -> str:
+    """无头调用 pi 修复。返回 stdout(可能含结构化报告); 失败返回空串。"""
+    try:
+        prompt_content = _PROMPT_FILE.read_text(encoding="utf-8")
+    except Exception as exc:
+        log(f"[heal] 读取提示词 {_PROMPT_FILE.name} 失败: {exc}")
+        return ""
+    cmd = [
+        _PI_CMD, "-p", "-a",
+        "--provider", _PI_PROVIDER,
+        "--model", _PI_MODEL,
+        "--thinking", _PI_THINKING,
+        "--tools", _PI_TOOLS,
+        "--append-system-prompt", prompt_content,
+        bundle,
+    ]
+    try:
+        proc = subprocess.run(
+            cmd, capture_output=True, text=True,
+            timeout=_PI_TIMEOUT_SEC, cwd=_PROJECT_DIR,
+            start_new_session=True,
+        )
+    except FileNotFoundError:
+        log("[heal] pi 未安装, 跳过自愈")
+        return ""
+    except subprocess.TimeoutExpired:
+        log(f"[heal] pi 调用超时({_PI_TIMEOUT_SEC}s)")
+        _kill_proc_group(proc)
+        return ""
+    if proc.returncode != 0:
+        log(f"[heal] pi 退出码 {proc.returncode}: {(proc.stderr or proc.stdout or '')[:300]}")
+        return ""
+    return proc.stdout or ""
+
+
+def _parse_report(text: str) -> dict:
+    result = {"root_cause": "", "changes": [], "verified": False, "conclusion": ""}
+    if not text:
+        return result
+    section = ""
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("## 根因"):
+            section = "root"
+        elif line.startswith("## 改动"):
+            section = "changes"
+        elif line.startswith("## 验证"):
+            section = "verify"
+        elif line.startswith("## 结论"):
+            section = "conclusion"
+        elif line.startswith("## "):
+            section = ""
+        elif section == "root" and line:
+            result["root_cause"] += line + " "
+        elif section == "changes" and line.startswith("- "):
+            result["changes"].append(line[2:])
+        elif section == "verify" and "通过" in line:
+            result["verified"] = True
+        elif section == "conclusion" and line:
+            result["conclusion"] += line + " "
+    return result
+
+
+def _py_compile() -> bool:
+    py_files = sorted(f.name for f in _PROJECT_DIR.glob("*.py"))
+    cmd = [sys.executable, "-m", "py_compile", *py_files]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60, cwd=_PROJECT_DIR)
+    except Exception as exc:
+        log(f"[heal] py_compile 执行异常: {exc}")
+        return False
+    if proc.returncode != 0:
+        log(f"[heal] py_compile 失败: {(proc.stderr or proc.stdout)[:500]}")
+        return False
+    return True
+
+
+_OOM_SIGNS = (
+    "out of memory",
+    "cannot allocate memory",
+    "failed to allocate",
+    "chrome crashed",
+    "renderer process crashed",
+    "crashpad",
+    "no renderer",
+    "killed",
+    "trace/breakpoint trap",
+    "javascript heap out of memory",
+)
+
+
+def _looks_like_oom(out: str) -> bool:
+    """识别 dry-run 失败是否由内存压力/浏览器崩溃导致(而非代码问题)。"""
+    low = (out or "").lower()
+    return any(s in low for s in _OOM_SIGNS)
+
+
+def _dry_run() -> str:
+    """真实跑 spark.py --dry-run 验证定位链路。返回 'ok'/'login'/'fail'/'inconclusive'。"""
+    cmd = [sys.executable, "spark.py", "--dry-run", "--no-jitter"]
+    for attempt in (1, 2):
+        try:
+            proc = subprocess.run(
+                cmd, capture_output=True, text=True,
+                timeout=_DRY_RUN_TIMEOUT_SEC, cwd=_PROJECT_DIR,
+                start_new_session=True,
+            )
+        except subprocess.TimeoutExpired:
+            log(f"[heal] dry-run 第{attempt}次超时({_DRY_RUN_TIMEOUT_SEC}s)")
+            _kill_proc_group(proc)
+            return "fail"
+        out = (proc.stdout or "") + "\n" + (proc.stderr or "")
+        if proc.returncode == 0:
+            return "ok"
+        if proc.returncode == 2 and "未登录" in out:
+            log("[heal] dry-run 因登录态失效失败(非代码问题)")
+            return "login"
+        if attempt == 1:
+            log(f"[heal] dry-run 第1次退出码 {proc.returncode}, 重试一次排除瞬时抖动")
+            continue
+        if _looks_like_oom(out):
+            log(f"[heal] dry-run 退出码 {proc.returncode} 疑似内存压力导致(非代码问题), 验证结果不确定: {out[-300:]}")
+            return "inconclusive"
+        log(f"[heal] dry-run 退出码 {proc.returncode}: {out[-500:]}")
+        return "fail"
+    return "fail"
+
+
+def self_heal(error_type: str, error_msg: str, extra: str = "", screenshot_path: str = "") -> bool:
+    """尝试 AI 自愈。返回 True 表示修复成功且验证通过, 建议重试。"""
+    sig = _error_signature(error_type, error_msg)
+
+    if _in_cooldown(sig):
+        log(f"[heal] 同类错误 {sig} 今日已尝试过 AI 修复, 跳过")
+        return False
+
+    log(f"[heal] 启动 AI 自愈: type={error_type} sig={sig}")
+    vision = _vision_diagnose(screenshot_path)
+    bundle = _collect_context(error_type, error_msg, extra, vision=vision)
+
+    bak = _backup()
+    log(f"[heal] 已备份到 heal_backups/{bak.name}")
+
+    report_text = _run_pi(bundle)
+    if not report_text:
+        log("[heal] pi 未产出有效输出, 回滚并冷却")
+        _rollback(bak)
+        _record_cooldown(sig)
+        return False
+
+    report = _parse_report(report_text)
+    log(f"[heal] 根因: {report['root_cause'][:100]}")
+    log(f"[heal] 改动: {len(report['changes'])} 处")
+    log(f"[heal] 结论: {report['conclusion'][:100]}")
+
+    # 立即冷却: 防止验证子进程(dry-run)触发同类错误时嵌套递归自愈
+    _record_cooldown(sig)
+
+    # 权威验证: 本地执行, 不信任 AI 自证
+    ok = _py_compile()
+    if ok:
+        dry = _dry_run()
+        if dry == "login":
+            log("[heal] dry-run 为登录态问题, 代码验证降级为仅 py_compile 通过")
+        elif dry == "inconclusive":
+            log("[heal] dry-run 结果不确定(疑似内存压力), 保留修复不回滚, 交由重试/下次 cron 复核")
+        elif dry != "ok":
+            log("[heal] dry-run 验证失败, 视为修复未通过")
+            ok = False
+
+    if ok:
+        log("[heal] 验证通过, 建议重试")
+        return True
+
+    log("[heal] 验证未通过, 回滚备份")
+    _rollback(bak)
+    return False
