@@ -18,6 +18,7 @@
 - **2026-08-10 · 会话 9**：mimo 视觉实测（zen 免费可看图，实测 100% 描述正确）；落地 `code-reviewer`（mimo 审查+截图诊断）/`architect`（nemotron）subagent；AGENTS.md 第 7 章改为可执行模型策略。
 - **2026-08-11 · 文档整理**：README 精简为入口（快速开始+目录+导航）；部署/运维/自愈拆入 `docs/deployment.md`、`docs/operations.md`、`docs/self-heal.md`；设计文档迁入 `docs/decisions/`（ADR，原 `docs/superpowers/specs/` 路径废弃）。
 - **2026-08-15 · 会话 11（评估后修复）**：按评估方案落地——① **git init** + `self_heal.py` 自愈前后自动 commit（备份前基线/修复结果/回滚结果，非 git 仓库静默降级）；② 新增 **`health_check.py`** 健康检查（state 日期=今天 + spark.log 当日有收尾记录；失败执行 `notify_cmd`、退出码 1、`--notify-only-on-change` 防刷屏；刻意不写 spark.log 防自证循环）；③ 新增 **`spark.py --verify-send`** 发送链路门禁（窗口内对第一个待续好友真实发送并确认、写 state 防重发），`self_heal` 在 `process_friend` 类故障时额外执行，补「能发现≠能发送」盲区，调度器加防重发 guard；④ **时区约定文档化**：窗口/state/健康检查全按 UTC，板子时钟须 UTC（cron 00:00 = 北京时间 08:00）；⑤ 清理：`skip_count` 死变量、jitter 误标 `[force]` 文案、`login.py` 双 `load_env` 与三处 `CHAT_URL` 统一到 `src/config.py`、`config.json` 删废弃 `friends`；⑥ **`ruff.toml`** 豁免 BLE001/S110/S112 并注释（有意兜底），补齐 `check=False`，lint 全绿；修测试 `TestRunCron` 路径 bug（读 `tests/run_cron.sh` → 项目根）。测试 145/145 通过。
+- **2026-08-15 · 会话 11b（审查修复轮）**：派独立审查代理复核关键路径，结论 1 P1 + 2 P2 + 3 P3，全部落地——**P1** `health_check` 无待续标记 `今日没有需要续火花的好友` 与生产日志 `今日(YYYY-MM-DD)没有...`（日期插值）永不匹配→健康日必误报，改为稳定子串 `没有需要续火花的好友` + 防漂移测试；**P2-1** verify-send 门禁与主流程发现顺序漂移的双发残余→阶段2循环顶部加 `state["sent"]` 检查；**P2-2** `self_heal` 三处 `subprocess.run` 超时处理器引用未绑定 `proc` → NameError 吞掉自愈收尾（不回滚不提交），`proc` 预声明为 `None` + 守卫清理；**P3** `docs/operations.md`「成功/失败/跳过」文案与实现对齐。测试 147/147、lint 全绿。审查通过项确认：notify_cmd 读写一致、send_window UTC 四方一致、verify-send 会话配对无泄漏、防重发 guard 读磁盘 state 无并发竞态、退出码语义表未破坏、login load_env 三条路径等价、git add -A 无泄密（.env/config.json/runtime/ 均 gitignored）。
 
 ## 2026-08-10 · 续火花事故（会话 9 尾）
 
@@ -58,10 +59,12 @@
 
 - ~~板子自愈接入**截图视觉诊断**~~（2026-08-11 完成：`_dump_page` 截图落盘 heal_screenshots/ → `self_heal` 调 mimo 多模态判断选择器失效根因并入 bundle；失败降级纯文本，不阻塞自愈）
 - **AGENTS.md 第 13 章去重**（「完成前四问」与前 4 条准则重叠，合并精简）。
-- cron 健康检查/失败告警（本次 x 权限事故教训）。
+- ~~cron 健康检查/失败告警（本次 x 权限事故教训）~~（2026-08-15 完成：`health_check.py` + `notify_cmd` 告警 + 板子 cron `15 1 * * *` 建议行，见 `docs/deployment.md`）
 - **自愈 pi 引擎：保持官方 `@earendil-works` 线，不换 oh-my-pi**（2026-08-11：oh-my-pi 需 Bun/Rust 原生、更重、90% 特性用不上、无人值守生产回归风险）；hashline 不引入（日志 15/15 通过、0 回滚，编辑可靠性非瓶颈）。观察信号：若回滚/验证未通过明显上升（尤其编辑相关）→ 再调研 hash 锚定编辑低成本移植。
 
 ## 当前状态
 
 - 板子 `/opt/douyin-spark/` 生产就绪：cron 00:00、窗口 23:30-00:30、自愈 rc=3 冷启动链完整、测试 17/17。
+- **2026-08-15 起本仓库是 git repo**（自愈前后自动 commit，改动有版本库兜底）；`health_check.py` 健康检查待部署到板子（含 `notify_cmd` 与 `15 1 * * *` cron）。
 - 本机 WSL 同款调试环境；agent 层（code-reviewer/architect）待重启 opencode 后试跑验证。
+- **待板子确认**：系统时钟须为 UTC（窗口/state/健康检查全按 UTC 判定，cron 00:00 = 北京时间 08:00）；`timedatectl` 核对，若为北京时间则窗口永不命中。
