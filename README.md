@@ -6,24 +6,27 @@
 
 ## 工作原理
 
-1. **定时触发**：cron 每天 00:00 调用 `run_cron.sh` 启动 `spark.py`（脚本内部自带 ±5 分钟抖动），非窗口期直接退出。
-2. **窗口校验**：`send_window` 配置允许发送的起止时间（HH:MM），只有窗口内才继续。
+1. **定时触发**：cron 每天 00:00（**UTC**，即北京时间 08:00；板子时钟须为 UTC）调用 `run_cron.sh` 启动 `spark.py`（脚本内部自带 ±5 分钟抖动），非窗口期直接退出。
+2. **窗口校验**：`send_window` 配置允许发送的起止时间（HH:MM，按 UTC 判定），只有窗口内才继续。
 3. **登录态复用**：优先以 `runtime/storage.json` 中的 cookie/localStorage 恢复登录；若失效，`auto_login` 开启时读取 `.env` 中的账号密码自动重登，密码登录失败时记录退避时间，避免频繁触发风控。
 4. **自动发现好友**：扫描聊天列表，只处理「火花需续」(need) 的好友；已续火花(active) 的好友自动跳过。不再支持置顶分组或 config 指定好友列表。
 5. **固定发送"续火花"**：优先发送抖音内置"续火花"表情，表情发送失败时以文字"续火花"兜底。
 6. **幂等**：`runtime/state.json` 记录每天已发好友，同一天不重复发送。
+7. **健康检查**：`health_check.py` 每天巡检（state 日期=今天 + spark.log 当日有收尾记录），失败执行 `config.json` 的 `notify_cmd` 告警并退出码 1，堵住无人值守的静默失败（详见 `docs/operations.md`）。
 
 ## 目录结构
 
 ```
 douyin-spark/
-├── spark.py               # 主程序：窗口校验、自动发现、表情/文字发送、幂等
+├── spark.py               # 主程序：窗口校验、自动发现、表情/文字发送、幂等（--verify-send 发送链路门禁）
 ├── spark_status.py        # 火花检测（3策略：CSS class / 文字特征 / 图标扫描）
 ├── login.py               # 扫码/密码登录、登录态存取、自动重登、二维码截图
-├── self_heal.py           # 自愈：pi(轻量agent) + opencode zen 免费模型修代码
+├── self_heal.py           # 自愈：pi(轻量agent) + opencode zen 免费模型修代码（自愈前后自动 git commit）
+├── health_check.py        # 健康检查：state 日期+当日日志收尾校验，失败执行 notify_cmd、退出码 1
 ├── logutil.py             # 日志（控制台 + 持久文件句柄，轮转友好）
 ├── run_cron.sh            # cron 入口包装脚本（承载 shell 逻辑，规避 cron 对 % 的解析）
-├── test_self_heal.py      # self_heal.py 单测（unittest）
+├── ruff.toml              # ruff 配置（豁免 BLE001/S110/S112 并注释原因）
+├── tests/                 # unittest 全量测试（约 145 项，含自愈/调度/健康检查）
 ├── config.example.json    # 配置模板，复制为 config.json 后修改
 ├── requirements.txt       # 依赖：playwright
 ├── logrotate.conf         # logrotate 配置模板（部署时手动复制到 /etc/logrotate.d/）

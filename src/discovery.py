@@ -14,6 +14,7 @@ from spark_status import (
     _wait_for_streaks as wait_for_streaks,
 )
 
+from .config import CHAT_URL
 from .debug import dump_page
 
 
@@ -46,7 +47,7 @@ def discover_pending_friends(
                         page.reload(wait_until="domcontentloaded", timeout=30000)
                     else:
                         log("[heal] reload 重试仍失败, 冷重开页面再试")
-                        page.goto("https://www.douyin.com/chat", wait_until="domcontentloaded", timeout=30000)
+                        page.goto(CHAT_URL, wait_until="domcontentloaded", timeout=30000)
                     page.wait_for_timeout(2000)
                     wait_for_streaks(page, 60000)
                     discovered = discover_friends_with_spark(page)

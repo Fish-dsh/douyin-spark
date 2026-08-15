@@ -8,9 +8,9 @@
 ## 流程
 
 - **触发场景**：`process_friend` 关键异常（超时/连接/EPIPE/Target closed）——先免费重启浏览器重试一次，仍失败才 AI 修；火花发现三策略全部未命中（疑似抖音改版选择器失效，抛 `SparkDiscoveryError`）。
-- **流程**：**备份** → pi 无头修复（`pi -p --append-system-prompt .pi/maintainer.md`）→ 立即冷却（防验证子进程嵌套递归）→ **权威验证**（`py_compile` 全量 + `spark.py --dry-run` 真实执行）→ 通过则重试；失败自动重试一次排除瞬时抖动，仍失败则回滚备份；若失败疑似内存压力导致（dry-run 子进程 OOM/浏览器崩溃），**保留修复不回滚**（交由重试/次日 cron 复核）。
+- **流程**：**备份** → **git 提交修复前基线**（2026-08-15 起，项目已是 git 仓库，自愈前后自动 commit；非 git 仓库静默降级）→ pi 无头修复（`pi -p --append-system-prompt .pi/maintainer.md`）→ 立即冷却（防验证子进程嵌套递归）→ **权威验证**（`py_compile` 全量 + `spark.py --dry-run` 真实执行；发送路径故障时额外 `spark.py --verify-send` 真实发送第一个待续好友验证**发送链路**，补 dry-run 覆盖不到的「能发现≠能发送」盲区，成功会写 `state.json` 防主流程重发）→ 通过则 git 提交修复结果并重试；失败自动重试一次排除瞬时抖动，仍失败则回滚备份并 git 提交回滚结果；若失败疑似内存压力导致（验证子进程 OOM/浏览器崩溃），**保留修复不回滚**（交由重试/次日 cron 复核）。
 - **视觉诊断**：触发自愈时 `_dump_page` 先保存页面截图到 `runtime/heal_screenshots/`，`self_heal` 调 mimo 多模态免费模型（zen，key `public`）判断页面结构/选择器失效根因，结论并入故障报告给 pi 参考；视觉调用失败/超时/截图不可用一律降级为纯文本上下文，不阻塞自愈。
-- **验证**：由 `self_heal.py` 本地执行，不信任 AI 自证；dry-run 因登录态失效（非代码问题）时降级为仅 py_compile。
+- **验证**：由 `self_heal.py` 本地执行，不信任 AI 自证；验证因登录态失效（非代码问题）时降级为仅 py_compile（`--verify-send` 同规则）。
 - **冷却**：同一错误签名每自然日最多修复 1 次，防死循环；失败当日不再重试。
 - **常驻性**：pi 不常驻内存，仅在故障时拉起；不依赖 opencode。
 - **安全**：故障报告与 AI 输出均不含 `.env` / `runtime/storage.json` / `runtime/state.json` 内容（脱敏）。

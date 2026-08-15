@@ -17,6 +17,7 @@
 - **2026-08-09 · 会话 8d**：复盘沉淀为 AGENTS.md 第 13 章通用准则（四方一致性/逆场景/文档↔代码一致/主动 review/完成前四问/条件 auto 沉淀）。
 - **2026-08-10 · 会话 9**：mimo 视觉实测（zen 免费可看图，实测 100% 描述正确）；落地 `code-reviewer`（mimo 审查+截图诊断）/`architect`（nemotron）subagent；AGENTS.md 第 7 章改为可执行模型策略。
 - **2026-08-11 · 文档整理**：README 精简为入口（快速开始+目录+导航）；部署/运维/自愈拆入 `docs/deployment.md`、`docs/operations.md`、`docs/self-heal.md`；设计文档迁入 `docs/decisions/`（ADR，原 `docs/superpowers/specs/` 路径废弃）。
+- **2026-08-15 · 会话 11（评估后修复）**：按评估方案落地——① **git init** + `self_heal.py` 自愈前后自动 commit（备份前基线/修复结果/回滚结果，非 git 仓库静默降级）；② 新增 **`health_check.py`** 健康检查（state 日期=今天 + spark.log 当日有收尾记录；失败执行 `notify_cmd`、退出码 1、`--notify-only-on-change` 防刷屏；刻意不写 spark.log 防自证循环）；③ 新增 **`spark.py --verify-send`** 发送链路门禁（窗口内对第一个待续好友真实发送并确认、写 state 防重发），`self_heal` 在 `process_friend` 类故障时额外执行，补「能发现≠能发送」盲区，调度器加防重发 guard；④ **时区约定文档化**：窗口/state/健康检查全按 UTC，板子时钟须 UTC（cron 00:00 = 北京时间 08:00）；⑤ 清理：`skip_count` 死变量、jitter 误标 `[force]` 文案、`login.py` 双 `load_env` 与三处 `CHAT_URL` 统一到 `src/config.py`、`config.json` 删废弃 `friends`；⑥ **`ruff.toml`** 豁免 BLE001/S110/S112 并注释（有意兜底），补齐 `check=False`，lint 全绿；修测试 `TestRunCron` 路径 bug（读 `tests/run_cron.sh` → 项目根）。测试 145/145 通过。
 
 ## 2026-08-10 · 续火花事故（会话 9 尾）
 

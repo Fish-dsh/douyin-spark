@@ -102,7 +102,9 @@ def process_friend(page, cfg: dict, name: str, dry_run: bool) -> tuple[str, bool
 
 def run() -> None:
     parser = argparse.ArgumentParser(description="抖音网页版自动续火花")
-    parser.add_argument("--dry-run", action="store_true", help="演练定位链路, 不真正发送")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true", help="演练定位链路, 不真正发送")
+    mode.add_argument("--verify-send", action="store_true", help="发送链路门禁: 窗口内对第一个待续好友真实发送并确认(自愈验证用)")
     parser.add_argument("--no-jitter", action="store_true", help="跳过随机抖动(自动化验证用)")
     parser.add_argument("--force", action="store_true", help="忽略发送窗口与今日幂等限制")
     args = parser.parse_args()
@@ -129,10 +131,10 @@ def run() -> None:
         write_state(state)
 
     rng = random.Random()
-    ok_count = fail_count = skip_count = 0
+    ok_count = fail_count = 0
 
     if args.force or args.no_jitter:
-        log("[force] 跳过 jitter (强制/无抖动模式)")
+        log("[jitter] 跳过随机抖动 (--force/--no-jitter)")
     else:
         jitter_sec = rng.randint(-300, 300)
         if jitter_sec >= 0:
@@ -180,6 +182,40 @@ def run() -> None:
             close_session(browser, context)
             memory_report("discovery-closed")
 
+        # ---- 发送链路门禁 (--verify-send): 窗口内对第一个待续好友真实发送并确认 ----
+        # 供 self_heal 在修复代码后权威验证「能发现≠能发送」的盲区。
+        # 窗口策略由顶部 in_win 判定统一把关: 窗口外 verify-send 与普通运行一样直接退出, 不发送。
+        if args.verify_send:
+            if not pending:
+                log("[verify-send] 无待续好友, 发送链路验证通过(无可验证对象)")
+                sys.exit(0)
+            name = pending[0]
+            log(f"[verify-send] 对『{name}』执行真实发送验证")
+            fb = fctx = fpage = None
+            try:
+                fb, fctx, fpage = open_session(p, cfg)
+                status, sent = process_friend(fpage, cfg, name, dry_run=False)
+                save_session_state(fctx, cfg, tag=" (verify-send)")
+            except KeyboardInterrupt:
+                raise
+            except Exception as exc:
+                log(f"[verify-send] 验证发送异常: {exc}")
+                status, sent = "fail", False
+            finally:
+                if fpage is not None:
+                    free_page_memory(fpage)
+                close_session(fb, fctx)
+                memory_report("verify-send")
+            if sent:
+                # 写 state.json 防主流程/重试对同一好友重复发送
+                if name not in state["sent"]:
+                    state["sent"].append(name)
+                    write_state(state)
+                log("[verify-send] 发送成功并确认, 门禁通过")
+                sys.exit(0)
+            log(f"[verify-send] 发送未确认成功 (status={status}), 门禁失败")
+            sys.exit(1)
+
         # ---- 阶段2: 发送会话 ----
         # 默认每好友独立浏览器(防内存累积崩溃); 开启 browser_reuse 时共享单个浏览器,
         # 每好友仅新建 context/page, 省冷启动但需注意内存。
@@ -223,6 +259,11 @@ def run() -> None:
                             fctx = None
                             shared_browser = None
                         ai_healed = True
+                        # 自愈门禁(--verify-send)可能已对该好友真实发送并写入 state.json, 避免重发
+                        if name in load_state().get("sent", []):
+                            log(f"【{name}】自愈门禁 verify-send 已发送, 跳过重发")
+                            status, sent = "ok", True
+                            break
                         continue
                     status, sent = "fail", False
                     # 关键故障且重试/AI 均未翻篇: 丢弃故障浏览器, 避免带病复用毒化后续好友
@@ -260,5 +301,5 @@ def run() -> None:
             memory_report("session-closed")
 
     log(
-        f"==== 完成: 发送 {ok_count} 个 / 失败 {fail_count} 个 / 跳过(已续/无火花/其他) {skip_count} 个 ===="
+        f"==== 完成: 发送 {ok_count} 个 / 失败 {fail_count} 个 ===="
     )

@@ -2,7 +2,7 @@
 
 抖音自动续火花：每天 00:00（cron 调 `run_cron.sh`）用 Playwright + chromium 给「有火花且需续」好友发"续火花"。**表情面板关闭=发送成功**（勿改判定逻辑）。
 
-生产跑在 OrangePi Zero 3（1.5G 内存，占用须 ≤1G）；本机 WSL 是调试环境。**本仓库不是 git repo**，改动无版本库兜底，破坏性操作先备份。
+生产跑在 OrangePi Zero 3（1.5G 内存，占用须 ≤1G）；本机 WSL 是调试环境。**本仓库是 git repo**（2026-08-15 起，`self_heal.py` 自愈前后自动 commit 兜底），破坏性操作仍先备份。
 
 ## 关键文档
 
@@ -18,19 +18,21 @@
 
 ```bash
 # 测试/校验
-.venv/bin/python -m unittest test_self_heal -v   # 自愈模块单测（约 17 项）
-ruff check .                                     # lint（无配置文件）
-.venv/bin/python -m py_compile <file>            # 编译校验（自愈验证门禁用）
+.venv/bin/python -m unittest discover -s tests -v   # 全量单测（约 145 项）
+ruff check .                                        # lint（配置见 ruff.toml，豁免项有注释）
+.venv/bin/python -m py_compile <file>               # 编译校验（自愈验证门禁用）
+.venv/bin/python health_check.py --quiet            # 健康检查：当日日志+state 校验，失败退出 1
 
 # 运行
 .venv/bin/python spark.py --dry-run   # 演练：定位链路、不真正发送
 .venv/bin/python spark.py --force     # 强制：忽略发送窗口+今日幂等
 .venv/bin/python spark.py --no-jitter # 跳过 ±5min 抖动
+.venv/bin/python spark.py --verify-send  # 发送链路门禁：窗口内对第一个待续好友真实发送并确认（自愈验证用）
 .venv/bin/python login.py             # 有头扫码登录 → runtime/storage.json
 .venv/bin/python login.py --qr runtime/login_qr.png  # 无头，截图二维码供手机扫
 ```
 
-> 运行 `spark.py` 会真实启动浏览器访问抖音。自愈流程中 `--dry-run` 是权威验证门禁，由 `self_heal.py` 外层执行。所有运行时生成物在 `runtime/`。
+> 运行 `spark.py` 会真实启动浏览器访问抖音。自愈流程中验证门禁 = `py_compile` + `spark.py --dry-run`（发现链路）+ 发送路径故障时额外 `--verify-send`（发送链路），由 `self_heal.py` 外层执行。所有运行时生成物在 `runtime/`。**时间口径全 UTC**：窗口/state 日期/健康检查均按 UTC，板子时钟须为 UTC（cron 00:00 = 北京时间 08:00）。
 
 ## spark.py 退出码（勿改语义）
 
@@ -46,7 +48,8 @@ ruff check .                                     # lint（无配置文件）
 - `spark.py`：主流程。窗口校验（`send_window` 23:30–00:30 跨天，只约束开始时刻）、±5min jitter、自动发现、逐好友发送（每好友独立浏览器实例防 OOM）。`_HEALABLE_ERRORS` = 瞬时故障，先免费重启浏览器重试，再 AI 自愈。
 - `spark_status.py`：`discover_friends_with_spark` 三策略降级（CSS class / 文字特征 / 图标扫描）。全部未命中抛 `SparkDiscoveryError` → 触发自愈。**抖音改版需改这里的选择器**。
 - `login.py`：登录态存取（`runtime/storage.json`）、`auto_login` 密码重登、失败退避写 `runtime/login_state.json`。
-- `self_heal.py`：pi + zen free（`deepseek-v4-flash-free`，key=`public`）修复代码；`_collect_context` 脱敏，不读 `.env`/`storage.json`/`state.json`；验证门禁三态（py_compile + dry-run）**仅 `fail` 回滚**，OOM→`inconclusive` 不回滚；同错误签名每自然日冷却 1 次。
+- `self_heal.py`：pi + zen free（`deepseek-v4-flash-free`，key=`public`）修复代码；`_collect_context` 脱敏，不读 `.env`/`storage.json`/`state.json`；验证门禁三态（py_compile + dry-run + 发送路径故障时 `--verify-send`）**仅 `fail` 回滚**，OOM→`inconclusive` 不回滚；同错误签名每自然日冷却 1 次；**自愈前后自动 git commit**（非 git 仓库静默降级）。
+- `health_check.py`：健康检查（state 日期=今天 + spark.log 当日有收尾记录）；失败执行 `config.json` 的 `notify_cmd`（摘要走环境变量 `HEALTH_FAIL_MSG`）、退出码 1。**刻意不写 spark.log**（防自证循环）。
 - `logutil.py`：`log()` 统一日志（控制台 + `runtime/spark.log` 持久句柄），勿各模块另写。
 - `run_cron.sh`：cron 入口。**stdout 重定向到 `> /dev/null`**（logutil 已写 runtime/spark.log，勿双写）。
 
@@ -54,7 +57,8 @@ ruff check .                                     # lint（无配置文件）
 
 - **配置**：`config.json` 的 `friends` 字段已废弃，好友固定自动发现（`engine` 固定 `chromium`）；不写死好友昵称/手机号等隐私，凭据只放 `.env`（须 `chmod 600`）。
 - **`.pi/maintainer.md` 铁律**：含字面量 `XX` 后缀的选择器（如 `conversationConversationItemwrapperXX`）一律无条件删除 `XX` 恢复原类名，是唯一正确的最小修复，禁止借机新增策略/JS/兜底逻辑。pi 只 py_compile 自证，权威验证由外层跑。
-- **状态文件**（`runtime/`，gitignored，勿改勿复述）：`storage.json`=登录态、`state.json`=幂等（date+sent 昵称）、`state.json` 日期不匹配则重置当天空列表。
+- **状态文件**（`runtime/`，gitignored，勿改勿复述）：`storage.json`=登录态、`state.json`=幂等（date+sent 昵称）、`state.json` 日期不匹配则重置当天空列表；`login_state.json`=自动重登退避；`.health_failed`=健康检查失败标记。
+- **时区**：窗口/state 日期/健康检查全部按 **UTC**；板子时钟须为 UTC（cron 00:00 = 北京时间 08:00），改时机配置过「四方一致」。
 - **cron 陷阱**：`run_cron.sh` 的 shell 逻辑承载了 cron 对 `%` 的解析规避；部署后必须 `chmod +x` 且属主 `orangepi:orangepi`（scp/覆盖会丢 x 位→cron 静默 Permission denied，无日志）。
 - **启动时机**：`send_window` 必须包住 cron 00:00 时刻；改运行时机配置要过「四方一致」（配置×代码×cron×文档）。
 - **板子操作**：走 ssh-mcp（root 密钥），scp 才回退 `sshpass -p orangepi`；板子 Python 3.11 vs 本机 3.14，版本相关改动需板子真机复验。

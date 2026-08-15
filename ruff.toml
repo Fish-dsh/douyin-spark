@@ -1,0 +1,21 @@
+# ruff 配置（2026-08-15 新增）
+#
+# 本项目的 ruff 告警绝大多数是有意为之的韧性写法, 统一豁免并注释原因,
+# 而非逐行 noqa(浏览器自动化代码里这类模式出现频率极高):
+#   - BLE001 盲捕 Exception: Playwright 会抛任意异常, 各环节必须兜底不中断整体流程
+#   - S110/S112 try-except-pass/continue: 多策略降级中「某候选失败继续下一个」是设计意图
+# 新代码仍应尽量缩小 except 范围; 豁免不代表推荐写法。
+[lint]
+ignore = [
+  "BLE001",  # blind except Exception: 有意兜底, 见文件头注释
+  "S110",    # try-except-pass: 候选策略失败继续, 见文件头注释
+  "S112",    # try-except-continue: 同上
+]
+
+[lint.per-file-ignores]
+# 持久文件句柄(atexit 统一关闭)与本地时间日志: 有意为之
+"logutil.py" = ["SIM115", "DTZ005"]
+# 备份目录名/冷却按机器本地自然日: 有意为之
+"self_heal.py" = ["DTZ005", "DTZ011"]
+# 测试夹具用朴素时间构造, 无业务含义
+"tests/*.py" = ["DTZ001", "DTZ005", "DTZ011"]

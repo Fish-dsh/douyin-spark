@@ -3,5 +3,6 @@
   "send_window": { "start": "23:30", "end": "00:30" },
   "auto_login": true,
   "block_resources": true,
-  "browser_reuse": false
+  "browser_reuse": false,
+  "notify_cmd": ""
 }
