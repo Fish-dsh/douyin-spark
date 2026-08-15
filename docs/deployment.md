@@ -17,6 +17,7 @@
 ## 手动部署步骤
 
 > 一键部署脚本 `deploy_orangepi.sh` 已弃用并移除。当前按以下手动步骤部署：
+> 2026-08-15 起有逐项可勾选的同步清单：`docs/board-sync-checklist.md`（代码同步/时区/健康检查 cron/真机验证）。
 
 1. 依赖：`python3 -m venv .venv && .venv/bin/pip install -r requirements.txt && .venv/bin/playwright install chromium`
 2. 安装自愈引擎（需要 Node.js 18+）：`apt install nodejs npm`（版本不足可走 nodesource）→ `npm install -g --ignore-scripts @earendil-works/pi-coding-agent`。
