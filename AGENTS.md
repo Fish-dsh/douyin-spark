@@ -63,6 +63,21 @@ ruff check .                                        # lint（配置见 ruff.toml
 - **启动时机**：`send_window` 必须包住 cron 00:00 时刻；改运行时机配置要过「四方一致」（配置×代码×cron×文档）。
 - **板子操作**：走 **ssh-mcp**（opencode 配置，root 密钥）——无 MCP 工具时用 `ssh_mcp.py "<命令>"` 封装调用（run-command，沙箱 npm/XDG 重定向已内置）；ssh-mcp 策略禁 `su`/`sudo`（privileged 类，root 无需 sudo；需以 orangepi 身份写文件用 `runuser` 或事后 `chown`）。直连 ssh 兜底：WSL `/etc/ssh/ssh_config.d/20-systemd-ssh-proxy.conf` 权限坏，须 `ssh -F /dev/null -i ~/.ssh/id_ed25519 user@192.168.1.100`；scp 才回退 `sshpass -p orangepi`。板子 Python 3.11 vs 本机 3.14，版本相关改动需板子真机复验。
 
+## 双环境兼容（opencode / deepseek harness）
+
+项目由 **两个 agent 环境共同维护**：opencode 与 deepseek harness。两者能力不同，同一约定的落地方式不同，按下表执行：
+
+| 操作 | opencode 环境 | deepseek harness 环境 |
+|---|---|---|
+| 板子执行命令 | 直接调 ssh-mcp MCP 工具（`run-command`，已配在 `~/.config/opencode/opencode.jsonc`） | 无 MCP 工具 → `ssh_mcp.py "<命令>"`（bash 封装同一 ssh-mcp，沙箱 npm/XDG 重定向内置） |
+| 板子文件传输 | ssh-mcp 工具（`sftp-upload`/`sftp-download`） | scp 回退 `sshpass -p orangepi`，或 `tar` 管道 + ssh |
+| 代码审查（完成前四问④） | `requesting-code-review` skill / code-reviewer、architect 预设 agent | subagent 派审查代理（给完整自包含 prompt），如会话 11b |
+| 测试 / lint / 运行 | `.venv/bin/python ...`（与本表无关，两边命令相同） | 同左 |
+| 日志记录 | 按 WORKLOG 维护约定追加时间线条目 | 同左 |
+| 自愈 / pi | 无差别（`self_heal.py` 子进程调 pi） | 同左 |
+
+原则：**约定单一定义（板子走 ssh-mcp、审查过门禁、时间口径北京时等），落地按环境选择工具**；WORKLOG 历史条目记录的是当时环境，操作提示以本表为准。
+
 ## 破坏性操作前必备份
 
 ```bash
@@ -75,7 +90,7 @@ ls -dt /tmp/opencode-config-backup-* | tail -n +6 | xargs rm -rf
 1. **配置/时机**：四方一致（配置×代码×cron×文档）？时机命中？
 2. **逆场景**：什么场景会绕过验证或门禁（如网络 TimeoutError 不进重试链 / 验证子进程触发同签名递归自愈 / 先重改后重试顺序错）？
 3. **文档**：需同步？是否与实现矛盾？
-4. **审查门槛**：>30 行 / 配置联动 / 关键路径 → 用 `requesting-code-review` 派审查代理，重点查「配置-代码联动」「逆场景绕过」盲区。
+4. **审查门槛**：>30 行 / 配置联动 / 关键路径 → 派审查代理（opencode 用 `requesting-code-review` skill；deepseek harness 用 subagent 派审查代理，给完整自包含 prompt），重点查「配置-代码联动」「逆场景绕过」盲区。
 
 **小改动（≤30 行、行为零变化）可逐项声明「不涉及①/②/③/④」替代；涉及四项任一必须显式给结论。**
 
