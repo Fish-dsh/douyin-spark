@@ -1,11 +1,16 @@
-"""配置加载、状态持久化、发送窗口判定、环境变量读取。"""
+"""配置加载、状态持久化、发送窗口判定、环境变量读取。
+
+时间口径: 全项目按「机器本地时」判定(窗口/state 日期/健康检查/日志)。
+板子时区为 Asia/Shanghai(CST), cron 00:00 本地时命中窗口 23:30-00:30。
+历史版本曾误用 UTC(重构时引入), 2026-08-15 核对板子后按用户决定改回本地时。
+"""
 
 from __future__ import annotations
 
 import json
 import os
 import sys
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 
 from logutil import log
@@ -59,8 +64,8 @@ def write_state(state: dict) -> None:
 
 def in_window(now: datetime, start: str, end: str) -> bool:
     try:
-        s = datetime.strptime(start, "%H:%M").replace(tzinfo=timezone.utc).time()
-        e = datetime.strptime(end, "%H:%M").replace(tzinfo=timezone.utc).time()
+        s = datetime.strptime(start, "%H:%M").time()
+        e = datetime.strptime(end, "%H:%M").time()
     except Exception:
         log(f"[warn] send_window 时间格式不正确: {start}-{end}，按整天处理")
         return True

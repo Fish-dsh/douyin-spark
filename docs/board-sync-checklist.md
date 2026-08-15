@@ -15,16 +15,16 @@
 - [ ] 板子 Python 3.11 编译校验：`.venv/bin/python -m py_compile spark.py login.py self_heal.py health_check.py src/*.py`
 - [ ] 板子单测（可选，依赖齐全时）：`.venv/bin/python -m unittest discover -s tests`
 
-## 2. 时区核对（历史静默事故的潜在根因，必查）
+## 2. 时间口径核对（必查；北京时间口径，不是 UTC）
 
-- [ ] `timedatectl`：Time zone 必须为 **UTC**（窗口/state/健康检查全按 UTC，cron 00:00 = 北京时间 08:00）
-- [ ] `date -u` 与 `date` 输出一致
-- [ ] 若为北京时间：`sudo timedatectl set-timezone UTC`（改完复查 `date -u`）；
-      不想改时区则必须改 `config.json` 窗口 + crontab + 文档，过「四方一致」
+- [ ] 时间口径 = **机器本地时 = 北京时间**：窗口/state 日期/健康检查全部按北京时判定（2026-08-15 已废弃误引入的 UTC 口径）
+- [ ] `timedatectl`：Time zone 应为 **Asia/Shanghai (CST, +0800)**；`date` 显示北京时间
+- [ ] 逻辑自洽：cron `0 0 * * *` = 北京 00:00，落在窗口 23:30–00:30（北京时）内
+- [ ] **不要**把系统时区改成 UTC（曾误用 UTC 导致 cron 北京 00:00=UTC 16:00 永远不在窗口 → 静默不发送）
 
 ## 3. config.json（板子）
 
-- [ ] `send_window` 保持 `23:30`–`00:30`（UTC 口径，与 crontab 00:00 命中）
+- [ ] `send_window` 保持 `23:30`–`00:30`（北京时间口径，与 crontab 00:00 北京命中）
 - [ ] 可选：新增 `"notify_cmd": "<webhook/curl 命令>"`——健康检查失败时执行，失败摘要经环境变量 `HEALTH_FAIL_MSG` 传入
 - [ ] `config.json` 不入 git（已 gitignore，属机器本地配置）
 
@@ -41,9 +41,9 @@
       （窗口内：发现+定位全链路；窗口外：仅发现，退出 0 即链路可用）
 - [ ] 健康检查手动跑一次：`.venv/bin/python health_check.py`
       → 主任务当日未跑时应 FAIL（退出码 1、stderr 有诊断），确认不是误报
-- [ ] 今晚 00:00（UTC）后复核：
+- [ ] 今晚 00:00（北京时间）后复核：
       - `tail -5 runtime/spark.log` 有 `==== 完成:` 收尾
-      - `cat runtime/state.json` 的 `date` == 今天（UTC）
+      - `cat runtime/state.json` 的 `date` == 今天（北京时间）
       - `.venv/bin/python health_check.py --quiet` 转 OK（退出码 0）
 - [ ] 自愈链路抽查（可选）：`ls runtime/heal_backups/ | tail` 与 `git -C /opt/douyin-spark log --oneline | head`
       确认自愈自动 commit 生效

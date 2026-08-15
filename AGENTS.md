@@ -32,7 +32,7 @@ ruff check .                                        # lint（配置见 ruff.toml
 .venv/bin/python login.py --qr runtime/login_qr.png  # 无头，截图二维码供手机扫
 ```
 
-> 运行 `spark.py` 会真实启动浏览器访问抖音。自愈流程中验证门禁 = `py_compile` + `spark.py --dry-run`（发现链路）+ 发送路径故障时额外 `--verify-send`（发送链路），由 `self_heal.py` 外层执行。所有运行时生成物在 `runtime/`。**时间口径全 UTC**：窗口/state 日期/健康检查均按 UTC，板子时钟须为 UTC（cron 00:00 = 北京时间 08:00）。
+> 运行 `spark.py` 会真实启动浏览器访问抖音。自愈流程中验证门禁 = `py_compile` + `spark.py --dry-run`（发现链路）+ 发送路径故障时额外 `--verify-send`（发送链路），由 `self_heal.py` 外层执行。所有运行时生成物在 `runtime/`。**时间口径=机器本地时**：窗口/state 日期/健康检查均按本地时判定（板子时区 Asia/Shanghai，cron 00:00 本地命中窗口 23:30-00:30；曾误用 UTC 已改回，勿再引入）。
 
 ## spark.py 退出码（勿改语义）
 
@@ -58,7 +58,7 @@ ruff check .                                        # lint（配置见 ruff.toml
 - **配置**：`config.json` 的 `friends` 字段已废弃，好友固定自动发现（`engine` 固定 `chromium`）；不写死好友昵称/手机号等隐私，凭据只放 `.env`（须 `chmod 600`）。
 - **`.pi/maintainer.md` 铁律**：含字面量 `XX` 后缀的选择器（如 `conversationConversationItemwrapperXX`）一律无条件删除 `XX` 恢复原类名，是唯一正确的最小修复，禁止借机新增策略/JS/兜底逻辑。pi 只 py_compile 自证，权威验证由外层跑。
 - **状态文件**（`runtime/`，gitignored，勿改勿复述）：`storage.json`=登录态、`state.json`=幂等（date+sent 昵称）、`state.json` 日期不匹配则重置当天空列表；`login_state.json`=自动重登退避；`.health_failed`=健康检查失败标记。
-- **时区**：窗口/state 日期/健康检查全部按 **UTC**；板子时钟须为 UTC（cron 00:00 = 北京时间 08:00），改时机配置过「四方一致」。
+- **时间口径**：全部按**机器本地时**判定（板子 Asia/Shanghai，cron 00:00 = 北京 00:00 命中窗口 23:30-00:30）；2026-08-15 曾误用 UTC（cron 北京 00:00=UTC 16:00 永远不在 UTC 窗口→静默不发送）已改回本地时，勿再引入时区；改时机配置过「四方一致」。
 - **cron 陷阱**：`run_cron.sh` 的 shell 逻辑承载了 cron 对 `%` 的解析规避；部署后必须 `chmod +x` 且属主 `orangepi:orangepi`（scp/覆盖会丢 x 位→cron 静默 Permission denied，无日志）。
 - **启动时机**：`send_window` 必须包住 cron 00:00 时刻；改运行时机配置要过「四方一致」（配置×代码×cron×文档）。
 - **板子操作**：走 ssh-mcp（root 密钥），scp 才回退 `sshpass -p orangepi`；板子 Python 3.11 vs 本机 3.14，版本相关改动需板子真机复验。

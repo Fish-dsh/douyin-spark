@@ -17,5 +17,11 @@ ignore = [
 "logutil.py" = ["SIM115", "DTZ005"]
 # 备份目录名/冷却按机器本地自然日: 有意为之
 "self_heal.py" = ["DTZ005", "DTZ011"]
+# 时间口径=机器本地时(2026-08-15 定, 曾误用 UTC 已废弃, 勿再引入时区):
+# 窗口判定/state 日期/健康检查/截图时间戳全部用本地时(datetime.now()/strptime 无 tz), 有意为之
+"src/scheduler.py" = ["DTZ005"]
+"src/config.py" = ["DTZ007"]
+"src/debug.py" = ["DTZ005"]
+"health_check.py" = ["DTZ005"]
 # 测试夹具用朴素时间构造, 无业务含义
-"tests/*.py" = ["DTZ001", "DTZ005", "DTZ011"]
+"tests/*.py" = ["DTZ001", "DTZ005", "DTZ007", "DTZ011"]

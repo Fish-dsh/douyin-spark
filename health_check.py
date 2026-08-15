@@ -5,8 +5,10 @@
 会让 spark.log 当日无收尾记录、state.json 日期停留在昨天。本脚本把这些可观测
 信号汇总成一次可告警的检查, 建议用 cron 每天定时执行(如 01:15, 晚于 00:00 主任务)。
 
+时间口径: 与 spark.py 一致按「机器本地时」(板子 Asia/Shanghai), 不用 UTC。
+
 检查项(全部通过才算健康):
-1. runtime/state.json 存在且 date == 今天(UTC, 与 spark.py 内部判定同口径)
+1. runtime/state.json 存在且 date == 今天(本地时)
 2. runtime/spark.log 存在、含今天的日期标记, 且当日有「收尾」记录
    (正常完成统计 或 明确无待续好友 —— 而非中途退出/自愈链失败)
 
@@ -34,7 +36,7 @@ import json
 import os
 import subprocess
 import sys
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -50,8 +52,8 @@ _COMPLETE_MARK = "==== 完成:"
 _NO_PENDING_MARK = "没有需要续火花的好友"
 
 
-def today_utc() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+def today() -> str:
+    return datetime.now().strftime("%Y-%m-%d")
 
 
 def check_state_date() -> tuple[bool, str]:
@@ -62,21 +64,21 @@ def check_state_date() -> tuple[bool, str]:
     except Exception as exc:
         return False, f"state.json 解析失败: {exc}"
     day = data.get("date")
-    today = today_utc()
-    if day != today:
-        return False, f"state.json 日期 {day!r} != 今天 {today!r} (脚本未运行或 state 未更新)"
-    return True, f"state.json 已更新到 {today}"
+    today_local = today()
+    if day != today_local:
+        return False, f"state.json 日期 {day!r} != 今天 {today_local!r} (脚本未运行或 state 未更新)"
+    return True, f"state.json 已更新到 {today_local}"
 
 
 def check_log_has_today() -> tuple[bool, str]:
     if not LOG_FILE.is_file():
         return False, f"spark.log 不存在: {LOG_FILE}"
-    today = today_utc()
+    today_local = today()
     try:
         text = LOG_FILE.read_text(encoding="utf-8", errors="replace")
     except Exception as exc:
         return False, f"spark.log 读取失败: {exc}"
-    lines = [ln for ln in text.splitlines() if ln.startswith(f"[{today}")]
+    lines = [ln for ln in text.splitlines() if ln.startswith(f"[{today_local}")]
     if not lines:
         return False, f"spark.log 无 {today} 的运行记录"
     # 要求当日有「收尾」: 正常完成或明确无待续(而非中途退出/自愈链失败)
@@ -143,7 +145,7 @@ def main() -> int:
 
     notify(summary)
     try:
-        FAIL_MARKER.write_text(datetime.now(timezone.utc).isoformat(), encoding="utf-8")
+        FAIL_MARKER.write_text(datetime.now().isoformat(), encoding="utf-8")
     except Exception:
         pass
     return 1

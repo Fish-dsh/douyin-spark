@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime
 
 from playwright.sync_api import Page
 
@@ -20,7 +20,7 @@ def save_screenshot(page: Page, tag: str = "dump") -> str:
     """
     try:
         SCREENSHOT_DIR.mkdir(exist_ok=True)
-        ts = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-%f")
+        ts = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
         path = SCREENSHOT_DIR / f"{ts}-{tag}.png"
         page.screenshot(path=str(path), full_page=False, timeout=15000)
         log(f"[debug] 截图已保存: {path}")
