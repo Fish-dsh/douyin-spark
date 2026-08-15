@@ -6,7 +6,7 @@ import argparse
 import random
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime
 
 from playwright.sync_api import sync_playwright
 
@@ -110,7 +110,7 @@ def run() -> None:
     args = parser.parse_args()
 
     cfg = load_config()
-    now = datetime.now(timezone.utc)
+    now = datetime.now()
     win = cfg.get("send_window") or {}
     start = win.get("start", "23:30")
     end = win.get("end", "00:30")

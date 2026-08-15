@@ -32,7 +32,7 @@ class TestHealthCheck(unittest.TestCase):
         self.tmpdir.cleanup()
 
     def _today(self):
-        return health_check.today_utc()
+        return health_check.today()
 
     def _write_state(self, day=None):
         health_check.STATE_FILE.write_text(

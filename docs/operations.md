@@ -14,17 +14,15 @@
 
 好友列表不手动配置，脚本自动扫描聊天列表中「火花需续」的好友并发送固定内容"续火花"（表情优先，文字兜底）。
 
-## 时区与时间口径（重要）
+## 时间口径（重要）
 
-**脚本内部所有时间判定一律按 UTC**：
+**脚本内部所有时间判定一律按「机器本地时」**（不用 UTC）：
 
-- `send_window` 起止（`config.json`）按 **UTC** 解析与判定；
-- `state.json` 的 `date` 用 **UTC** 日期（`datetime.now(timezone.utc)`）；
-- `health_check.py` 的「今天」也用 UTC。
+- `send_window` 起止（`config.json`）按**本地时**解析与判定（板子时区 Asia/Shanghai，窗口 23:30–00:30 即北京 23:30–00:30，cron `0 0 * * *` 的 00:00 北京时刻命中）；
+- `state.json` 的 `date` 用**本地日期**（`datetime.now()`）；
+- `health_check.py` 的「今天」也用本地时。
 
-因此**板子系统时钟必须设为 UTC**，cron `0 0 * * *` 的 00:00 即 UTC 00:00 = **北京时间 08:00**，正好落在窗口 23:30–00:30（UTC）内。若板子误设为北京时间（UTC+8），cron 00:00 = UTC 16:00，**永远不在窗口内**，会像历史事故一样静默不发送（退出码 0 无日志异常）。
-
-> 核对方法（板子）：`timedatectl` 查看 `Time zone` 是否为 UTC；`date -u` 与 `date` 应一致。改配置/改时区时必须过「四方一致」：`config.json` × `src/config.py` × crontab × 本文档。
+> 历史教训（2026-08-15）：重构时曾误用 UTC——cron 北京 00:00 = UTC 16:00，永远不在 UTC 窗口 23:30–00:30 内，会像历史事故一样静默不发送（退出码 0 无日志异常）。核对板子后已改回本地时，**勿再引入时区**。改运行时机配置必须过「四方一致」：`config.json` × `src/config.py` × crontab × 本文档。
 
 ## 健康检查（堵静默失败）
 
@@ -36,7 +34,7 @@
 .venv/bin/python health_check.py --notify-only-on-change  # 状态翻转才提醒
 ```
 
-检查项：① `runtime/state.json` 的 `date` 等于今天（UTC）；② `runtime/spark.log` 含今天的日期且有**收尾记录**（`==== 完成:` 或 `今日没有需要续火花的好友`，而非中途退出/自愈链失败）。任一不满足即失败：打印诊断到 stderr、执行 `notify_cmd`（若配置）、退出码 1。
+检查项：① `runtime/state.json` 的 `date` 等于今天（本地时）；② `runtime/spark.log` 含今天的日期且有**收尾记录**（`==== 完成:` 或 `今日没有需要续火花的好友`，而非中途退出/自愈链失败）。任一不满足即失败：打印诊断到 stderr、执行 `notify_cmd`（若配置）、退出码 1。
 
 cron 建议（板子，晚于 00:00 主任务）：
 
