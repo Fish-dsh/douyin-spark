@@ -1,0 +1,196 @@
+"""session.py 单测：浏览器会话/资源拦截/内存/登录保底。"""
+
+from __future__ import annotations
+
+import unittest
+from unittest.mock import MagicMock, patch
+
+from src.session import (
+    LAUNCH_ARGS,
+    _ensure_login,
+    block_resources,
+    close_session,
+    free_page_memory,
+    memory_report,
+    open_session,
+    save_session_state,
+)
+
+
+class TestBlockResources(unittest.TestCase):
+    def test_blocks_media_and_domains(self):
+        page = MagicMock()
+        route = MagicMock()
+        request = MagicMock()
+
+        # Test media type blocked
+        request.resource_type = "media"
+        request.url = "https://example.com/video.mp4"
+        route.request = request
+
+        block_resources(page)
+        # Get the route handler
+        handler = page.route.call_args[0][1]
+        handler(route)
+        route.abort.assert_called()
+
+    def test_blocks_specific_domains(self):
+        page = MagicMock()
+        route = MagicMock()
+        request = MagicMock()
+
+        request.resource_type = "script"
+        request.url = "https://mon.snssdk.com/track"
+        route.request = request
+
+        block_resources(page)
+        handler = page.route.call_args[0][1]
+        handler(route)
+        route.abort.assert_called()
+
+    def test_allows_other_requests(self):
+        page = MagicMock()
+        route = MagicMock()
+        request = MagicMock()
+
+        request.resource_type = "script"
+        request.url = "https://www.douyin.com/api/chat"
+        route.request = request
+
+        block_resources(page)
+        handler = page.route.call_args[0][1]
+        handler(route)
+        route.continue_.assert_called()
+
+
+class TestMemoryReport(unittest.TestCase):
+    @patch("builtins.open")
+    def test_reports_memory(self, mock_open):
+        mock_open.return_value.__enter__.return_value = iter([
+            "MemTotal: 15747000 kB\n",
+            "MemAvailable: 13509000 kB\n",
+        ])
+
+        with patch("src.session.log") as mock_log:
+            memory_report("test-tag")
+            mock_log.assert_called()
+            call_args = mock_log.call_args[0][0]
+            self.assertIn("mem:test-tag", call_args)
+            # Values are in MB (divided by 1024)
+            self.assertIn("13192", call_args)  # 13509000 / 1024 ≈ 13192
+            self.assertIn("15378", call_args)  # 15747000 / 1024 ≈ 15378
+
+    @patch("builtins.open", side_effect=OSError("no /proc/meminfo"))
+    def test_handles_missing_meminfo(self, mock_open):
+        with patch("src.session.log") as mock_log:
+            memory_report("test-tag")
+            mock_log.assert_called_once()
+            call_args = mock_log.call_args[0][0]
+            self.assertIn("mem:test-tag", call_args)
+            self.assertIn("读取内存信息失败", call_args)
+
+
+class TestFreePageMemory(unittest.TestCase):
+    def test_calls_gc_and_clears_localstorage(self):
+        page = MagicMock()
+        free_page_memory(page)
+        self.assertEqual(page.evaluate.call_count, 2)
+
+
+class TestOpenSession(unittest.TestCase):
+    def test_open_session_exists(self):
+        self.assertTrue(callable(open_session))
+
+
+class TestCloseSession(unittest.TestCase):
+    def test_closes_context_and_browser(self):
+        context = MagicMock()
+        browser = MagicMock()
+
+        close_session(browser, context)
+
+        context.close.assert_called_once()
+        browser.close.assert_called_once()
+
+    def test_handles_none_gracefully(self):
+        close_session(None, None)  # Should not raise
+
+    def test_handles_exceptions_in_close(self):
+        context = MagicMock()
+        context.close.side_effect = Exception("close failed")
+        browser = MagicMock()
+        browser.close.side_effect = Exception("close failed")
+
+        close_session(browser, context)  # Should not raise
+
+
+class TestSaveSessionState(unittest.TestCase):
+    @patch("src.session.save_state")
+    def test_saves_state(self, mock_save_state):
+        context = MagicMock()
+        cfg = {}
+
+        save_session_state(context, cfg, " (测试)")
+
+        mock_save_state.assert_called_once_with(context)
+
+    @patch("src.session.save_state", side_effect=Exception("save failed"))
+    def test_handles_save_exception(self, mock_save_state):
+        context = MagicMock()
+        cfg = {}
+
+        save_session_state(context, cfg)  # Should not raise
+
+
+class TestEnsureLogin(unittest.TestCase):
+    @patch("src.session.load_env", return_value=(None, None))
+    @patch("src.session.auto_login", None)
+    def test_no_auto_login_config_false(self, mock_load_env):
+        browser = MagicMock()
+        page = MagicMock()
+        cfg = {"auto_login": False}
+
+        with patch("src.debug.dump_page") as mock_dump:
+            mock_dump.return_value = ""
+            with self.assertRaises(SystemExit) as cm:
+                _ensure_login(browser, page, cfg)
+            self.assertEqual(cm.exception.code, 2)
+
+    @patch("src.session.load_env", return_value=("account", "password"))
+    @patch("src.session.auto_login")
+    def test_auto_login_success(self, mock_auto_login, mock_load_env):
+        browser = MagicMock()
+        page = MagicMock()
+        cfg = {"auto_login": True}
+        mock_auto_login.return_value = True
+
+        _ensure_login(browser, page, cfg)
+
+        mock_auto_login.assert_called_once_with(browser, page, "account", "password")
+
+    @patch("src.session.load_env", return_value=("account", "password"))
+    @patch("src.session.auto_login")
+    @patch("src.debug.dump_page")
+    def test_auto_login_fails_exits(self, mock_dump, mock_auto_login, mock_load_env):
+        browser = MagicMock()
+        page = MagicMock()
+        cfg = {"auto_login": True}
+        mock_auto_login.return_value = False
+        mock_dump.return_value = ""
+
+        with self.assertRaises(SystemExit) as cm:
+            _ensure_login(browser, page, cfg)
+        self.assertEqual(cm.exception.code, 2)
+
+
+class TestLaunchArgs(unittest.TestCase):
+    def test_launch_args_contains_key_flags(self):
+        self.assertIn("--disable-blink-features=AutomationControlled", LAUNCH_ARGS)
+        self.assertIn("--disable-gpu", LAUNCH_ARGS)
+        self.assertIn("--no-sandbox", LAUNCH_ARGS)
+        self.assertIn("--disable-dev-shm-usage", LAUNCH_ARGS)
+        self.assertIn("--renderer-process-limit=1", LAUNCH_ARGS)
+
+
+if __name__ == "__main__":
+    unittest.main()

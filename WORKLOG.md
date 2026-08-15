@@ -1,0 +1,66 @@
+# WORKLOG.md · 项目工作日志
+
+> 供后续会话快速接续：README 面向「怎么部署/用/配」，本文件面向「怎么一步步做出来、为什么这样做」。按时间线归档，每会话只记核心成果 + 关键决策/教训，不记过程细节。
+
+## 会话时间线
+
+- **2026-08-03 · 会话 1**：立项「抖音自动续火花」；写全局 `~/.config/opencode/AGENTS.md` 开发准则。
+- **2026-08-04~05 · 会话 2**：主维护。texts.py 避重持久化到 state.json；logrotate 轮转；纯函数单测；ruff。明确需求：每天检查续火花、按火花颜色/标签判定（不依赖识图）。
+- **2026-08-07~08 · 会话 3**：部署到板子（OrangePi Zero 3，1.5G，Debian 12，192.168.1.100）；配 cron、同步时间；装 ssh-mcp；定 sudo「图方便」方案（密码存 `~/.local/share/opencode/secret/sudo`）。
+- **2026-08-08~09 · 会话 4**：浏览器选型——弃 Lightpanda/Playwright-WebKit/API 逆向，**定 chromium**+资源拦截控内存；发送内容固化为抖音"续火花"表情（面板关闭=成功，删随机文案）；好友范围=「自动发现 need 好友全续」；修 DOM 选择器（`_JS_LAST_MSG` 误匹配）；清安卓痕迹。
+- **2026-08-09 · 会话 5**：写本 WORKLOG；补 README 开发约定。
+- **2026-08-09 · 会话 6**：约定反转→**本机优先调试**（本机装 python3.14 venv），跑通再部署板子（注意 3.14 vs 3.11 差异）。
+- **2026-08-09 · 会话 7**：自愈方案重写为 **pi + zen free**（`deepseek-v4-flash-free`，key=`public`）。`self_heal.py`：备份→AI 修→冷却→权威验证（py_compile+dry-run）→回滚；脱敏不读 .env/storage/state。教训：**遵从不靠 thinking 靠提示词铁律**（maintainer.md 命令式约束）；板子需 node≥22。
+- **2026-08-09 · 会话 8**：修「当天断火花」。核心：`spark.py` 自愈后两级重试仍失败→`sys.exit(3)`；`run_cron.sh` 捕 rc=3→冷却 180s→冷启动重跑≤3 次。
+- **2026-08-09 · 会话 8b**：review 抓 4 Critical 全修——C1 窗口 22:30-23:30→**23:30-00:30**（00:00 cron 命中跨天窗口）；C2 重试 `except Exception` 兜底 rc=3；C3 冷却移到 pi 出报告后立即（防嵌套递归自愈）；C4 瞬时故障**先重启浏览器再 AI 修**；I2 bundle 60000/每文件 800 行；I6 `start_new_session`+killpg。测试 14/14。
+- **2026-08-09 · 会话 8c**：OOM 加固。dry-run 失败重试一次+OOM 关键词识别→`inconclusive` 不回滚；门禁三态 ok/login/inconclusive 不回滚，仅 fail 回滚。17/17 通过。
+- **2026-08-09 · 会话 8d**：复盘沉淀为 AGENTS.md 第 13 章通用准则（四方一致性/逆场景/文档↔代码一致/主动 review/完成前四问/条件 auto 沉淀）。
+- **2026-08-10 · 会话 9**：mimo 视觉实测（zen 免费可看图，实测 100% 描述正确）；落地 `code-reviewer`（mimo 审查+截图诊断）/`architect`（nemotron）subagent；AGENTS.md 第 7 章改为可执行模型策略。
+- **2026-08-11 · 文档整理**：README 精简为入口（快速开始+目录+导航）；部署/运维/自愈拆入 `docs/deployment.md`、`docs/operations.md`、`docs/self-heal.md`；设计文档迁入 `docs/decisions/`（ADR，原 `docs/superpowers/specs/` 路径废弃）。
+
+## 2026-08-10 · 续火花事故（会话 9 尾）
+
+- **现象**：8/10 00:00 过后未续火花，state 仍 8/9。
+- **根因**：8/9 22:16 部署更新 `run_cron.sh` 后**丢失执行权限**（`-rw-r--r--`），cron 00:00 触发脚本但 exec 时 Permission denied，`No MTA installed, discarding output` 吞掉错误 → 脚本一行未跑、无任何日志。
+- **定位关键**：syslog 有 `(orangepi) CMD (run_cron.sh)` 触发记录但 spark.log 空 → 查 `test -x` 确认缺 x 位。
+- **修复**：`chmod +x`；手动补跑成功（发送 5 / 失败 0 / 跳过 1）。当日火花已续上。
+- **教训**：部署/更新脚本后必须 `test -x` 校验可执行；cron 失败静默难察觉，属运维盲区（建议后续加健康检查/告警）。
+
+## 2026-08-12 · 板子断网事故 + 双链路修复（会话 10）
+
+- **现象**：8/11 板子断网，网线接着、指示灯正常但实际无网络，`reboot` 才恢复；次日宿主机/WSL ping 均 100% 丢包。
+- **根因**：OrangePi Zero3 板载千兆 PHY **Motorcomm YT8531 已知缺陷**（社区大量报告：1G 空闲/低负载后"假死"，灯正常但数据断，软件无法恢复，仅断电/重启）。官方 BSP 6.1.31 已内置全部补丁（`motorcomm,keep-pll-enabled` / `auto-sleep-disabled` / `clk-out=125MHz` / `rx-delay=1800` / `tx-delay=700`），故判定为芯片自身稳定性问题，非配置缺补丁。
+- **修复 1（有线）**：NetworkManager 持久化固定 100M——`nmcli connection modify` 建 `wired-main`，`802-3-ethernet.speed 100` + `duplex full` + `auto-negotiate yes`。社区验证降 100M 可大幅减少 YT8531 假死。实测：link down/up 后仍 100M、公网通（39.7ms）。回退：`speed 0 / duplex ""` 恢复自动协商。
+- **修复 2（无线）**：9-2 主路由 2.4G/5G 同名触发 band steering，UWE5622 驱动停在「假关联」（关联+DHCP 成功但 signal 0dBm、数据不通）。强制 `802-11-wireless.band a`（5G）后稳定：-35dBm、234Mbps、公网通（49.6ms）。
+- **遗留小坑（重要）**：同名频段下网关 MAC 不同（2.4G `…80` / 5G `…81`），wlan0 频段切换后 **ARP 缓存残留旧网关 MAC** → 关联正常但数据不通（今天排查"通了又像没通"元凶）。**症状：信号满格但没网 → 先 `ip neigh flush dev wlan0` 再 ping，无需重启。**
+- **决策**：双链路就绪（有线 100M metric 100 优先 + 无线 5G metric 600 备用）；「执行前链路择优」方案按用户决定暂不启用（观察有线 100M 效果，仍假死再上）。
+- **备份**：NM 配置在板子 `/tmp/opencode-config-backup-1786515553`。
+
+## 重要约定 / 关键决策
+
+- 硬约束：板子 1.5G 内存，占用 ≤1G。
+- 引擎固定 chromium；发送固定"续火花"表情，**表情面板关闭=成功**；不指定好友，自动发现 need 全续。
+- 登录态 storage.json 复用 + 密码自动重登 + 失败退避（约 60 天有效期）。
+- 发送窗口 23:30–00:30（跨天），cron `0 0 * * *` 00:00 命中，脚本内 ±5min jitter。
+- 自愈：`self_heal.py` + pi + zen free；验证门禁三态仅 `fail` 回滚；`rc=3` → `run_cron.sh` 冷启动重跑。
+- 部署板子：文件属主统一 orangepi（scp 会变 root 导致回滚/写文件 Permission denied）；**脚本须可执行**。
+- 操作板子走 ssh-mcp（root 密钥）；scp 才退回 `sshpass -p orangepi`。
+- 本机优先调试，跑通再部署；Python 版本差异（本机 3.14 / 板子 3.11）板子真机复验。
+- **运行时生成物全部入 `runtime/`**（2026-08-12 整理）：spark.log / storage.json / state.json / login_state.json / .heal_cooldown / heal_backups/ / heal_screenshots/ / login_qr.png。路径常量 open 前 `mkdir` 兜底；代码仍留在根目录（self_heal 全量 glob `*.py` 依赖扁平布局），勿再拆 src 包。
+- **代码瘦身**（2026-08-12）：删除已废弃的 dual/pinned 身份解析链（`_read_session_identity`/`_compose_updates`/`_apply_updates`/`_write_config_atomic` + 4 个 `_JS_*` 常量）与 `spark_status.py` 的 `check_spark`/`discover_pinned_friends`/`_JS_DISCOVER_PINNED`（约 300 行）。pending 改存纯昵称字符串，`_process_friend` 返回简化为 2 元组；重复的聊天列表等待循环抽为 `_wait_chat_list`；`config.example.json` 删 `friends` 字段。三策略检测架构（class/text/icon）与自愈链路保持不动。
+
+## 已弃用
+
+- 安卓封装、douyin-agent（代聊）、番茄小说爬取、Lightpanda、Playwright-WebKit、抖音 API 逆向、texts.py 随机文案、opencode maintainer 自愈。
+
+## 待办
+
+- ~~板子自愈接入**截图视觉诊断**~~（2026-08-11 完成：`_dump_page` 截图落盘 heal_screenshots/ → `self_heal` 调 mimo 多模态判断选择器失效根因并入 bundle；失败降级纯文本，不阻塞自愈）
+- **AGENTS.md 第 13 章去重**（「完成前四问」与前 4 条准则重叠，合并精简）。
+- cron 健康检查/失败告警（本次 x 权限事故教训）。
+- **自愈 pi 引擎：保持官方 `@earendil-works` 线，不换 oh-my-pi**（2026-08-11：oh-my-pi 需 Bun/Rust 原生、更重、90% 特性用不上、无人值守生产回归风险）；hashline 不引入（日志 15/15 通过、0 回滚，编辑可靠性非瓶颈）。观察信号：若回滚/验证未通过明显上升（尤其编辑相关）→ 再调研 hash 锚定编辑低成本移植。
+
+## 当前状态
+
+- 板子 `/opt/douyin-spark/` 生产就绪：cron 00:00、窗口 23:30-00:30、自愈 rc=3 冷启动链完整、测试 17/17。
+- 本机 WSL 同款调试环境；agent 层（code-reviewer/architect）待重启 opencode 后试跑验证。

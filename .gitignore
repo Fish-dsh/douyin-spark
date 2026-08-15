@@ -1,0 +1,20 @@
+# 运行时文件
+runtime/
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+.pytest_cache/
+
+# 配置 & 凭据
+.env
+config.json
+install.log
+
+# IDE / 工具
+.ruff_cache/
+.vscode/
+.idea/
+
+# 临时文件
+*.tmp
