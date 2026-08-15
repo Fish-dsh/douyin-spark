@@ -44,8 +44,10 @@ CONFIG_FILE = BASE_DIR / "config.json"
 FAIL_MARKER = BASE_DIR / "runtime" / ".health_failed"
 
 # spark.py 正常收尾的两类日志标记(均带 [YYYY-MM-DD 前缀)
+# 注意: 无待续好友的真实日志是「今日(2026-08-15)没有需要续火花的好友, 程序结束」,
+# 日期插在中间, 故标记只用中间稳定子串, 防止与生产格式漂移。
 _COMPLETE_MARK = "==== 完成:"
-_NO_PENDING_MARK = "今日没有需要续火花的好友"
+_NO_PENDING_MARK = "没有需要续火花的好友"
 
 
 def today_utc() -> str:

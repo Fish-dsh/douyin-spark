@@ -77,10 +77,17 @@ class TestHealthCheck(unittest.TestCase):
         self.assertTrue(ok)
 
     def test_log_today_no_pending(self):
+        # 生产真实格式: 日期插在中间「今日(2026-08-15)没有需要续火花的好友」
         health_check.LOG_FILE.write_text(
-            f"[{self._today()} 00:00:01] 今日没有需要续火花的好友, 程序结束\n", encoding="utf-8")
+            f"[{self._today()} 00:00:01] 今日({self._today()})没有需要续火花的好友, 程序结束\n",
+            encoding="utf-8")
         ok, _ = health_check.check_log_has_today()
         self.assertTrue(ok)
+
+    def test_no_pending_mark_matches_production_line(self):
+        """防漂移: 无待续标记必须是生产日志行的子串(scheduler.py 输出格式)。"""
+        prod_line = f"[{self._today()} 00:00:01] 今日({self._today()})没有需要续火花的好友, 程序结束"
+        self.assertIn(health_check._NO_PENDING_MARK, prod_line)
 
     def test_log_today_without_finish(self):
         self._write_log(complete=False)

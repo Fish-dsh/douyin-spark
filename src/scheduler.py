@@ -222,6 +222,12 @@ def run() -> None:
         shared_browser = None
         reuse = cfg.get("browser_reuse", False)
         for name in pending:
+            # 防重发: 自愈门禁(--verify-send)可能已把某待续好友写入 state.json
+            # (两次发现顺序漂移场景: 门禁子进程发现顺序与主流程不一致), 再遇到时直接计为已发送
+            if name in load_state().get("sent", []):
+                log(f"【{name}】已在 state.json(可能由 verify-send 门禁发送), 跳过")
+                ok_count += 1
+                continue
             retried = False
             ai_healed = False
             while True:

@@ -302,6 +302,8 @@ def _run_pi(bundle: str) -> str:
         "--append-system-prompt", prompt_content,
         bundle,
     ]
+    # proc 预声明: subprocess.run 抛 TimeoutExpired 时赋值未完成, 直接引用会 NameError
+    proc = None
     try:
         proc = subprocess.run(
             cmd, capture_output=True, text=True,
@@ -313,7 +315,9 @@ def _run_pi(bundle: str) -> str:
         return ""
     except subprocess.TimeoutExpired:
         log(f"[heal] pi 调用超时({_PI_TIMEOUT_SEC}s)")
-        _kill_proc_group(proc)
+        # run 超时已杀死直接子进程; 此处兜底清理其孙进程组(若上一轮有遗留)
+        if proc is not None:
+            _kill_proc_group(proc)
         return ""
     if proc.returncode != 0:
         log(f"[heal] pi 退出码 {proc.returncode}: {(proc.stderr or proc.stdout or '')[:300]}")
@@ -386,6 +390,7 @@ def _looks_like_oom(out: str) -> bool:
 def _dry_run() -> str:
     """真实跑 spark.py --dry-run 验证定位链路。返回 'ok'/'login'/'fail'/'inconclusive'。"""
     cmd = [sys.executable, "spark.py", "--dry-run", "--no-jitter"]
+    proc = None  # 预声明: 超时时赋值未完成, 直接引用会 NameError
     for attempt in (1, 2):
         try:
             proc = subprocess.run(
@@ -395,7 +400,8 @@ def _dry_run() -> str:
             )
         except subprocess.TimeoutExpired:
             log(f"[heal] dry-run 第{attempt}次超时({_DRY_RUN_TIMEOUT_SEC}s)")
-            _kill_proc_group(proc)
+            if proc is not None:  # 上一轮子进程组兜底清理(本轮已由 run 超时杀死)
+                _kill_proc_group(proc)
             return "fail"
         out = (proc.stdout or "") + "\n" + (proc.stderr or "")
         if proc.returncode == 0:
@@ -421,6 +427,7 @@ def _verify_send() -> str:
     仅在窗口内才会真正发送(并写入 state.json 防重发); 窗口外/无待续好友退出码 0。
     """
     cmd = [sys.executable, "spark.py", "--verify-send", "--no-jitter"]
+    proc = None  # 预声明: 超时时赋值未完成, 直接引用会 NameError
     for attempt in (1, 2):
         try:
             proc = subprocess.run(
@@ -430,7 +437,8 @@ def _verify_send() -> str:
             )
         except subprocess.TimeoutExpired:
             log(f"[heal] verify-send 第{attempt}次超时({_DRY_RUN_TIMEOUT_SEC}s)")
-            _kill_proc_group(proc)
+            if proc is not None:  # 上一轮子进程组兜底清理(本轮已由 run 超时杀死)
+                _kill_proc_group(proc)
             return "fail"
         out = (proc.stdout or "") + "\n" + (proc.stderr or "")
         if proc.returncode == 0:

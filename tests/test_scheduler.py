@@ -298,8 +298,8 @@ class TestRunVerifySend(unittest.TestCase):
 
         def fake_load_state():
             load_state_calls["n"] += 1
-            if load_state_calls["n"] >= 2:
-                # 自愈后: 门禁已把该好友写入 state.json
+            if load_state_calls["n"] >= 3:
+                # 自愈后: 门禁已把该好友写入 state.json(第1次=run启动, 第2次=循环顶部检查)
                 return {"date": "2026-08-13", "sent": ["A"]}
             return {"date": "2026-08-13", "sent": []}
 
@@ -318,6 +318,32 @@ class TestRunVerifySend(unittest.TestCase):
 
         # 首次失败 + 自愈后重试失败 = 2 次; 门禁已发送 → 不再第 3 次重发
         self.assertEqual(calls, ["A", "A"])
+
+    @patch("src.scheduler.in_window", return_value=True)
+    @patch("src.scheduler.memory_report")
+    @patch("src.scheduler.save_session_state")
+    @patch("src.scheduler.process_friend", return_value=("ok", True))
+    def test_loop_top_skips_already_sent_in_state(self, mock_process, mock_save, mock_mem, mock_win):
+        """顺序漂移: 门禁已发送好友A(state 含 A)但 pending 仍含 A → 循环顶部跳过, 只处理 B。"""
+        calls = []
+
+        def process(page, cfg, name, dry_run):
+            calls.append(name)
+            return "ok", True
+
+        with patch("src.scheduler.close_session"), \
+             patch("src.scheduler.self_heal", return_value=False), \
+             patch("src.scheduler.free_page_memory"), \
+             patch("src.scheduler.process_friend", side_effect=process), \
+             patch("sys.argv", ["spark.py", "--force"]), \
+             patch("src.scheduler.load_config", return_value=self.cfg), \
+             patch("src.scheduler.load_state", return_value={"date": "2026-08-13", "sent": ["A"]}), \
+             patch("src.scheduler.write_state"), \
+             patch("src.scheduler.open_session", return_value=(MagicMock(), MagicMock(), MagicMock())), \
+             patch("src.scheduler.discover_pending_friends", return_value=["A", "B"]):
+            run()
+
+        self.assertEqual(calls, ["B"], "A 已在 state 中应跳过, 不重复发送")
 
 
 class TestRunDefaultBrowser(unittest.TestCase):
