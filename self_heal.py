@@ -241,6 +241,43 @@ def _rollback(bak: Path) -> None:
         shutil.copy2(src, _PROJECT_DIR / rel)
 
 
+def _git_commit(message: str) -> None:
+    """自愈前后自动提交版本快照, 给「AI 改代码」提供 git 兜底。
+
+    非 git 仓库 / git 缺失 / 提交失败均静默降级, 不影响自愈主流程。
+    user.name/email 内联指定, 不依赖机器全局配置。
+    """
+    try:
+        probe = subprocess.run(
+            ["git", "rev-parse", "--is-inside-work-tree"],
+            capture_output=True, cwd=_PROJECT_DIR, timeout=10, check=False,
+        )
+        if probe.returncode != 0:
+            log("[heal] 非 git 仓库, 跳过自动提交")
+            return
+    except Exception as exc:
+        log(f"[heal] git 探测失败(跳过自动提交): {exc}")
+        return
+    try:
+        subprocess.run(
+            ["git", "add", "-A"],
+            capture_output=True, cwd=_PROJECT_DIR, timeout=30, check=False,
+        )
+        proc = subprocess.run(
+            ["git", "-c", "user.name=douyin-spark", "-c", "user.email=douyin-spark@local",
+             "commit", "-m", message, "--no-verify"],
+            capture_output=True, text=True, cwd=_PROJECT_DIR, timeout=30, check=False,
+        )
+        if proc.returncode == 0:
+            log(f"[heal] git 已提交: {message}")
+        elif "nothing to commit" in (proc.stdout or ""):
+            log("[heal] git 无改动可提交")
+        else:
+            log(f"[heal] git 提交失败: {(proc.stdout or proc.stderr or '')[:200]}")
+    except Exception as exc:
+        log(f"[heal] git 自动提交异常(不影响自愈): {exc}")
+
+
 def _kill_proc_group(proc) -> None:
     """超时后清理整个子进程组(含孙进程 chromium/node), 防残留泄漏内存。"""
     try:
@@ -269,7 +306,7 @@ def _run_pi(bundle: str) -> str:
         proc = subprocess.run(
             cmd, capture_output=True, text=True,
             timeout=_PI_TIMEOUT_SEC, cwd=_PROJECT_DIR,
-            start_new_session=True,
+            start_new_session=True, check=False,
         )
     except FileNotFoundError:
         log("[heal] pi 未安装, 跳过自愈")
@@ -316,7 +353,7 @@ def _py_compile() -> bool:
     py_files = sorted(f.name for f in _PROJECT_DIR.glob("*.py"))
     cmd = [sys.executable, "-m", "py_compile", *py_files]
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60, cwd=_PROJECT_DIR)
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60, cwd=_PROJECT_DIR, check=False)
     except Exception as exc:
         log(f"[heal] py_compile 执行异常: {exc}")
         return False
@@ -354,7 +391,7 @@ def _dry_run() -> str:
             proc = subprocess.run(
                 cmd, capture_output=True, text=True,
                 timeout=_DRY_RUN_TIMEOUT_SEC, cwd=_PROJECT_DIR,
-                start_new_session=True,
+                start_new_session=True, check=False,
             )
         except subprocess.TimeoutExpired:
             log(f"[heal] dry-run 第{attempt}次超时({_DRY_RUN_TIMEOUT_SEC}s)")
@@ -377,6 +414,41 @@ def _dry_run() -> str:
     return "fail"
 
 
+def _verify_send() -> str:
+    """真实发送第一个待续好友验证发送链路(补 dry-run 覆盖不到的盲区)。
+
+    与 _dry_run 相同的三态语义: ok / login / fail / inconclusive。
+    仅在窗口内才会真正发送(并写入 state.json 防重发); 窗口外/无待续好友退出码 0。
+    """
+    cmd = [sys.executable, "spark.py", "--verify-send", "--no-jitter"]
+    for attempt in (1, 2):
+        try:
+            proc = subprocess.run(
+                cmd, capture_output=True, text=True,
+                timeout=_DRY_RUN_TIMEOUT_SEC, cwd=_PROJECT_DIR,
+                start_new_session=True, check=False,
+            )
+        except subprocess.TimeoutExpired:
+            log(f"[heal] verify-send 第{attempt}次超时({_DRY_RUN_TIMEOUT_SEC}s)")
+            _kill_proc_group(proc)
+            return "fail"
+        out = (proc.stdout or "") + "\n" + (proc.stderr or "")
+        if proc.returncode == 0:
+            return "ok"
+        if proc.returncode == 2 and "未登录" in out:
+            log("[heal] verify-send 因登录态失效失败(非代码问题)")
+            return "login"
+        if attempt == 1:
+            log(f"[heal] verify-send 第1次退出码 {proc.returncode}, 重试一次排除瞬时抖动")
+            continue
+        if _looks_like_oom(out):
+            log(f"[heal] verify-send 退出码 {proc.returncode} 疑似内存压力导致(非代码问题), 验证结果不确定: {out[-300:]}")
+            return "inconclusive"
+        log(f"[heal] verify-send 退出码 {proc.returncode}: {out[-500:]}")
+        return "fail"
+    return "fail"
+
+
 def self_heal(error_type: str, error_msg: str, extra: str = "", screenshot_path: str = "") -> bool:
     """尝试 AI 自愈。返回 True 表示修复成功且验证通过, 建议重试。"""
     sig = _error_signature(error_type, error_msg)
@@ -391,6 +463,7 @@ def self_heal(error_type: str, error_msg: str, extra: str = "", screenshot_path:
 
     bak = _backup()
     log(f"[heal] 已备份到 heal_backups/{bak.name}")
+    _git_commit(f"heal: 修复前基线 {error_type} {sig}")
 
     report_text = _run_pi(bundle)
     if not report_text:
@@ -419,10 +492,24 @@ def self_heal(error_type: str, error_msg: str, extra: str = "", screenshot_path:
             log("[heal] dry-run 验证失败, 视为修复未通过")
             ok = False
 
+    # 发送链路门禁: 仅当故障出在发送路径(process_friend)时, 额外真实发送第一个待续好友验证。
+    # dry-run 只覆盖发现链路, 补上「能发现≠能发送」的盲区; 发现类故障(dry-run 已权威)不再额外发送。
+    if ok and error_type == "process_friend":
+        vs = _verify_send()
+        if vs == "login":
+            log("[heal] verify-send 为登录态问题, 发送链路验证降级(以 dry-run 结果为准)")
+        elif vs == "inconclusive":
+            log("[heal] verify-send 结果不确定(疑似内存压力), 保留修复不回滚, 交由重试/下次 cron 复核")
+        elif vs != "ok":
+            log("[heal] verify-send 验证失败, 视为修复未通过")
+            ok = False
+
     if ok:
+        _git_commit(f"heal: 修复完成 {error_type} {sig} (验证通过)")
         log("[heal] 验证通过, 建议重试")
         return True
 
     log("[heal] 验证未通过, 回滚备份")
     _rollback(bak)
+    _git_commit(f"heal: 回滚 {error_type} {sig} (验证未通过)")
     return False

@@ -20,12 +20,13 @@ from pathlib import Path
 
 from playwright.sync_api import Browser, BrowserContext, Page, sync_playwright
 
+from src.config import CHAT_URL, load_env
+
 STORAGE = "storage.json"
 LOGIN_TIMEOUT = 180
 POLL_INTERVAL = 3.0
 
 BASE_URL = "https://www.douyin.com/"
-CHAT_URL = "https://www.douyin.com/chat"
 STORAGE_PATH = Path(__file__).resolve().parent / "runtime" / STORAGE
 
 # 登录弹层 / 二维码候选选择器, 任一可见即认为处于未登录(待扫码)状态。
@@ -325,7 +326,6 @@ def run_qr_login(headless: bool = False) -> None:
 # 密码登录与自动重登 (供 spark.py 无人值守调用)
 # ---------------------------------------------------------------------------
 
-ENV_FILE = Path(__file__).resolve().parent / ".env"
 LOGIN_STATE_FILE = Path(__file__).resolve().parent / "runtime" / "login_state.json"
 
 # 密码登录入口 tab 候选文本
@@ -354,26 +354,6 @@ CAPTCHA_SELECTORS = (
 
 # 自动重登失败后的最小重试间隔(秒), 避免频繁重试触发风控
 AUTO_LOGIN_MIN_INTERVAL = 3600
-
-
-def load_env() -> dict:
-    """读取同目录 .env (DOUYIN_ACCOUNT / DOUYIN_PASSWORD), 不存在返回空 dict。"""
-    env: dict = {}
-    if not ENV_FILE.is_file():
-        return env
-    try:
-        for line in ENV_FILE.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            key, _, value = line.partition("=")
-            key = key.strip().upper()
-            if not key or key in env:
-                continue
-            env[key] = value.strip().strip('"').strip("'")
-    except Exception as exc:
-        _log(f"[env] 读取 .env 失败: {exc}")
-    return env
 
 
 def _click_text(page: Page, text: str) -> bool:
@@ -535,9 +515,7 @@ def auto_login(
     避免频繁重试触发滑块/账号锁定。
     """
     if not account or not password:
-        env = load_env()
-        account = account or env.get("DOUYIN_ACCOUNT")
-        password = password or env.get("DOUYIN_PASSWORD")
+        account, password = load_env()
     if not account or not password:
         _log(
             "[auto] 未提供账号密码(.env 中 DOUYIN_ACCOUNT/DOUYIN_PASSWORD), 无法自动重登"
@@ -635,9 +613,9 @@ def main() -> None:
         return
 
     if "--password" in args:
-        env = load_env()
-        account = env.get("DOUYIN_ACCOUNT", "")
-        password = env.get("DOUYIN_PASSWORD", "")
+        account, password = load_env()
+        account = account or ""
+        password = password or ""
         if not account or not password:
             _log(
                 "[pwd] 缺少账号密码: 请在 .env 中配置 DOUYIN_ACCOUNT / DOUYIN_PASSWORD"

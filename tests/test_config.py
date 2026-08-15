@@ -75,9 +75,8 @@ class TestLoadConfig(unittest.TestCase):
     def test_invalid_json_exits(self):
         self.config_path.write_text("not valid json", encoding="utf-8")
 
-        with patch("src.config.CONFIG_FILE", self.config_path):
-            with self.assertRaises(SystemExit) as cm:
-                load_config()
+        with patch("src.config.CONFIG_FILE", self.config_path), self.assertRaises(SystemExit) as cm:
+            load_config()
         self.assertEqual(cm.exception.code, 1)
 
 

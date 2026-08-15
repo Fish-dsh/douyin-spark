@@ -1,0 +1,144 @@
+"""health_check.py 单测: 检查逻辑与告警行为(纯函数, 不依赖真实 runtime)。"""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import health_check
+
+
+class TestHealthCheck(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmpdir.name)
+        self.old = (
+            health_check.STATE_FILE,
+            health_check.LOG_FILE,
+            health_check.CONFIG_FILE,
+            health_check.FAIL_MARKER,
+        )
+        health_check.STATE_FILE = self.root / "state.json"
+        health_check.LOG_FILE = self.root / "spark.log"
+        health_check.CONFIG_FILE = self.root / "config.json"
+        health_check.FAIL_MARKER = self.root / ".health_failed"
+
+    def tearDown(self):
+        (health_check.STATE_FILE, health_check.LOG_FILE,
+         health_check.CONFIG_FILE, health_check.FAIL_MARKER) = self.old
+        self.tmpdir.cleanup()
+
+    def _today(self):
+        return health_check.today_utc()
+
+    def _write_state(self, day=None):
+        health_check.STATE_FILE.write_text(
+            json.dumps({"date": day or self._today(), "sent": []}), encoding="utf-8")
+
+    def _write_log(self, complete=True):
+        lines = [f"[{self._today()} 00:00:01] [wait] 聊天列表已就绪"]
+        if complete:
+            lines.append(f"[{self._today()} 00:00:10] ==== 完成: 发送 1 个 / 失败 0 个 ====")
+        else:
+            lines.append(f"[{self._today()} 00:00:10] [heal] 自愈后重试失败, 返回码 3")
+        health_check.LOG_FILE.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    # ---- 单项检查 ----
+
+    def test_state_missing(self):
+        ok, _ = health_check.check_state_date()
+        self.assertFalse(ok)
+
+    def test_state_stale_date(self):
+        self._write_state(day="2000-01-01")
+        ok, _ = health_check.check_state_date()
+        self.assertFalse(ok)
+
+    def test_state_today_ok(self):
+        self._write_state()
+        ok, _ = health_check.check_state_date()
+        self.assertTrue(ok)
+
+    def test_log_missing(self):
+        ok, _ = health_check.check_log_has_today()
+        self.assertFalse(ok)
+
+    def test_log_no_today(self):
+        health_check.LOG_FILE.write_text("[2000-01-01 00:00:01] x\n", encoding="utf-8")
+        ok, _ = health_check.check_log_has_today()
+        self.assertFalse(ok)
+
+    def test_log_today_complete(self):
+        self._write_log(complete=True)
+        ok, _ = health_check.check_log_has_today()
+        self.assertTrue(ok)
+
+    def test_log_today_no_pending(self):
+        health_check.LOG_FILE.write_text(
+            f"[{self._today()} 00:00:01] 今日没有需要续火花的好友, 程序结束\n", encoding="utf-8")
+        ok, _ = health_check.check_log_has_today()
+        self.assertTrue(ok)
+
+    def test_log_today_without_finish(self):
+        self._write_log(complete=False)
+        ok, _ = health_check.check_log_has_today()
+        self.assertFalse(ok)
+
+    # ---- main() 退出码与告警 ----
+
+    def test_main_exit_zero_when_healthy(self):
+        self._write_state()
+        self._write_log()
+        with patch("sys.argv", ["health_check.py", "--quiet"]):
+            self.assertEqual(health_check.main(), 0)
+
+    def test_main_exit_one_when_failed(self):
+        with patch("sys.argv", ["health_check.py", "--quiet"]), \
+             patch("health_check.notify"):
+            self.assertEqual(health_check.main(), 1)
+
+    def test_main_writes_fail_marker(self):
+        self._write_state(day="2000-01-01")
+        self._write_log()
+        with patch("sys.argv", ["health_check.py", "--quiet"]), \
+             patch("health_check.notify"):
+            self.assertEqual(health_check.main(), 1)
+        self.assertTrue(health_check.FAIL_MARKER.is_file())
+
+    def test_recovery_clears_marker(self):
+        self._write_state(day="2000-01-01")
+        self._write_log()
+        with patch("sys.argv", ["health_check.py", "--quiet"]), \
+             patch("health_check.notify"):
+            self.assertEqual(health_check.main(), 1)
+        self.assertTrue(health_check.FAIL_MARKER.is_file())
+        # 恢复健康 → 清除标记
+        self._write_state()
+        with patch("sys.argv", ["health_check.py", "--quiet"]):
+            self.assertEqual(health_check.main(), 0)
+        self.assertFalse(health_check.FAIL_MARKER.is_file())
+
+    def test_notify_only_on_change_skips_repeat(self):
+        self._write_state(day="2000-01-01")
+        self._write_log()
+        with patch("sys.argv", ["health_check.py", "--quiet", "--notify-only-on-change"]), \
+             patch("health_check.notify") as mock_notify:
+            self.assertEqual(health_check.main(), 1)
+            self.assertEqual(mock_notify.call_count, 1)
+            self.assertEqual(health_check.main(), 1)
+            self.assertEqual(mock_notify.call_count, 1, "连续失败不应重复提醒")
+
+    def test_notify_cmd_read_from_config(self):
+        health_check.CONFIG_FILE.write_text(
+            json.dumps({"notify_cmd": "echo hi > /dev/null"}), encoding="utf-8")
+        self.assertEqual(health_check.load_notify_cmd(), "echo hi > /dev/null")
+
+    def test_notify_cmd_missing_returns_none(self):
+        self.assertIsNone(health_check.load_notify_cmd())
+
+
+if __name__ == "__main__":
+    unittest.main()

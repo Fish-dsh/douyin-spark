@@ -231,6 +231,95 @@ class TestRunBrowserReuse(unittest.TestCase):
         self.assertIsNone(mock_open.call_args_list[-1].kwargs.get("browser"))
 
 
+class TestRunVerifySend(unittest.TestCase):
+    """--verify-send 门禁: 对第一个待续好友真实发送并写入 state(防重发)。"""
+
+    def setUp(self):
+        self.p = MagicMock()
+        self.patcher_playwright = patch("src.scheduler.sync_playwright")
+        self.mock_playwright = self.patcher_playwright.start()
+        self.mock_playwright.return_value.__enter__.return_value = self.p
+        self.cfg = {"send_window": {"start": "23:30", "end": "00:30"}}
+        self.addCleanup(self.patcher_playwright.stop)
+
+    @patch("src.scheduler.in_window", return_value=True)
+    @patch("src.scheduler.memory_report")
+    @patch("src.scheduler.save_session_state")
+    @patch("src.scheduler.process_friend", return_value=("ok", True))
+    def test_verify_send_sends_first_pending(self, mock_process, mock_save, mock_mem, mock_win):
+        written = {}
+
+        def fake_write(state):
+            written.clear()
+            written.update(state)
+
+        with patch("src.scheduler.close_session"), \
+             patch("sys.argv", ["spark.py", "--verify-send", "--no-jitter"]), \
+             patch("src.scheduler.load_config", return_value=self.cfg), \
+             patch("src.scheduler.load_state", return_value={"date": "2026-08-13", "sent": []}), \
+             patch("src.scheduler.write_state", side_effect=fake_write), \
+             patch("src.scheduler.open_session", return_value=(MagicMock(), MagicMock(), MagicMock())), \
+             patch("src.scheduler.discover_pending_friends", return_value=["A", "B"]), \
+             self.assertRaises(SystemExit) as cm:
+            run()
+        self.assertEqual(cm.exception.code, 0)
+        # 仅处理第一个待续好友
+        mock_process.assert_called_once()
+        self.assertEqual(written.get("sent"), ["A"])
+
+    @patch("src.scheduler.in_window", return_value=True)
+    @patch("src.scheduler.memory_report")
+    @patch("src.scheduler.save_session_state")
+    @patch("src.scheduler.process_friend", return_value=("fail", False))
+    def test_verify_send_fail_exits_1(self, mock_process, mock_save, mock_mem, mock_win):
+        with patch("src.scheduler.close_session"), \
+             patch("sys.argv", ["spark.py", "--verify-send", "--no-jitter"]), \
+             patch("src.scheduler.load_config", return_value=self.cfg), \
+             patch("src.scheduler.load_state", return_value={"date": "2026-08-13", "sent": []}), \
+             patch("src.scheduler.write_state"), \
+             patch("src.scheduler.open_session", return_value=(MagicMock(), MagicMock(), MagicMock())), \
+             patch("src.scheduler.discover_pending_friends", return_value=["A"]), \
+             self.assertRaises(SystemExit) as cm:
+            run()
+        self.assertEqual(cm.exception.code, 1)
+
+    @patch("src.scheduler.in_window", return_value=True)
+    @patch("src.scheduler.memory_report")
+    @patch("src.scheduler.save_session_state")
+    def test_heal_gate_sent_skips_resend(self, mock_save, mock_mem, mock_win):
+        """自愈门禁 verify-send 已发送该好友时, 主流程跳过重发(不出现第 3 次调用)。"""
+        calls = []
+
+        def process_raise(page, cfg, name, dry_run):
+            calls.append(name)
+            raise OSError("Target closed")
+
+        load_state_calls = {"n": 0}
+
+        def fake_load_state():
+            load_state_calls["n"] += 1
+            if load_state_calls["n"] >= 2:
+                # 自愈后: 门禁已把该好友写入 state.json
+                return {"date": "2026-08-13", "sent": ["A"]}
+            return {"date": "2026-08-13", "sent": []}
+
+        with patch("src.scheduler.close_session"), \
+             patch("src.scheduler.self_heal", return_value=True), \
+             patch("src.debug.dump_page", return_value=""), \
+             patch("src.scheduler.free_page_memory"), \
+             patch("src.scheduler.process_friend", side_effect=process_raise), \
+             patch("sys.argv", ["spark.py", "--force"]), \
+             patch("src.scheduler.load_config", return_value=self.cfg), \
+             patch("src.scheduler.load_state", side_effect=fake_load_state), \
+             patch("src.scheduler.write_state"), \
+             patch("src.scheduler.open_session", return_value=(MagicMock(), MagicMock(), MagicMock())), \
+             patch("src.scheduler.discover_pending_friends", return_value=["A"]):
+            run()
+
+        # 首次失败 + 自愈后重试失败 = 2 次; 门禁已发送 → 不再第 3 次重发
+        self.assertEqual(calls, ["A", "A"])
+
+
 class TestRunDefaultBrowser(unittest.TestCase):
     """reuse=False 默认路径: 每好友独立浏览器, 每次都全新启动。"""
 

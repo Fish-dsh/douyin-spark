@@ -10,8 +10,41 @@
 | `browser_reuse` | bool | `true` 时所有待续好友共享单个浏览器实例，每好友仅新建 context/page，省冷启动；`false` 时每好友独立浏览器（默认 `false`，防内存累积崩溃） |
 | `engine` | string | 固定 `"chromium"`（唯一支持的引擎） |
 | `friends` | array | **已废弃**，脚本固定自动发现，忽略此字段 |
+| `notify_cmd` | string | **可选**。健康检查（`health_check.py`）失败时执行的 shell 命令（如 webhook curl）。失败摘要通过环境变量 `HEALTH_FAIL_MSG` 传入；留空则不执行 |
 
 好友列表不手动配置，脚本自动扫描聊天列表中「火花需续」的好友并发送固定内容"续火花"（表情优先，文字兜底）。
+
+## 时区与时间口径（重要）
+
+**脚本内部所有时间判定一律按 UTC**：
+
+- `send_window` 起止（`config.json`）按 **UTC** 解析与判定；
+- `state.json` 的 `date` 用 **UTC** 日期（`datetime.now(timezone.utc)`）；
+- `health_check.py` 的「今天」也用 UTC。
+
+因此**板子系统时钟必须设为 UTC**，cron `0 0 * * *` 的 00:00 即 UTC 00:00 = **北京时间 08:00**，正好落在窗口 23:30–00:30（UTC）内。若板子误设为北京时间（UTC+8），cron 00:00 = UTC 16:00，**永远不在窗口内**，会像历史事故一样静默不发送（退出码 0 无日志异常）。
+
+> 核对方法（板子）：`timedatectl` 查看 `Time zone` 是否为 UTC；`date -u` 与 `date` 应一致。改配置/改时区时必须过「四方一致」：`config.json` × `src/config.py` × crontab × 本文档。
+
+## 健康检查（堵静默失败）
+
+无人值守的静默失败（cron 脚本丢执行权限、板子断网、登录失效、自愈链未收尾）不会主动报错，靠 `health_check.py` 定时巡检兜底：
+
+```bash
+.venv/bin/python health_check.py                    # 完整检查
+.venv/bin/python health_check.py --quiet            # 健康时静默（cron 用）
+.venv/bin/python health_check.py --notify-only-on-change  # 状态翻转才提醒
+```
+
+检查项：① `runtime/state.json` 的 `date` 等于今天（UTC）；② `runtime/spark.log` 含今天的日期且有**收尾记录**（`==== 完成:` 或 `今日没有需要续火花的好友`，而非中途退出/自愈链失败）。任一不满足即失败：打印诊断到 stderr、执行 `notify_cmd`（若配置）、退出码 1。
+
+cron 建议（板子，晚于 00:00 主任务）：
+
+```cron
+15 1 * * * /opt/douyin-spark/.venv/bin/python /opt/douyin-spark/health_check.py --quiet --notify-only-on-change
+```
+
+`--notify-only-on-change` 用 `runtime/.health_failed` 标记避免连续失败刷屏；恢复健康自动清除。**注意**：本脚本刻意不写 `spark.log`，避免自身的日志满足日志检查（自证循环）。
 
 ## 登录管理
 
@@ -34,6 +67,7 @@
 
 - **查看日志**：`tail -f runtime/spark.log` 实时观察；每轮结束会打印「成功 / 失败 / 跳过」统计。日志文件通过 logrotate 按天轮转，不会撑爆磁盘。
 - **手动强制发送**：`python spark.py --force` 忽略发送窗口与今日幂等限制，立即尝试给所有需续好友发送（用于补发或测试）。
+- **发送链路验证**：`python spark.py --verify-send` 窗口内对第一个待续好友真实发送并确认（自愈验证门禁用；会写 `state.json` 防重发）。
 - **重新登录**：登录态彻底失效时，重跑 `python login.py`（有头）或 `--qr`（无头截图扫码）。
 
 ## 开发约定

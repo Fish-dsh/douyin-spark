@@ -20,9 +20,11 @@
 
 1. 依赖：`python3 -m venv .venv && .venv/bin/pip install -r requirements.txt && .venv/bin/playwright install chromium`
 2. 安装自愈引擎（需要 Node.js 18+）：`apt install nodejs npm`（版本不足可走 nodesource）→ `npm install -g --ignore-scripts @earendil-works/pi-coding-agent`。
-3. 准备 `config.json`（`engine: chromium`、`friends: []` 自动发现、`send_window` 对齐 cron）。
-4. 板子上配 cron：`crontab -e` 写入 `0 0 * * * /opt/douyin-spark/run_cron.sh`，并确保脚本可执行：`chmod +x /opt/douyin-spark/run_cron.sh && chown -R orangepi:orangepi /opt/douyin-spark`（**scp/覆盖更新脚本会丢 x 位，cron 调用将 Permission denied 且无日志，务必校验**）。
-5. 建议配 512M swap 或 zram，保证 chromium 内存余量。
+3. 准备 `config.json`（`engine: chromium`、自动发现、`send_window` 对齐 cron）。
+4. **git 兜底**：项目已是 git 仓库（自愈前后自动 commit）。scp 整目录会带上 `.git`；若只传代码文件，板子上执行 `git init && git add -A && git commit -m "chore: board import"`。自愈的自动提交对 git 缺失/非仓库静默降级，不影响功能。
+5. 板子上配 cron：`crontab -e` 写入 `0 0 * * * /opt/douyin-spark/run_cron.sh`，并确保脚本可执行：`chmod +x /opt/douyin-spark/run_cron.sh && chown -R orangepi:orangepi /opt/douyin-spark`（**scp/覆盖更新脚本会丢 x 位，cron 调用将 Permission denied 且无日志，务必校验**）。
+6. **健康检查 cron**（堵静默失败，晚于主任务）：`15 1 * * * /opt/douyin-spark/.venv/bin/python /opt/douyin-spark/health_check.py --quiet --notify-only-on-change`（如需告警，先在 `config.json` 配 `notify_cmd`，见 `docs/operations.md`）。
+7. 建议配 512M swap 或 zram，保证 chromium 内存余量。
 
 ## cron 行为
 
