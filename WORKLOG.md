@@ -1,6 +1,7 @@
 # WORKLOG.md · 项目工作日志
 
 > 供后续会话快速接续：README 面向「怎么部署/用/配」，本文件面向「怎么一步步做出来、为什么这样做」。按时间线归档，每会话只记核心成果 + 关键决策/教训，不记过程细节。
+> **维护约定**：本文件由 opencode 与各 agent 共同维护；追加条目一律保持同一格式（`- **YYYY-MM-DD · 会话 N（主题）**：…` 时间线 bullet），不重排已有条目、不改写历史。
 
 ## 会话时间线
 
@@ -20,6 +21,7 @@
 - **2026-08-15 · 会话 11（评估后修复）**：按评估方案落地——① **git init** + `self_heal.py` 自愈前后自动 commit（备份前基线/修复结果/回滚结果，非 git 仓库静默降级）；② 新增 **`health_check.py`** 健康检查（state 日期=今天 + spark.log 当日有收尾记录；失败执行 `notify_cmd`、退出码 1、`--notify-only-on-change` 防刷屏；刻意不写 spark.log 防自证循环）；③ 新增 **`spark.py --verify-send`** 发送链路门禁（窗口内对第一个待续好友真实发送并确认、写 state 防重发），`self_heal` 在 `process_friend` 类故障时额外执行，补「能发现≠能发送」盲区，调度器加防重发 guard；④ **时区约定文档化**：窗口/state/健康检查全按 UTC，板子时钟须 UTC（cron 00:00 = 北京时间 08:00）；⑤ 清理：`skip_count` 死变量、jitter 误标 `[force]` 文案、`login.py` 双 `load_env` 与三处 `CHAT_URL` 统一到 `src/config.py`、`config.json` 删废弃 `friends`；⑥ **`ruff.toml`** 豁免 BLE001/S110/S112 并注释（有意兜底），补齐 `check=False`，lint 全绿；修测试 `TestRunCron` 路径 bug（读 `tests/run_cron.sh` → 项目根）。测试 145/145 通过。
 - **2026-08-15 · 会话 11b（审查修复轮）**：派独立审查代理复核关键路径，结论 1 P1 + 2 P2 + 3 P3，全部落地——**P1** `health_check` 无待续标记 `今日没有需要续火花的好友` 与生产日志 `今日(YYYY-MM-DD)没有...`（日期插值）永不匹配→健康日必误报，改为稳定子串 `没有需要续火花的好友` + 防漂移测试；**P2-1** verify-send 门禁与主流程发现顺序漂移的双发残余→阶段2循环顶部加 `state["sent"]` 检查；**P2-2** `self_heal` 三处 `subprocess.run` 超时处理器引用未绑定 `proc` → NameError 吞掉自愈收尾（不回滚不提交），`proc` 预声明为 `None` + 守卫清理；**P3** `docs/operations.md`「成功/失败/跳过」文案与实现对齐。测试 147/147、lint 全绿。审查通过项确认：notify_cmd 读写一致、send_window 四方一致、verify-send 会话配对无泄漏、防重发 guard 读磁盘 state 无并发竞态、退出码语义表未破坏、login load_env 三条路径等价、git add -A 无泄密（.env/config.json/runtime/ 均 gitignored）。
 - **2026-08-15 · 会话 11c（板子核对 + 时间口径反转）**：经 ssh 上板核对——板子时区 **Asia/Shanghai（北京时间）**、跑**旧版单体代码**（`datetime.now()` 本地时口径）、cron `0 0 * * *` 北京 00:00 命中窗口 23:30-00:30，系统一直正常工作；而**新版 `src/` 代码是 UTC 口径（重构误引入）**，若直接部署：cron 北京 00:00 = UTC 16:00 永远不在 UTC 窗口 → 静默不发送 → 火花全灭（8/10 式事故）。按用户决定（**要北京时间，不要 UTC**）选方案 C：**新代码改回本地时**——`src/scheduler.py`/`src/config.py`/`health_check.py`/`src/debug.py` 全部去掉 `timezone.utc`，窗口/state 日期/健康检查统一按本地时；文档（AGENTS.md/README/operations/checklist）同步反转。教训：**改时间口径前必须先核对板子实际时区与旧代码口径**，「四方一致」是硬门槛。另发现：板子 state 记录今晨已发 7 人，但『韩维辰爱玩热拉』19:17 仍显示灰色 need（9 天），疑似今晨发送未生效，今晚会被 state 跳过 → 火花有断风险，需留意。
+- **2026-08-15 · 会话 11d（板子同步完成 + ssh-mcp 通道落地）**：按用户要求（WORKLOG 由 opencode 维护、板子操作走 opencode 配置的 ssh-mcp）——① 新增 **`ssh_mcp.py`** 封装 ssh-mcp 调用（stdio JSON-RPC 换行帧 + `run-command`；沙箱 `~/.npm`/`~/.local/share` 只读 → `npm_config_cache`/`XDG_DATA_HOME` 重定向内置；策略禁 `su`/`sudo`=privileged 类，root 无需 sudo）；② **板子同步完成**：新版代码 + 完整 git 历史（HEAD 与本机一致）+ 健康检查 cron（`15 1 * * *`）就位；`chown orangepi` + `chmod +x`（`run_cron.sh` 在 git 中固化 +x）；`.opencode/` 入 gitignore（防自愈 `git add -A` 误纳入）、板子旧根测试文件清理；③ **板子真机验证通过**：dry-run exit 0（Python 3.11、7 人发现、state 幂等、内存 878/1483MB）、`health_check --quiet` exit 0、git status 干净。时间口径为北京时间（本地时），与 11c 反转一致。
 
 ## 2026-08-10 · 续火花事故（会话 9 尾）
 
