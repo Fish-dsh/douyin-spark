@@ -18,3 +18,6 @@ install.log
 
 # 临时文件
 *.tmp
+
+# opencode 工具状态(非项目代码)
+.opencode/
