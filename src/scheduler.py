@@ -132,6 +132,7 @@ def run() -> None:
 
     rng = random.Random()
     ok_count = fail_count = 0
+    failed_names: list[str] = []
 
     if args.force or args.no_jitter:
         log("[jitter] 跳过随机抖动 (--force/--no-jitter)")
@@ -300,7 +301,47 @@ def run() -> None:
                 log(f"【{name}】定位链路通过(未真正发送)")
             else:
                 fail_count += 1
+                failed_names.append(name)
                 log(f"【{name}】处理失败(不中断其他好友)")
+
+        # ---- 阶段3: 失败补扫 ----
+        # 首轮失败多为列表渐进渲染/瞬时故障类竞态; 收尾后换全新会话统一再给一次机会,
+        # 仍失败才计入最终 fail。state.json 幂等保证已成功好友不会被重发。
+        if failed_names and not args.dry_run:
+            log(f"[补扫] 首轮失败 {len(failed_names)} 个({', '.join(failed_names)}), 换新会话重试")
+            for name in list(failed_names):
+                if name in load_state().get("sent", []):
+                    log(f"【{name}】已在 state.json, 补扫跳过")
+                    failed_names.remove(name)
+                    ok_count += 1
+                    fail_count -= 1
+                    continue
+                fb = fctx = fpage = None
+                status, sent = "fail", False
+                try:
+                    fb, fctx, fpage = open_session(p, cfg)
+                    status, sent = process_friend(fpage, cfg, name, dry_run=False)
+                    save_session_state(fctx, cfg, tag=" (补扫)")
+                except KeyboardInterrupt:
+                    raise
+                except Exception as exc:
+                    log(f"【{name}】补扫异常: {exc}")
+                    sent = False
+                finally:
+                    if fpage is not None:
+                        free_page_memory(fpage)
+                    close_session(fb, fctx)
+                    memory_report(f"retry-{name}")
+                if sent:
+                    if name not in state["sent"]:
+                        state["sent"].append(name)
+                        write_state(state)
+                    failed_names.remove(name)
+                    ok_count += 1
+                    fail_count -= 1
+                    log(f"【{name}】补扫发送成功, state.json 已更新")
+                else:
+                    log(f"【{name}】补扫仍失败 (status={status})")
 
         if reuse and shared_browser is not None:
             close_session(shared_browser, None)
