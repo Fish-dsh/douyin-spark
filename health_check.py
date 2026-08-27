@@ -10,7 +10,8 @@
 检查项(全部通过才算健康):
 1. runtime/state.json 存在且 date == 今天(本地时)
 2. runtime/spark.log 存在、含今天的日期标记, 且当日有「收尾」记录
-   (正常完成统计 或 明确无待续好友 —— 而非中途退出/自愈链失败)
+   (正常完成统计 或 明确无待续好友 —— 而非中途退出/自愈链失败);
+   收尾统计中「失败 N 个」(N>0) 同样视为失败(部分失败=漏发好友)
 
 失败时:
 - 打印诊断到 stderr
@@ -34,6 +35,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 from datetime import datetime
@@ -50,6 +52,8 @@ FAIL_MARKER = BASE_DIR / "runtime" / ".health_failed"
 # 日期插在中间, 故标记只用中间稳定子串, 防止与生产格式漂移。
 _COMPLETE_MARK = "==== 完成:"
 _NO_PENDING_MARK = "没有需要续火花的好友"
+_COMPLETE_RE = re.compile(r"发送\s*(\d+)\s*个\s*/\s*失败\s*(\d+)\s*个")
+_FAIL_NAME_RE = re.compile(r"【(.+?)】处理失败")
 
 
 def today() -> str:
@@ -82,9 +86,31 @@ def check_log_has_today() -> tuple[bool, str]:
     if not lines:
         return False, f"spark.log 无 {today} 的运行记录"
     # 要求当日有「收尾」: 正常完成或明确无待续(而非中途退出/自愈链失败)
+    # 收尾统计里「失败 N 个」(N>0)视为部分失败 —— 有漏发好友, 同样告警。
+    # 取当日最后一次收尾统计: 冷启动重跑成功后, 失败计数会被最新收尾覆盖。
+    complete = None
+    for ln in lines:
+        if _COMPLETE_MARK in ln:
+            m = _COMPLETE_RE.search(ln)
+            if m:
+                complete = (int(m.group(1)), int(m.group(2)))
+    if complete is not None:
+        sent, failed = complete
+        if failed > 0:
+            names = []
+            for ln in lines:
+                m = _FAIL_NAME_RE.search(ln)
+                if m and m.group(1) not in names:
+                    names.append(m.group(1))
+            detail = f"收尾统计: 发送 {sent} / 失败 {failed}"
+            if names:
+                shown = ", ".join(names[:5]) + ("..." if len(names) > 5 else "")
+                detail += f" (漏发: {shown})"
+            return False, f"spark.log 今日{detail}, 存在漏发好友"
+        return True, f"spark.log 今日收尾正常 (发送 {sent} / 失败 0)"
     tail = " ".join(lines[-20:])
-    if _COMPLETE_MARK in tail or _NO_PENDING_MARK in tail:
-        return True, f"spark.log 今日有收尾记录 ({len(lines)} 行)"
+    if _NO_PENDING_MARK in tail:
+        return True, "spark.log 今日无待续好友, 正常收尾"
     return False, "spark.log 今日有记录但未见收尾(完成统计/无待续), 疑似中途失败"
 
 

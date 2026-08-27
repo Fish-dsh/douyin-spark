@@ -156,35 +156,54 @@ def xpath_text_literal(text: str) -> str:
     return sep + text.replace(sep, sep + sep) + sep
 
 
-def click_friend(page: Page, name: str):
+def _scroll_conversation_list(page: Page) -> None:
+    """滚动页面上所有可滚动容器, 促使列表渲染更深处的会话条目。"""
+    try:
+        page.evaluate(
+            """() => {
+            const els = [...document.querySelectorAll('*')].filter(
+                (e) => e.scrollHeight > e.clientHeight + 50 && e.clientHeight > 200
+            );
+            els.forEach((e) => e.scrollBy(0, e.clientHeight * 0.7));
+        }"""
+        )
+    except Exception:
+        pass
+
+
+def click_friend(page: Page, name: str, rounds: int = 6, round_wait_ms: int = 4000):
     """按昵称定位并点击好友; 返回点击到的 locator, 失败返回 None。
 
-    双策略: locator("text=") 精确文本 / xpath contains(text()) 模糊文本,
-    另附 title/data-name 属性兜底。
+    三策略: locator("text=") 精确文本 / xpath contains(text()) 模糊文本 /
+    title·data 属性兜底。会话列表为渐进渲染, 目标条目(尤其排在深处时)
+    可能晚于首条数秒甚至数十秒才挂载, 故整组策略轮询多轮, 轮间滚动列表。
     """
-    scope = page
     strategies = [
-        ("get_by_text(exact)", scope.get_by_text(name, exact=True).first),
+        ("get_by_text(exact)", page.get_by_text(name, exact=True).first),
         (
             "xpath 文本匹配",
-            scope.locator(
+            page.locator(
                 f"xpath=//*[contains(text(), {xpath_text_literal(name)})]"
             ).first,
         ),
         (
             "title/data 属性",
-            scope.locator(f"[title='{name}'], [data-name='{name}']").first,
+            page.locator(f"[title='{name}'], [data-name='{name}']").first,
         ),
     ]
-    for label, loc in strategies:
-        try:
-            loc.wait_for(state="attached", timeout=3000)
-            loc.scroll_into_view_if_needed(timeout=3000)
-            loc.click(timeout=4000)
-            log(f"[定位] 策略『{label}』命中并点击了『{name}』")
-            return loc
-        except Exception as exc:
-            log(f"[定位] 策略『{label}』未命中: {exc}")
+    for rnd in range(1, rounds + 1):
+        for label, loc in strategies:
+            try:
+                loc.wait_for(state="attached", timeout=3000)
+                loc.scroll_into_view_if_needed(timeout=3000)
+                loc.click(timeout=4000)
+                log(f"[定位] 策略『{label}』命中并点击了『{name}』(第{rnd}轮)")
+                return loc
+            except Exception as exc:
+                log(f"[定位] 第{rnd}轮 策略『{label}』未命中: {exc}")
+        if rnd < rounds:
+            _scroll_conversation_list(page)
+            page.wait_for_timeout(round_wait_ms)
     dump_page(page)
     return None
 
