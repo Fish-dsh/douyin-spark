@@ -9,8 +9,6 @@ from logutil import log
 from .debug import dump_page
 from .finder import find
 
-SEND_STICKER = "续火花"
-
 INPUT_SELECTORS = [
     "[contenteditable='true']",
     "div[contenteditable]:not([contenteditable='false'])",
