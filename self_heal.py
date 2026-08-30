@@ -246,6 +246,8 @@ def _git_commit(message: str) -> None:
 
     非 git 仓库 / git 缺失 / 提交失败均静默降级, 不影响自愈主流程。
     user.name/email 内联指定, 不依赖机器全局配置。
+
+    安全: 显式列举待提交路径(防 git add -A 误纳凭据); 暂存后二次校验敏感文件名。
     """
     try:
         probe = subprocess.run(
@@ -259,10 +261,37 @@ def _git_commit(message: str) -> None:
         log(f"[heal] git 探测失败(跳过自动提交): {exc}")
         return
     try:
+        # 显式列举, 不用 git add -A, 防止 .gitignore 被改后误纳敏感文件
+        add_targets = []
+        for pattern in ("*.py", "src/**/*.py", ".pi/**", "tests/**/*.py"):
+            add_targets.extend(str(f) for f in _PROJECT_DIR.glob(pattern))
+        add_targets.extend([
+            "AGENTS.md", "WORKLOG.md", "README.md",
+            "run_cron.sh", "ruff.toml", "requirements.txt",
+            "config.example.json", ".gitignore",
+        ])
+        # 只 add 确实存在的文件
+        existing = [f for f in add_targets if (_PROJECT_DIR / f).is_file()]
+        if not existing:
+            log("[heal] git 无待提交文件")
+            return
         subprocess.run(
-            ["git", "add", "-A"],
+            ["git", "add", "--"] + existing,
             capture_output=True, cwd=_PROJECT_DIR, timeout=30, check=False,
         )
+        # 二次校验: 检查暂存区是否包含敏感文件名(防御 .gitignore 被改)
+        check = subprocess.run(
+            ["git", "diff", "--cached", "--name-only"],
+            capture_output=True, text=True, cwd=_PROJECT_DIR, timeout=10, check=False,
+        )
+        staged = (check.stdout or "").splitlines()
+        sensitive_in_staged = [f for f in staged if any(s in f for s in (".env", "config.json", "storage.json", "state.json"))]
+        if sensitive_in_staged:
+            log(f"[heal] 暂存区含敏感文件, 撤回: {sensitive_in_staged}")
+            subprocess.run(
+                ["git", "reset", "HEAD", "--"] + sensitive_in_staged,
+                capture_output=True, cwd=_PROJECT_DIR, timeout=10, check=False,
+            )
         proc = subprocess.run(
             ["git", "-c", "user.name=douyin-spark", "-c", "user.email=douyin-spark@local",
              "commit", "-m", message, "--no-verify"],

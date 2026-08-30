@@ -208,31 +208,39 @@ def _show_login_panel(page: Page) -> None:
         _log("[action] 等待登录弹层超时, 继续轮询检测")
 
 
-def save_state(context: BrowserContext) -> None:
-    """把 context 的登录态(cookies/localStorage)写入 STORAGE。"""
+def save_state(context: BrowserContext, storage_path: str | Path | None = None) -> None:
+    """把 context 的登录态(cookies/localStorage)写入指定 storage 文件。
+
+    storage_path 为 None 时写入默认 STORAGE_PATH(兼容旧单账号调用)。
+    """
+    dest = Path(storage_path) if storage_path else STORAGE_PATH
     try:
-        STORAGE_PATH.parent.mkdir(parents=True, exist_ok=True)
-        context.storage_state(path=str(STORAGE_PATH))
-        _log(f"[state] 登录态已保存到 {STORAGE}")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        context.storage_state(path=str(dest))
+        _log(f"[state] 登录态已保存到 {dest.name}")
     except Exception as exc:
         _log(f"[state] 保存登录态失败: {exc}")
         sys.exit(1)
 
 
-def restore_state(browser: Browser) -> BrowserContext:
-    """从 STORAGE 恢复 context, 文件不存在时返回干净 context 并打日志。"""
-    if not STORAGE_PATH.is_file():
-        _log(f"[state] 未找到 {STORAGE}, 使用干净 context")
+def restore_state(browser: Browser, storage_path: str | Path | None = None) -> BrowserContext:
+    """从指定 storage 文件恢复 context, 文件不存在时返回干净 context 并打日志。
+
+    storage_path 为 None 时用默认 STORAGE_PATH(兼容旧单账号调用)。
+    """
+    src = Path(storage_path) if storage_path else STORAGE_PATH
+    if not src.is_file():
+        _log(f"[state] 未找到 {src.name}, 使用干净 context")
         return browser.new_context(
             locale="zh-CN", viewport={"width": 800, "height": 600}
         )
     try:
         context = browser.new_context(
-            storage_state=str(STORAGE_PATH),
+            storage_state=str(src),
             locale="zh-CN",
             viewport={"width": 800, "height": 600},
         )
-        _log(f"[state] 已从 {STORAGE} 恢复登录态")
+        _log(f"[state] 已从 {src.name} 恢复登录态")
         return context
     except Exception as exc:
         _log(f"[state] 恢复登录态失败({exc}), 退回干净 context")

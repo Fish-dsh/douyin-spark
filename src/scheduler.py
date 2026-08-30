@@ -41,9 +41,10 @@ def _discard_shared_browser(browser, context) -> None:
     close_session(browser, None)
 
 
-def process_friend(page, cfg: dict, name: str, dry_run: bool) -> tuple[str, bool]:
+def process_friend(page, account: dict, name: str, dry_run: bool) -> tuple[str, bool]:
     """处理单个好友; 返回 (状态, 是否已发送)。状态: ok / fail / logged_out"""
-    log(f"======== 处理好友: {name} ========")
+    acc_name = account.get("name", "?") if isinstance(account, dict) else "?"
+    log(f"======== 处理好友: {name} (账号 {acc_name}) ========")
 
     try:
         page.goto(CHAT_URL, wait_until="domcontentloaded", timeout=30000)
@@ -100,8 +101,220 @@ def process_friend(page, cfg: dict, name: str, dry_run: bool) -> tuple[str, bool
     return "fail", False
 
 
+def process_account(
+    p, account: dict, cfg: dict, now, start: str, end: str,
+    force: bool, dry_run: bool, verify_send: bool,
+) -> int:
+    """处理单个账号的全流程(发现→发送); 返回退出码。"""
+    name = account["name"]
+    state = load_state(account)
+    today = now.strftime("%Y-%m-%d")
+    if state.get("date") != today:
+        state = {"date": today, "sent": []}
+        write_state(account, state)
+
+    log(f"==================== 账号: {name} ====================")
+    with sync_playwright() as p2:
+        # ---- 阶段1: 发现会话 ----
+        browser = context = page = None
+        try:
+            browser, context, page = open_session(p2, cfg, account)
+            log("[wait] 聊天列表已就绪")
+
+            pending = discover_pending_friends(page, cfg, state, today, force, dry_run)
+
+            if not pending:
+                log(f"今日({today})没有需要续火花的好友, 账号 {name} 结束")
+                close_session(browser, context)
+                return 0
+
+            if not force and not in_window(now, start, end):
+                log(f"【窗口外】发现 {len(pending)} 个好友待续, 但当前不在发送窗口({start}-{end}), 跳过发送")
+                for fname in pending:
+                    log(f"  - {fname}")
+                close_session(browser, context)
+                return 0
+
+            save_session_state(context, account, tag=" (发现阶段)")
+        except KeyboardInterrupt:
+            log("用户中断 (Ctrl+C)")
+            sys.exit(130)
+        except HealRetryFailed as exc:
+            log(f"自愈后重试仍失败, 返回码 3 交由 cron 脚本冷启动重跑: {exc}")
+            close_session(browser, context)
+            return 3
+        except Exception as exc:
+            log(f"发现阶段异常: {exc}")
+            from .debug import dump_page
+            dump_page(page)
+            close_session(browser, context)
+            return 1
+        finally:
+            close_session(browser, context)
+            memory_report("discovery-closed")
+
+        # ---- 发送链路门禁 (--verify-send) ----
+        if verify_send:
+            if not pending:
+                log("[verify-send] 无待续好友, 发送链路验证通过(无可验证对象)")
+                return 0
+            fname = pending[0]
+            log(f"[verify-send] 对『{fname}』执行真实发送验证 (账号 {name})")
+            fb = fctx = fpage = None
+            try:
+                fb, fctx, fpage = open_session(p2, cfg, account)
+                status, sent = process_friend(fpage, account, fname, dry_run=False)
+                save_session_state(fctx, account, tag=" (verify-send)")
+            except KeyboardInterrupt:
+                raise
+            except Exception as exc:
+                log(f"[verify-send] 验证发送异常: {exc}")
+                status, sent = "fail", False
+            finally:
+                if fpage is not None:
+                    free_page_memory(fpage)
+                close_session(fb, fctx)
+                memory_report("verify-send")
+            if sent:
+                if fname not in state["sent"]:
+                    state["sent"].append(fname)
+                    write_state(account, state)
+                log("[verify-send] 发送成功并确认, 门禁通过")
+                return 0
+            log(f"[verify-send] 发送未确认成功 (status={status}), 门禁失败")
+            return 1
+
+        # ---- 阶段2: 发送会话 ----
+        shared_browser = None
+        reuse = cfg.get("browser_reuse", False)
+        ok_count = fail_count = 0
+        failed_names: list[str] = []
+        for fname in pending:
+            if fname in load_state(account).get("sent", []):
+                log(f"【{fname}】已在 state.json(可能由 verify-send 门禁发送), 跳过")
+                ok_count += 1
+                continue
+            retried = False
+            ai_healed = False
+            while True:
+                fb = fctx = fpage = None
+                try:
+                    fb, fctx, fpage = open_session(p2, cfg, account, browser=shared_browser)
+                    if reuse and shared_browser is None:
+                        shared_browser = fb
+                    status, sent = process_friend(fpage, account, fname, dry_run)
+                    save_session_state(fctx, account, tag=" (发送后)")
+                    log(f"【{fname}】会话已关闭, 登录态已刷新保存")
+                except KeyboardInterrupt:
+                    raise
+                except Exception as exc:
+                    log(f"【{fname}】处理异常: {exc}")
+                    is_critical = isinstance(exc, _HEALABLE_ERRORS) or "Target closed" in str(exc)
+                    if is_critical and not retried:
+                        log(f"【{fname}】瞬时故障, 先重启浏览器重试(不启动 AI)")
+                        if reuse:
+                            _discard_shared_browser(shared_browser, fctx)
+                            fctx = None
+                            shared_browser = None
+                        retried = True
+                        continue
+                    shot = ""
+                    if fpage is not None:
+                        from .debug import dump_page
+                        shot = dump_page(fpage)
+                    if is_critical and not ai_healed and self_heal(
+                        "process_friend", str(exc), f"friend={fname}", screenshot_path=shot
+                    ):
+                        log(f"【{fname}】AI 修复完成, 重启浏览器重试")
+                        if reuse:
+                            _discard_shared_browser(shared_browser, fctx)
+                            fctx = None
+                            shared_browser = None
+                        ai_healed = True
+                        if fname in load_state(account).get("sent", []):
+                            log(f"【{fname}】自愈门禁 verify-send 已发送, 跳过重发")
+                            status, sent = "ok", True
+                            break
+                        continue
+                    status, sent = "fail", False
+                    if reuse and is_critical:
+                        log(f"【{fname}】复用模式: 丢弃故障共享浏览器, 下个好友重建")
+                        _discard_shared_browser(shared_browser, fctx)
+                        fctx = None
+                        shared_browser = None
+                finally:
+                    if fpage is not None:
+                        free_page_memory(fpage)
+                    close_session(None if reuse else fb, fctx)
+                    memory_report(f"friend-{fname}")
+                break
+
+            if status == "logged_out":
+                log("[中断] 登录态失效, 停止处理剩余好友")
+                break
+            if sent:
+                if fname not in state["sent"]:
+                    state["sent"].append(fname)
+                    write_state(account, state)
+                log(f"【{fname}】发送成功, state.json 已更新")
+                ok_count += 1
+            elif status == "ok":
+                ok_count += 1
+                log(f"【{fname}】定位链路通过(未真正发送)")
+            else:
+                fail_count += 1
+                failed_names.append(fname)
+                log(f"【{fname}】处理失败(不中断其他好友)")
+
+        # ---- 阶段3: 失败补扫 ----
+        retry_ok = retry_fail = 0
+        if failed_names and not dry_run:
+            log(f"[补扫] 首轮失败 {len(failed_names)} 个({', '.join(failed_names)}), 换新会话重试")
+            for fname in failed_names:
+                if fname in load_state(account).get("sent", []):
+                    log(f"【{fname}】已在 state.json, 补扫跳过")
+                    retry_ok += 1
+                    continue
+                fb = fctx = fpage = None
+                status, sent = "fail", False
+                try:
+                    fb, fctx, fpage = open_session(p2, cfg, account)
+                    status, sent = process_friend(fpage, account, fname, dry_run=False)
+                    save_session_state(fctx, account, tag=" (补扫)")
+                except KeyboardInterrupt:
+                    raise
+                except Exception as exc:
+                    log(f"【{fname}】补扫异常: {exc}")
+                    sent = False
+                finally:
+                    if fpage is not None:
+                        free_page_memory(fpage)
+                    close_session(fb, fctx)
+                    memory_report(f"retry-{fname}")
+                if sent:
+                    if fname not in state["sent"]:
+                        state["sent"].append(fname)
+                        write_state(account, state)
+                    retry_ok += 1
+                    log(f"【{fname}】补扫发送成功, state.json 已更新")
+                else:
+                    retry_fail += 1
+                    log(f"【{fname}】补扫仍失败 (status={status})")
+            ok_count += retry_ok
+            fail_count = fail_count - retry_ok + retry_fail
+
+        if reuse and shared_browser is not None:
+            close_session(shared_browser, None)
+            memory_report("session-closed")
+
+        log(
+            f"==== 账号 {name} 完成: 发送 {ok_count} 个 / 失败 {fail_count} 个 ===="
+        )
+    return 0
+
+
 def run() -> None:
-    parser = argparse.ArgumentParser(description="抖音网页版自动续火花")
+    parser = argparse.ArgumentParser(description="抖音网页版自动续火花(多账号)")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true", help="演练定位链路, 不真正发送")
     mode.add_argument("--verify-send", action="store_true", help="发送链路门禁: 窗口内对第一个待续好友真实发送并确认(自愈验证用)")
@@ -124,16 +337,12 @@ def run() -> None:
     elif not in_win:
         log(f"【演练模式: 不在发送窗口 {start}-{end}(当前 {now:%H:%M})，仅定位不发送】")
 
-    state = load_state()
-    today = now.strftime("%Y-%m-%d")
-    if state.get("date") != today:
-        state = {"date": today, "sent": []}
-        write_state(state)
+    accounts = cfg.get("accounts") or []
+    if not accounts:
+        log("【config.json 中未配置 accounts, 无可处理的账号】")
+        return
 
     rng = random.Random()
-    ok_count = fail_count = 0
-    failed_names: list[str] = []
-
     if args.force or args.no_jitter:
         log("[jitter] 跳过随机抖动 (--force/--no-jitter)")
     else:
@@ -144,209 +353,15 @@ def run() -> None:
         else:
             log(f"[jitter] 随机提前 {-jitter_sec // 60}分{-jitter_sec % 60}秒(窗口内仍允许发送)")
 
-    with sync_playwright() as p:
-        # ---- 阶段1: 发现会话（收集待发送好友, 用完即关） ----
-        browser = context = page = None
-        try:
-            browser, context, page = open_session(p, cfg)
-            log("[wait] 聊天列表已就绪")
-
-            pending = discover_pending_friends(page, cfg, state, today, args.force, args.dry_run)
-
-            if not pending:
-                log(f"今日({today})没有需要续火花的好友, 程序结束")
-                close_session(browser, context)
-                sys.exit(0)
-
-            if not in_win:
-                log(f"【窗口外】发现 {len(pending)} 个好友待续, 但当前不在发送窗口({start}-{end}), 跳过发送")
-                for name in pending:
-                    log(f"  - {name}")
-                close_session(browser, context)
-                sys.exit(0)
-
-            save_session_state(context, cfg, tag=" (发现阶段)")
-        except KeyboardInterrupt:
-            log("用户中断 (Ctrl+C)")
-            sys.exit(130)
-        except HealRetryFailed as exc:
-            log(f"自愈后重试仍失败, 返回码 3 交由 cron 脚本冷启动重跑: {exc}")
-            close_session(browser, context)
-            sys.exit(3)
-        except Exception as exc:
-            log(f"发现阶段异常: {exc}")
-            from .debug import dump_page
-            dump_page(page)
-            close_session(browser, context)
-            sys.exit(1)
-        finally:
-            close_session(browser, context)
-            memory_report("discovery-closed")
-
-        # ---- 发送链路门禁 (--verify-send): 窗口内对第一个待续好友真实发送并确认 ----
-        # 供 self_heal 在修复代码后权威验证「能发现≠能发送」的盲区。
-        # 窗口策略由顶部 in_win 判定统一把关: 窗口外 verify-send 与普通运行一样直接退出, 不发送。
-        if args.verify_send:
-            if not pending:
-                log("[verify-send] 无待续好友, 发送链路验证通过(无可验证对象)")
-                sys.exit(0)
-            name = pending[0]
-            log(f"[verify-send] 对『{name}』执行真实发送验证")
-            fb = fctx = fpage = None
-            try:
-                fb, fctx, fpage = open_session(p, cfg)
-                status, sent = process_friend(fpage, cfg, name, dry_run=False)
-                save_session_state(fctx, cfg, tag=" (verify-send)")
-            except KeyboardInterrupt:
-                raise
-            except Exception as exc:
-                log(f"[verify-send] 验证发送异常: {exc}")
-                status, sent = "fail", False
-            finally:
-                if fpage is not None:
-                    free_page_memory(fpage)
-                close_session(fb, fctx)
-                memory_report("verify-send")
-            if sent:
-                # 写 state.json 防主流程/重试对同一好友重复发送
-                if name not in state["sent"]:
-                    state["sent"].append(name)
-                    write_state(state)
-                log("[verify-send] 发送成功并确认, 门禁通过")
-                sys.exit(0)
-            log(f"[verify-send] 发送未确认成功 (status={status}), 门禁失败")
-            sys.exit(1)
-
-        # ---- 阶段2: 发送会话 ----
-        # 默认每好友独立浏览器(防内存累积崩溃); 开启 browser_reuse 时共享单个浏览器,
-        # 每好友仅新建 context/page, 省冷启动但需注意内存。
-        shared_browser = None
-        reuse = cfg.get("browser_reuse", False)
-        for name in pending:
-            # 防重发: 自愈门禁(--verify-send)可能已把某待续好友写入 state.json
-            # (两次发现顺序漂移场景: 门禁子进程发现顺序与主流程不一致), 再遇到时直接计为已发送
-            if name in load_state().get("sent", []):
-                log(f"【{name}】已在 state.json(可能由 verify-send 门禁发送), 跳过")
-                ok_count += 1
-                continue
-            retried = False
-            ai_healed = False
-            while True:
-                fb = fctx = fpage = None
-                try:
-                    fb, fctx, fpage = open_session(p, cfg, browser=shared_browser)
-                    if reuse and shared_browser is None:
-                        shared_browser = fb
-                    status, sent = process_friend(fpage, cfg, name, args.dry_run)
-                    save_session_state(fctx, cfg, tag=" (发送后)")
-                    log(f"【{name}】会话已关闭, 登录态已刷新保存")
-                except KeyboardInterrupt:
-                    raise
-                except Exception as exc:
-                    log(f"【{name}】处理异常: {exc}")
-                    is_critical = isinstance(exc, _HEALABLE_ERRORS) or "Target closed" in str(exc)
-                    if is_critical and not retried:
-                        log(f"【{name}】瞬时故障, 先重启浏览器重试(不启动 AI)")
-                        if reuse:
-                            _discard_shared_browser(shared_browser, fctx)
-                            fctx = None
-                            shared_browser = None
-                        retried = True
-                        continue
-                    shot = ""
-                    if fpage is not None:
-                        from .debug import dump_page
-                        shot = dump_page(fpage)
-                    if is_critical and not ai_healed and self_heal(
-                        "process_friend", str(exc), f"friend={name}", screenshot_path=shot
-                    ):
-                        log(f"【{name}】AI 修复完成, 重启浏览器重试")
-                        if reuse:
-                            _discard_shared_browser(shared_browser, fctx)
-                            fctx = None
-                            shared_browser = None
-                        ai_healed = True
-                        # 自愈门禁(--verify-send)可能已对该好友真实发送并写入 state.json, 避免重发
-                        if name in load_state().get("sent", []):
-                            log(f"【{name}】自愈门禁 verify-send 已发送, 跳过重发")
-                            status, sent = "ok", True
-                            break
-                        continue
-                    status, sent = "fail", False
-                    # 关键故障且重试/AI 均未翻篇: 丢弃故障浏览器, 避免带病复用毒化后续好友
-                    if reuse and is_critical:
-                        log(f"【{name}】复用模式: 丢弃故障共享浏览器, 下个好友重建")
-                        _discard_shared_browser(shared_browser, fctx)
-                        fctx = None
-                        shared_browser = None
-                finally:
-                    # 复用模式: 保留共享浏览器仅关 context; 否则连浏览器一起关
-                    if fpage is not None:
-                        free_page_memory(fpage)
-                    close_session(None if reuse else fb, fctx)
-                    memory_report(f"friend-{name}")
-                break
-
-            if status == "logged_out":
-                log("[中断] 登录态失效, 停止处理剩余好友")
-                break
-            if sent:
-                if name not in state["sent"]:
-                    state["sent"].append(name)
-                    write_state(state)
-                log(f"【{name}】发送成功, state.json 已更新")
-                ok_count += 1
-            elif status == "ok":
-                ok_count += 1
-                log(f"【{name}】定位链路通过(未真正发送)")
-            else:
-                fail_count += 1
-                failed_names.append(name)
-                log(f"【{name}】处理失败(不中断其他好友)")
-
-        # ---- 阶段3: 失败补扫 ----
-        # 首轮失败多为列表渐进渲染/瞬时故障类竞态; 收尾后换全新会话统一再给一次机会,
-        # 仍失败才计入最终 fail。state.json 幂等保证已成功好友不会被重发。
-        if failed_names and not args.dry_run:
-            log(f"[补扫] 首轮失败 {len(failed_names)} 个({', '.join(failed_names)}), 换新会话重试")
-            for name in list(failed_names):
-                if name in load_state().get("sent", []):
-                    log(f"【{name}】已在 state.json, 补扫跳过")
-                    failed_names.remove(name)
-                    ok_count += 1
-                    fail_count -= 1
-                    continue
-                fb = fctx = fpage = None
-                status, sent = "fail", False
-                try:
-                    fb, fctx, fpage = open_session(p, cfg)
-                    status, sent = process_friend(fpage, cfg, name, dry_run=False)
-                    save_session_state(fctx, cfg, tag=" (补扫)")
-                except KeyboardInterrupt:
-                    raise
-                except Exception as exc:
-                    log(f"【{name}】补扫异常: {exc}")
-                    sent = False
-                finally:
-                    if fpage is not None:
-                        free_page_memory(fpage)
-                    close_session(fb, fctx)
-                    memory_report(f"retry-{name}")
-                if sent:
-                    if name not in state["sent"]:
-                        state["sent"].append(name)
-                        write_state(state)
-                    failed_names.remove(name)
-                    ok_count += 1
-                    fail_count -= 1
-                    log(f"【{name}】补扫发送成功, state.json 已更新")
-                else:
-                    log(f"【{name}】补扫仍失败 (status={status})")
-
-        if reuse and shared_browser is not None:
-            close_session(shared_browser, None)
-            memory_report("session-closed")
-
-    log(
-        f"==== 完成: 发送 {ok_count} 个 / 失败 {fail_count} 个 ===="
-    )
+    # 逐账号处理
+    for idx, account in enumerate(accounts):
+        if account.get("password") or account.get("account"):
+            rc = process_account(
+                None, account, cfg, now, start, end,
+                args.force, args.dry_run, args.verify_send,
+            )
+            # verify-send 为一次性门禁: 只对第一个账号执行后即退出
+            if args.verify_send or rc != 0:
+                sys.exit(rc)
+        else:
+            log(f"【账号 {account.get('name', idx)} 未配置 account/password, 跳过】")

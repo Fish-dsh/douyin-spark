@@ -9,7 +9,7 @@ from playwright.sync_api import Browser, BrowserContext, Page
 from login import auto_login, is_logged_in, save_state
 from logutil import log
 
-from .config import CHAT_URL, load_env
+from .config import CHAT_URL, get_account_storage_file
 
 LAUNCH_ARGS = [
     "--disable-blink-features=AutomationControlled",
@@ -80,24 +80,26 @@ def free_page_memory(page: Page) -> None:
 
 
 def open_session(
-    p, cfg: dict, browser: Browser | None = None
+    p, cfg: dict, account: dict, browser: Browser | None = None
 ) -> tuple[Browser, BrowserContext, Page]:
     """启动会话并导航到聊天页, 返回 (browser, context, page)。
 
     传入 browser 时复用该实例(多好友共享浏览器, 省冷启动), 否则新建。
+    account: 包含 name, storage_file 等信息的账号配置
     """
     from login import restore_state
     if browser is None:
         browser = p.chromium.launch(headless=True, args=LAUNCH_ARGS)
         memory_report("launch")
-    context = restore_state(browser)
+    storage_file = get_account_storage_file(account)
+    context = restore_state(browser, storage_file)
     page = context.new_page()
     if cfg.get("block_resources", True):
         block_resources(page)
     page.goto(CHAT_URL, wait_until="commit", timeout=60000)
     page.wait_for_timeout(1500)
     if not is_logged_in(page):
-        _ensure_login(browser, page, cfg)
+        _ensure_login(browser, page, cfg, account)
     from .finder import wait_chat_list
     wait_chat_list(page)
     memory_report("session-ready")
@@ -118,38 +120,46 @@ def close_session(browser: Browser | None, context: BrowserContext | None) -> No
         log(f"[session] browser 关闭失败: {exc}")
 
 
-def _ensure_login(browser: Browser, page: Page, cfg: dict) -> None:
+def _ensure_login(browser: Browser, page: Page, cfg: dict, account: dict | None = None) -> None:
     """未登录时按配置尝试自动登录; 无法登录则打印指引并 sys.exit(2)。"""
-    account, password = load_env()
-    if cfg.get("auto_login") and auto_login is not None and account and password:
-        log("[登录] 检测到 .env 中 DOUYIN_ACCOUNT/DOUYIN_PASSWORD, 调用 auto_login")
+    account = account or {}
+    acc_name = account.get("name", "default")
+    acc_cred = (account.get("account"), account.get("password"))
+    # 账号 dict 未带凭据时回退 .env(兼容只配置单账号凭据于 .env 的部署)
+    if not acc_cred[0] or not acc_cred[1]:
+        from .config import load_env
+        if not acc_cred[0]:
+            acc_cred = load_env()
+    if cfg.get("auto_login") and auto_login is not None and acc_cred[0] and acc_cred[1]:
+        log(f"[登录] 账号 {acc_name} 使用配置的账号密码自动登录")
         try:
-            ok = bool(auto_login(browser, page, account, password))
+            ok = bool(auto_login(browser, page, acc_cred[0], acc_cred[1]))
         except Exception as exc:
             log(f"[登录] auto_login 执行异常: {exc}")
             ok = False
         if ok:
-            log("[登录] 账号密码自动登录成功")
+            log(f"[登录] 账号 {acc_name} 自动登录成功")
             return
         log("[登录] auto_login 未能完成登录, 转人工扫码")
     elif not cfg.get("auto_login"):
         log("[登录] config.auto_login 为 false, 跳过自动登录")
     elif auto_login is None:
         log("[登录] login.py 暂未提供 auto_login 接口, 跳过自动登录")
-    elif not account or not password:
-        log("[登录] .env 缺少 DOUYIN_ACCOUNT/DOUYIN_PASSWORD, 跳过密码重登")
+    else:
+        log(f"[登录] 账号 {acc_name} 缺少 account/password 配置, 跳过密码重登")
     from .debug import dump_page
     dump_page(page)
     log(
-        "【未登录】请运行 .venv/bin/python login.py --qr 查看二维码图片扫码，或检查 .env 是否配置 DOUYIN_ACCOUNT/DOUYIN_PASSWORD"
+        f"【未登录】账号 {acc_name} 请运行 .venv/bin/python login.py --qr 查看二维码图片扫码，或检查 config.json 账号配置"
     )
     sys.exit(2)
 
 
-def save_session_state(context: BrowserContext, cfg: dict, tag: str = "") -> None:
-    """保存登录态到 storage.json。"""
+def save_session_state(context: BrowserContext, account: dict, tag: str = "") -> None:
+    """保存登录态到账号专用的 storage 文件。"""
     try:
-        save_state(context)
-        log(f"登录态已保存{tag} (storage.json)")
+        storage_file = get_account_storage_file(account)
+        save_state(context, storage_file)
+        log(f"登录态已保存{tag} ({storage_file.name})")
     except Exception as exc:
         log(f"[state] 保存登录态失败: {exc}")
