@@ -17,7 +17,8 @@ from logutil import log
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 CONFIG_FILE = BASE_DIR / "config.json"
-STATE_FILE = BASE_DIR / "runtime" / "state.json"
+RUNTIME_DIR = BASE_DIR / "runtime"
+STATE_FILE = RUNTIME_DIR / "state.json"
 ENV_FILE = BASE_DIR / ".env"
 CHAT_URL = "https://www.douyin.com/chat"
 
@@ -41,13 +42,40 @@ def load_config() -> dict:
         cfg["block_resources"] = True
     if "browser_reuse" not in cfg:
         cfg["browser_reuse"] = False
+    if "accounts" not in cfg:
+        log("警告: config.json 缺少 accounts 字段，使用空列表")
+        cfg["accounts"] = []
+    # 为每个账号补全默认文件名
+    for i, acc in enumerate(cfg["accounts"]):
+        if "storage_file" not in acc:
+            acc["storage_file"] = f"storage_{acc.get('name', f'account{i}')}.json"
+        if "state_file" not in acc:
+            acc["state_file"] = f"state_{acc.get('name', f'account{i}')}.json"
     return cfg
 
 
-def load_state() -> dict:
-    if STATE_FILE.is_file():
+def get_account_state_file(account: dict) -> Path:
+    """获取指定账号的 state 文件路径(优先用配置的 state_file)。"""
+    name = account.get("name", "default")
+    return RUNTIME_DIR / account.get("state_file", f"state_{name}.json")
+
+
+def get_account_storage_file(account: dict) -> Path:
+    """获取指定账号的 storage 文件路径(优先用配置的 storage_file)。"""
+    name = account.get("name", "default")
+    return RUNTIME_DIR / account.get("storage_file", f"storage_{name}.json")
+
+
+def load_state(account: dict | str | None = None) -> dict:
+    if account is None:
+        state_file = STATE_FILE
+    elif isinstance(account, str):
+        state_file = RUNTIME_DIR / f"state_{account}.json"
+    else:
+        state_file = get_account_state_file(account)
+    if state_file.is_file():
         try:
-            data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+            data = json.loads(state_file.read_text(encoding="utf-8"))
             if isinstance(data, dict) and "sent" in data:
                 return data
         except Exception:
@@ -55,11 +83,17 @@ def load_state() -> dict:
     return {"date": "", "sent": []}
 
 
-def write_state(state: dict) -> None:
-    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-    tmp = STATE_FILE.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(str(tmp), str(STATE_FILE))
+def write_state(state_or_name: dict | str, state: dict | None = None) -> None:
+    """双形态: write_state(state) 旧单账号(写默认 STATE_FILE);
+    write_state(account, state) 多账号。"""
+    if isinstance(state_or_name, dict) and state is None:
+        state_file, sdata = STATE_FILE, state_or_name
+    else:
+        state_file, sdata = get_account_state_file(state_or_name), state
+    state_file.parent.mkdir(parents=True, exist_ok=True)
+    tmp = state_file.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(sdata, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(str(tmp), str(state_file))
 
 
 def in_window(now: datetime, start: str, end: str) -> bool:

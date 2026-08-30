@@ -128,58 +128,57 @@ class TestSaveSessionState(unittest.TestCase):
     @patch("src.session.save_state")
     def test_saves_state(self, mock_save_state):
         context = MagicMock()
-        cfg = {}
+        account = {"name": "main"}
 
-        save_session_state(context, cfg, " (测试)")
+        save_session_state(context, account, " (测试)")
 
-        mock_save_state.assert_called_once_with(context)
+        mock_save_state.assert_called_once_with(context, unittest.mock.ANY)
 
     @patch("src.session.save_state", side_effect=Exception("save failed"))
     def test_handles_save_exception(self, mock_save_state):
         context = MagicMock()
-        cfg = {}
+        account = {"name": "main"}
 
-        save_session_state(context, cfg)  # Should not raise
+        save_session_state(context, account)  # Should not raise
 
 
 class TestEnsureLogin(unittest.TestCase):
-    @patch("src.session.load_env", return_value=(None, None))
-    @patch("src.session.auto_login", None)
-    def test_no_auto_login_config_false(self, mock_load_env):
+    def test_no_auto_login_config_false(self):
         browser = MagicMock()
         page = MagicMock()
         cfg = {"auto_login": False}
+        account = {"name": "main", "account": "acc", "password": "pwd"}
 
         with patch("src.debug.dump_page") as mock_dump:
             mock_dump.return_value = ""
             with self.assertRaises(SystemExit) as cm:
-                _ensure_login(browser, page, cfg)
+                _ensure_login(browser, page, cfg, account)
             self.assertEqual(cm.exception.code, 2)
 
-    @patch("src.session.load_env", return_value=("account", "password"))
     @patch("src.session.auto_login")
-    def test_auto_login_success(self, mock_auto_login, mock_load_env):
+    def test_auto_login_success(self, mock_auto_login):
         browser = MagicMock()
         page = MagicMock()
         cfg = {"auto_login": True}
+        account = {"name": "main", "account": "13800138000", "password": "secret"}
         mock_auto_login.return_value = True
 
-        _ensure_login(browser, page, cfg)
+        _ensure_login(browser, page, cfg, account)
 
-        mock_auto_login.assert_called_once_with(browser, page, "account", "password")
+        mock_auto_login.assert_called_once_with(browser, page, "13800138000", "secret")
 
-    @patch("src.session.load_env", return_value=("account", "password"))
     @patch("src.session.auto_login")
     @patch("src.debug.dump_page")
-    def test_auto_login_fails_exits(self, mock_dump, mock_auto_login, mock_load_env):
+    def test_auto_login_fails_exits(self, mock_dump, mock_auto_login):
         browser = MagicMock()
         page = MagicMock()
         cfg = {"auto_login": True}
+        account = {"name": "main", "account": "13800138000", "password": "secret"}
         mock_auto_login.return_value = False
         mock_dump.return_value = ""
 
         with self.assertRaises(SystemExit) as cm:
-            _ensure_login(browser, page, cfg)
+            _ensure_login(browser, page, cfg, account)
         self.assertEqual(cm.exception.code, 2)
 
 

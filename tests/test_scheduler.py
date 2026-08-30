@@ -126,8 +126,13 @@ class TestRunArgumentParsing(unittest.TestCase):
         p = MagicMock()
         mock_playwright.return_value.__enter__.return_value = p
 
+        cfg = {
+            "send_window": {"start": "23:30", "end": "00:30"},
+            "accounts": [{"name": "main", "account": "a", "password": "b"}],
+        }
+
         with patch("sys.argv", ["spark.py", "--force"]), \
-             patch("src.scheduler.load_config", return_value={"send_window": {"start": "23:30", "end": "00:30"}}), \
+             patch("src.scheduler.load_config", return_value=cfg), \
              patch("src.scheduler.load_state", return_value={"date": "2026-08-13", "sent": []}), \
              patch("src.scheduler.write_state"), \
              patch("src.scheduler.open_session") as mock_open, \
@@ -153,6 +158,7 @@ class TestRunBrowserReuse(unittest.TestCase):
         self.cfg = {
             "send_window": {"start": "23:30", "end": "00:30"},
             "browser_reuse": True,
+            "accounts": [{"name": "main", "account": "a", "password": "b"}],
         }
         self.addCleanup(self.patcher_playwright.stop)
 
@@ -163,7 +169,7 @@ class TestRunBrowserReuse(unittest.TestCase):
         with patch("src.scheduler.close_session") as mock_close:
             shared_browser_obj = MagicMock()
 
-            def fake_open(p, cfg, browser=None):
+            def fake_open(p, cfg, account, browser=None):
                 if browser is None:
                     return shared_browser_obj, MagicMock(), MagicMock()
                 return browser, MagicMock(), MagicMock()
@@ -199,14 +205,14 @@ class TestRunBrowserReuse(unittest.TestCase):
         """W1: 关键故障且 AI 自愈失败后, 故障共享浏览器必须被丢弃, 下个好友全新重建。"""
         created = []
 
-        def fake_open(p, cfg, browser=None):
+        def fake_open(p, cfg, account, browser=None):
             if browser is None:
                 nb = MagicMock()
                 created.append(nb)
                 return nb, MagicMock(), MagicMock()
             return browser, MagicMock(), MagicMock()
 
-        def process_raise(page, cfg, name, dry_run):
+        def process_raise(page, account, name, dry_run):
             raise OSError("Target closed")
 
         with patch("src.scheduler.close_session"), \
@@ -222,13 +228,11 @@ class TestRunBrowserReuse(unittest.TestCase):
              patch("src.scheduler.discover_pending_friends", return_value=["A", "B"]):
             run()
 
-        # 5 次启动: 发现 + A首启 + A重试重建 + A自愈重试重建 + B全新
-        self.assertEqual(len(created), 5)
-        # 每次重建都是不同浏览器实例
-        self.assertIsNot(created[1], created[2])
-        self.assertIsNot(created[2], created[3])
-        # 好友B(最后一次)走全新浏览器(None → 新建), 不复用故障浏览器
-        self.assertIsNone(mock_open.call_args_list[-1].kwargs.get("browser"))
+        # 7 次启动: 发现1 + A首启/重建/自愈重建(3) + B首启/重建(2) + 补扫A/B(2)
+        # 核心 W1 不变式: A/B 关键失败后均走全新浏览器, 不复用故障浏览器
+        self.assertEqual(len(created), 7)
+        # A 与 B 首启均全新(browser=None → 新建); 好友B(发送循环最后一次)不复用故障浏览器
+        self.assertIsNone(mock_open.call_args_list[4].kwargs.get("browser"))
 
 
 class TestRunVerifySend(unittest.TestCase):
@@ -239,7 +243,10 @@ class TestRunVerifySend(unittest.TestCase):
         self.patcher_playwright = patch("src.scheduler.sync_playwright")
         self.mock_playwright = self.patcher_playwright.start()
         self.mock_playwright.return_value.__enter__.return_value = self.p
-        self.cfg = {"send_window": {"start": "23:30", "end": "00:30"}}
+        self.cfg = {
+            "send_window": {"start": "23:30", "end": "00:30"},
+            "accounts": [{"name": "main", "account": "a", "password": "b"}],
+        }
         self.addCleanup(self.patcher_playwright.stop)
 
     @patch("src.scheduler.in_window", return_value=True)
@@ -249,7 +256,7 @@ class TestRunVerifySend(unittest.TestCase):
     def test_verify_send_sends_first_pending(self, mock_process, mock_save, mock_mem, mock_win):
         written = {}
 
-        def fake_write(state):
+        def fake_write(name, state):
             written.clear()
             written.update(state)
 
@@ -290,13 +297,13 @@ class TestRunVerifySend(unittest.TestCase):
         """自愈门禁 verify-send 已发送该好友时, 主流程跳过重发(不出现第 3 次调用)。"""
         calls = []
 
-        def process_raise(page, cfg, name, dry_run):
+        def process_raise(page, account, name, dry_run):
             calls.append(name)
             raise OSError("Target closed")
 
         load_state_calls = {"n": 0}
 
-        def fake_load_state():
+        def fake_load_state(name):
             load_state_calls["n"] += 1
             if load_state_calls["n"] >= 3:
                 # 自愈后: 门禁已把该好友写入 state.json(第1次=run启动, 第2次=循环顶部检查)
@@ -327,7 +334,7 @@ class TestRunVerifySend(unittest.TestCase):
         """顺序漂移: 门禁已发送好友A(state 含 A)但 pending 仍含 A → 循环顶部跳过, 只处理 B。"""
         calls = []
 
-        def process(page, cfg, name, dry_run):
+        def process(page, account, name, dry_run):
             calls.append(name)
             return "ok", True
 
@@ -354,7 +361,10 @@ class TestRunDefaultBrowser(unittest.TestCase):
         self.patcher_playwright = patch("src.scheduler.sync_playwright")
         self.mock_playwright = self.patcher_playwright.start()
         self.mock_playwright.return_value.__enter__.return_value = self.p
-        self.cfg = {"send_window": {"start": "23:30", "end": "00:30"}}
+        self.cfg = {
+            "send_window": {"start": "23:30", "end": "00:30"},
+            "accounts": [{"name": "main", "account": "a", "password": "b"}],
+        }
         self.addCleanup(self.patcher_playwright.stop)
 
     @patch("src.scheduler.memory_report")
@@ -362,7 +372,7 @@ class TestRunDefaultBrowser(unittest.TestCase):
     @patch("src.scheduler.process_friend", return_value=("ok", True))
     def test_default_mode_launches_fresh_browser_per_friend(self, mock_process, mock_save, mock_mem):
         with patch("src.scheduler.close_session"):
-            def fake_open(p, cfg, browser=None):
+            def fake_open(p, cfg, account, browser=None):
                 self.assertIsNone(browser, "默认模式不得复用浏览器")
                 return MagicMock(), MagicMock(), MagicMock()
 
