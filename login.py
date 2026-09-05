@@ -282,7 +282,7 @@ def scan_qr_and_login(headless: bool = False, storage_path: str | Path | None = 
         _log("[warn] 二维码在无头模式下不可见, 扫码前请勿使用 --headless")
 
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=headless, args=["--lang=zh-CN"])
+        browser = p.chromium.launch(headless=headless, args=["--lang=zh-CN", "--disable-blink-features=AutomationControlled"])
         context = restore_state(browser, storage_path)
         page = context.new_page()
 
@@ -622,7 +622,7 @@ def main() -> None:
         idx = args.index("--qr")
         qr_path = args[idx + 1] if idx + 1 < len(args) else ""
         with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True, args=["--lang=zh-CN"])
+            browser = p.chromium.launch(headless=True, args=["--lang=zh-CN", "--disable-blink-features=AutomationControlled"])
             context = browser.new_context(locale="zh-CN")
             page = context.new_page()
             try:
@@ -645,7 +645,7 @@ def main() -> None:
             )
             sys.exit(1)
         with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True, args=["--lang=zh-CN"])
+            browser = p.chromium.launch(headless=True, args=["--lang=zh-CN", "--disable-blink-features=AutomationControlled"])
             context = restore_state(browser, storage_path)
             page = context.new_page()
             try:
