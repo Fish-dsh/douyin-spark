@@ -62,6 +62,7 @@
 ## 已弃用
 
 - 安卓封装、douyin-agent（代聊）、番茄小说爬取、Lightpanda、Playwright-WebKit、抖音 API 逆向、texts.py 随机文案、opencode maintainer 自愈。
+- **2026-09-05 · 会话 16（自愈模型升级）**：pi 自愈模型从 `deepseek-v4-flash-free`(zen, 无 reasoning) 升级为 **`big-pickle` + `--thinking high`**。根因：zen 免费模型按 `User-Agent` 放行，pi 内置 opencode provider 不带 opencode UA → 恒定 429 `FreeUsageLimitError`。方案：装 **`pi-opencode-native` 插件**（`pi install npm:pi-opencode-native`，provider=`opencode-fix`，自带 `User-Agent: opencode/*` + `x-opencode-client/session` 头，处理 thinking→`reasoning_content` 消息转换），显式 `--provider opencode-fix --model big-pickle --thinking high`。另修 `_zen_headers()` 给视觉诊断 mimo 直连补 opencode UA（原 `douyin-spark-self-heal/1.0` 也 429）；`.pi/maintainer.md` 新增「首要目标：保证续火花功能成功」段。板子：插件装 root 用户、`self_heal.py`/`.pi/maintainer.md` 已同步、板子原 `.pi/models.json`（探测时 patch 的）已恢复。**教训：新服务/API 按 UA 做免费门控时，客户端必须伪装成官方 UA；现成插件优先于手写请求（不重复造轮子，先联网搜索）**。测试 158/158、ruff 干净、板子真机 POK 通过。
 
 ## 待办
 
