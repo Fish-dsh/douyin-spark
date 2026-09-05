@@ -105,6 +105,7 @@ ls -dt /tmp/opencode-config-backup-* | tail -n +6 | xargs rm -rf
 | 登录失效当天 | `auto_login` 失败记录 `login_state.json`，当日不再重试 |
 | cron 无日志 | `test -x run_cron.sh` 校验可执行；`chown -R orangepi:orangepi` |
 | 板子断网 | YT8531 PHY 缺陷 → 固定 100M (`nmcli 802-3-ethernet.speed 100`)；无线强制 5G |
+| **第三方免费 API 限流(429)** | 先怀疑 **User-Agent 门控**：zen 免费模型非 opencode UA 恒定 429。改自愈模型/视觉诊断前，**先联网搜索现成适配**（如 pi-opencode-native 插件），别手写 UA/消息转换造轮子 |
 
 ## 环境差异
 
