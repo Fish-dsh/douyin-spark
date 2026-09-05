@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import sys
 
-from playwright.sync_api import Browser, BrowserContext, Page
+from rustwright.sync_api import Browser, BrowserContext, Page
 
 from login import auto_login, is_logged_in, save_state
 from logutil import log

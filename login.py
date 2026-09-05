@@ -18,8 +18,7 @@ import sys
 import time
 from pathlib import Path
 
-from playwright.sync_api import Browser, BrowserContext, Page, sync_playwright
-from playwright_stealth import Stealth
+from rustwright.sync_api import Browser, BrowserContext, Page, sync_playwright
 
 from src.config import CHAT_URL, load_env
 
@@ -283,10 +282,9 @@ def scan_qr_and_login(headless: bool = False, storage_path: str | Path | None = 
         _log("[warn] 二维码在无头模式下不可见, 扫码前请勿使用 --headless")
 
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=headless, args=["--lang=zh-CN", "--disable-blink-features=AutomationControlled"])
+        browser = p.chromium.launch(headless=headless, args=["--lang=zh-CN"])
         context = restore_state(browser, storage_path)
         page = context.new_page()
-        Stealth().apply_stealth_sync(page)
 
         try:
             _open_chat(page)
@@ -624,10 +622,9 @@ def main() -> None:
         idx = args.index("--qr")
         qr_path = args[idx + 1] if idx + 1 < len(args) else ""
         with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True, args=["--lang=zh-CN", "--disable-blink-features=AutomationControlled"])
+            browser = p.chromium.launch(headless=True, args=["--lang=zh-CN"])
             context = browser.new_context(locale="zh-CN")
             page = context.new_page()
-            Stealth().apply_stealth_sync(page)
             try:
                 _open_chat(page)
                 page.wait_for_timeout(2000)
@@ -650,10 +647,9 @@ def main() -> None:
             )
             sys.exit(1)
         with sync_playwright() as p:
-            browser = p.chromium.launch(headless=headless, args=["--lang=zh-CN", "--disable-blink-features=AutomationControlled"])
+            browser = p.chromium.launch(headless=headless, args=["--lang=zh-CN"])
             context = restore_state(browser, storage_path)
             page = context.new_page()
-            Stealth().apply_stealth_sync(page)
             try:
                 _open_chat(page)
                 page.wait_for_timeout(2000)
