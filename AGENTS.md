@@ -47,7 +47,7 @@ ruff check .                                        # lint（配置见 ruff.toml
 - `spark.py`：主流程。窗口校验（`send_window` 23:30–00:30 跨天，只约束开始时刻）、±5min jitter、自动发现、逐好友发送（每好友独立浏览器实例防 OOM）。`_HEALABLE_ERRORS` = 瞬时故障，先免费重启浏览器重试，再 AI 自愈。
 - `spark_status.py`：`discover_friends_with_spark` 三策略降级（CSS class / 文字特征 / 图标扫描）。全部未命中抛 `SparkDiscoveryError` → 触发自愈。**抖音改版需改这里的选择器**。
 - `login.py`：登录态存取（`runtime/storage.json`）、`auto_login` 密码重登、失败退避写 `runtime/login_state.json`。
-- `self_heal.py`：pi + zen free（`deepseek-v4-flash-free`，key=`public`）修复代码；`_collect_context` 脱敏，不读 `.env`/`storage.json`/`state.json`；验证门禁三态（py_compile + dry-run + 发送路径故障时 `--verify-send`）**仅 `fail` 回滚**，OOM→`inconclusive` 不回滚；同错误签名每自然日冷却 1 次；**自愈前后自动 git commit**（非 git 仓库静默降级）。
+- `self_heal.py`：pi + opencode-fix 插件（`pi-opencode-native`，provider=`opencode-fix`，模型 `big-pickle`，`--thinking high`）修复代码；视觉诊断 mimo 直连 zen 也带 opencode UA（**zen 按 User-Agent 放行免费模型，非 opencode UA 一律 429**）；`_collect_context` 脱敏，不读 `.env`/`storage.json`/`state.json`；验证门禁三态（py_compile + dry-run + 发送路径故障时 `--verify-send`）**仅 `fail` 回滚**，OOM→`inconclusive` 不回滚；同错误签名每自然日冷却 1 次；**自愈前后自动 git commit**（非 git 仓库静默降级）。板子部署过 `pi install npm:pi-opencode-native`（root 用户，`~/.pi/agent/settings.json` 的 `packages`）。
 - `health_check.py`：健康检查（state 日期=今天 + spark.log 当日有收尾记录）；失败执行 `config.json` 的 `notify_cmd`（摘要走环境变量 `HEALTH_FAIL_MSG`）、退出码 1。**刻意不写 spark.log**（防自证循环）。
 - `logutil.py`：`log()` 统一日志（控制台 + `runtime/spark.log` 持久句柄），勿各模块另写。
 - `run_cron.sh`：cron 入口。**stdout 重定向到 `> /dev/null`**（logutil 已写 runtime/spark.log，勿双写）。
