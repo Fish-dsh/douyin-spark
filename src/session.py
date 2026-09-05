@@ -130,10 +130,11 @@ def _ensure_login(browser: Browser, page: Page, cfg: dict, account: dict | None 
         from .config import load_env
         if not acc_cred[0]:
             acc_cred = load_env()
+    storage_path = get_account_storage_file(account) if account else None
     if cfg.get("auto_login") and auto_login is not None and acc_cred[0] and acc_cred[1]:
         log(f"[登录] 账号 {acc_name} 使用配置的账号密码自动登录")
         try:
-            ok = bool(auto_login(browser, page, acc_cred[0], acc_cred[1]))
+            ok = bool(auto_login(browser, page, acc_cred[0], acc_cred[1], storage_path))
         except Exception as exc:
             log(f"[登录] auto_login 执行异常: {exc}")
             ok = False

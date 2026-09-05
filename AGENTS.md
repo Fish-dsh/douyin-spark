@@ -55,6 +55,7 @@ ruff check .                                        # lint（配置见 ruff.toml
 
 ## 必知约定与坑
 
+- **多账户**：`config.json` 的 `accounts` 字段为账号列表，每个账号含 `name`/`account`/`password`/`storage_file`/`state_file`。`storage_file` 和 `state_file` 可自定义，否则按 `{name}` 派生。账号凭据优先从 config.json 的 account dict 读取，回退到 `.env`。`auto_login` 将登录态保存到对应 `storage_file`。**新账号需先获取有效登录态**（`python login.py --password --storage runtime/storage_{name}.json` 或扫码）。
 - **配置**：`config.json` 的 `friends` 字段已废弃，好友固定自动发现（`engine` 固定 `chromium`）；不写死好友昵称/手机号等隐私，凭据只放 `.env`（须 `chmod 600`）。
 - **`.pi/maintainer.md` 铁律**：含字面量 `XX` 后缀的选择器（如 `conversationConversationItemwrapperXX`）一律无条件删除 `XX` 恢复原类名，是唯一正确的最小修复，禁止借机新增策略/JS/兜底逻辑。pi 只 py_compile 自证，权威验证由外层跑。
 - **状态文件**（`runtime/`，gitignored，勿改勿复述）：`storage.json`=登录态、`state.json`=幂等（date+sent 昵称）、`state.json` 日期不匹配则重置当天空列表；`login_state.json`=自动重登退避；`.health_failed`=健康检查失败标记。

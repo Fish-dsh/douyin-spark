@@ -165,7 +165,22 @@ class TestEnsureLogin(unittest.TestCase):
 
         _ensure_login(browser, page, cfg, account)
 
-        mock_auto_login.assert_called_once_with(browser, page, "13800138000", "secret")
+        mock_auto_login.assert_called_once_with(browser, page, "13800138000", "secret", unittest.mock.ANY)
+
+    @patch("src.session.auto_login")
+    def test_auto_login_with_storage_path(self, mock_auto_login):
+        browser = MagicMock()
+        page = MagicMock()
+        cfg = {"auto_login": True}
+        account = {"name": "13800000002", "account": "13800000002", "password": "<REDACTED_PASSWORD>",
+                   "storage_file": "storage_13800000002.json", "state_file": "state_13800000002.json"}
+        mock_auto_login.return_value = True
+
+        _ensure_login(browser, page, cfg, account)
+
+        mock_auto_login.assert_called_once_with(browser, page, "13800000002", "<REDACTED_PASSWORD>", unittest.mock.ANY)
+        call_arg = str(mock_auto_login.call_args[0][4])
+        self.assertIn("storage_13800000002", call_arg)
 
     @patch("src.session.auto_login")
     @patch("src.debug.dump_page")
