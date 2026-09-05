@@ -153,11 +153,11 @@ def is_logged_in(page: Page) -> bool:
         _log(f"[detect] 判定=已登录: 用户信息可见或会话 cookie={cookies}")
         return True
 
-    if path_logged:
-        _log("[detect] 判定=已登录: 处于已登录路径且无登录弹层")
+    if path_logged and (cookies or user_hit):
+        _log(f"[detect] 判定=已登录: 处于已登录路径且无登录弹层, 且有会话依据 cookie={cookies}")
         return True
 
-    _log("[detect] 判定=未登录: 无用户信息且非已登录路径")
+    _log("[detect] 判定=未登录: 无用户信息且非已登录路径(或处于已登录路径但无任何会话依据)")
     return False
 
 
@@ -268,12 +268,12 @@ def _open_chat(page: Page) -> None:
         sys.exit(1)
 
 
-def scan_qr_and_login(headless: bool = False) -> None:
+def scan_qr_and_login(headless: bool = False, storage_path: str | Path | None = None) -> None:
     """交互式扫码登录主流程.
 
     1. 启动 chromium(headless 按参数)
     2. 打开 https://www.douyin.com/
-    3. 若已有 storage.json 先恢复复用
+    3. 若已有 storage.json 先恢复复用(storage_path 指定时用该文件)
     4. 等待用户扫码, 轮询 is_logged_in(page) 为 True 即成功
     5. save_state 保存并打印『登录成功, 登录态已保存』
     6. 超时未登录则提示并退出码 1
@@ -283,7 +283,7 @@ def scan_qr_and_login(headless: bool = False) -> None:
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=headless, args=["--lang=zh-CN"])
-        context = restore_state(browser)
+        context = restore_state(browser, storage_path)
         page = context.new_page()
 
         try:
@@ -307,7 +307,7 @@ def scan_qr_and_login(headless: bool = False) -> None:
                     _log(f"[流程] {LOGIN_TIMEOUT} 秒内未完成登录, 已退出")
                     sys.exit(1)
 
-            save_state(context)
+            save_state(context, storage_path)
         except KeyboardInterrupt:
             _log("[流程] 用户中断, 退出")
             sys.exit(130)
@@ -325,9 +325,9 @@ def scan_qr_and_login(headless: bool = False) -> None:
                 pass
 
 
-def run_qr_login(headless: bool = False) -> None:
+def run_qr_login(headless: bool = False, storage_path: str | Path | None = None) -> None:
     """程序入口别名, 等价于 scan_qr_and_login。"""
-    scan_qr_and_login(headless=headless)
+    scan_qr_and_login(headless=headless, storage_path=storage_path)
 
 
 # ---------------------------------------------------------------------------
@@ -345,7 +345,15 @@ ACCOUNT_INPUT_SELECTORS = (
     "input[type='text']",
     "input[type='tel']",
 )
-PASSWORD_INPUT_SELECTORS = ("input[type='password']",)
+PASSWORD_INPUT_SELECTORS = (
+    "input[type='password']",
+    "input[placeholder*='密码']",
+    "input[placeholder*='验证码']",
+    "[type='password']",
+    "input[name='password']",
+    "input[id*='password']",
+    "input[class*='password']",
+)
 LOGIN_SUBMIT_SELECTORS = (
     "button:has-text('登录')",
     "button:has-text('立即登录')",
@@ -515,12 +523,14 @@ def _write_login_state(state: dict) -> None:
 
 
 def auto_login(
-    browser: Browser, page: Page, account: str | None, password: str | None
+    browser: Browser, page: Page, account: str | None, password: str | None,
+    storage_path: str | Path | None = None,
 ) -> bool:
     """无人值守自动重登: 用账号密码重新登录并保存登录态.
 
     含风控退避: 距上次失败不足 AUTO_LOGIN_MIN_INTERVAL 秒时直接拒绝,
     避免频繁重试触发滑块/账号锁定。
+    storage_path 为 None 时保存到默认 STORAGE_PATH。
     """
     if not account or not password:
         account, password = load_env()
@@ -548,7 +558,7 @@ def auto_login(
     ok = password_login(page, account, password)
     if ok:
         try:
-            save_state(page.context)
+            save_state(page.context, storage_path)
         except Exception as exc:
             _log(f"[auto] 保存登录态异常: {exc}")
         _write_login_state({})
@@ -595,12 +605,18 @@ def dump_qr(page: Page, path: str = "") -> str:
 def main() -> None:
     """CLI 入口.
 
-    python login.py                  扫码登录(默认, 有头)
-    python login.py --headless       扫码登录(无头)
-    python login.py --qr [路径]      截图二维码保存为 PNG(供无头板子取图扫码)
-    python login.py --password       用 .env 中的账号密码登录(自动重登入口)
+    python login.py [-s storage.json]            扫码登录(默认, 有头)
+    python login.py --headless -s storage.json   扫码登录(无头)
+    python login.py --qr [路径] [--storage file] 截图二维码保存为 PNG(供无头板子取图扫码)
+    python login.py --password [--storage file]  用 .env 中的账号密码登录(自动重登入口)
     """
     args = sys.argv[1:]
+    storage_path = None
+    if "--storage" in args:
+        idx = args.index("--storage")
+        if idx + 1 < len(args):
+            storage_path = args[idx + 1]
+            args = [a for i, a in enumerate(args) if i not in (idx, idx + 1)]
 
     if "--qr" in args:
         idx = args.index("--qr")
@@ -623,7 +639,6 @@ def main() -> None:
     if "--password" in args:
         account, password = load_env()
         account = account or ""
-        password = password or ""
         if not account or not password:
             _log(
                 "[pwd] 缺少账号密码: 请在 .env 中配置 DOUYIN_ACCOUNT / DOUYIN_PASSWORD"
@@ -631,7 +646,7 @@ def main() -> None:
             sys.exit(1)
         with sync_playwright() as p:
             browser = p.chromium.launch(headless=True, args=["--lang=zh-CN"])
-            context = restore_state(browser)
+            context = restore_state(browser, storage_path)
             page = context.new_page()
             try:
                 _open_chat(page)
@@ -639,7 +654,7 @@ def main() -> None:
                 if is_logged_in(page):
                     _log("[pwd] 已有有效登录态, 无需登录")
                 elif password_login(page, account, password):
-                    save_state(context)
+                    save_state(context, storage_path)
                 else:
                     _log("[pwd] 密码登录失败(可能弹滑块), 请改用扫码: python login.py")
                     sys.exit(1)
@@ -649,7 +664,7 @@ def main() -> None:
         return
 
     headless = "--headless" in args
-    run_qr_login(headless=headless)
+    run_qr_login(headless=headless, storage_path=storage_path)
 
 
 if __name__ == "__main__":

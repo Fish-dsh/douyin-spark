@@ -1,8 +1,15 @@
 {
-  "engine": "chromium",
   "send_window": { "start": "23:30", "end": "00:30" },
   "auto_login": true,
   "block_resources": true,
+  "engine": "chromium",
   "browser_reuse": false,
+  "accounts": [
+    {
+      "name": "main",
+      "storage_file": "storage.json",
+      "state_file": "state.json"
+    }
+  ],
   "notify_cmd": ""
 }
