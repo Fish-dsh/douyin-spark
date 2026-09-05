@@ -19,6 +19,7 @@ import time
 from pathlib import Path
 
 from playwright.sync_api import Browser, BrowserContext, Page, sync_playwright
+from playwright_stealth import Stealth
 
 from src.config import CHAT_URL, load_env
 
@@ -285,6 +286,7 @@ def scan_qr_and_login(headless: bool = False, storage_path: str | Path | None = 
         browser = p.chromium.launch(headless=headless, args=["--lang=zh-CN", "--disable-blink-features=AutomationControlled"])
         context = restore_state(browser, storage_path)
         page = context.new_page()
+        Stealth().apply_stealth_sync(page)
 
         try:
             _open_chat(page)
@@ -625,6 +627,7 @@ def main() -> None:
             browser = p.chromium.launch(headless=True, args=["--lang=zh-CN", "--disable-blink-features=AutomationControlled"])
             context = browser.new_context(locale="zh-CN")
             page = context.new_page()
+            Stealth().apply_stealth_sync(page)
             try:
                 _open_chat(page)
                 page.wait_for_timeout(2000)
@@ -636,6 +639,8 @@ def main() -> None:
                 browser.close()
         return
 
+    headless = "--headless" in args
+
     if "--password" in args:
         account, password = load_env()
         account = account or ""
@@ -645,9 +650,10 @@ def main() -> None:
             )
             sys.exit(1)
         with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True, args=["--lang=zh-CN", "--disable-blink-features=AutomationControlled"])
+            browser = p.chromium.launch(headless=headless, args=["--lang=zh-CN", "--disable-blink-features=AutomationControlled"])
             context = restore_state(browser, storage_path)
             page = context.new_page()
+            Stealth().apply_stealth_sync(page)
             try:
                 _open_chat(page)
                 page.wait_for_timeout(2000)
@@ -663,7 +669,6 @@ def main() -> None:
                 browser.close()
         return
 
-    headless = "--headless" in args
     run_qr_login(headless=headless, storage_path=storage_path)
 
 
