@@ -62,7 +62,7 @@ ruff check .                                        # lint（配置见 ruff.toml
 - **时间口径**：全部按**机器本地时**判定（板子 Asia/Shanghai，cron 00:00 = 北京 00:00 命中窗口 23:30-00:30）；2026-08-15 曾误用 UTC（cron 北京 00:00=UTC 16:00 永远不在 UTC 窗口→静默不发送）已改回本地时，勿再引入时区；改时机配置过「四方一致」。
 - **cron 陷阱**：`run_cron.sh` 的 shell 逻辑承载了 cron 对 `%` 的解析规避；部署后必须 `chmod +x` 且属主 `orangepi:orangepi`（scp/覆盖会丢 x 位→cron 静默 Permission denied，无日志）。
 - **启动时机**：`send_window` 必须包住 cron 00:00 时刻；改运行时机配置要过「四方一致」（配置×代码×cron×文档）。
-- **板子操作**：走 **ssh-mcp**（opencode 配置，root 密钥）——无 MCP 工具时用 `ssh_mcp.py "<命令>"` 封装调用（run-command，沙箱 npm/XDG 重定向已内置）；ssh-mcp 策略禁 `su`/`sudo`（privileged 类，root 无需 sudo；需以 orangepi 身份写文件用 `runuser` 或事后 `chown`）。直连 ssh 兜底：WSL `/etc/ssh/ssh_config.d/20-systemd-ssh-proxy.conf` 权限坏，须 `ssh -F /dev/null -i ~/.ssh/id_ed25519 user@192.168.1.100`；scp 才回退 `sshpass -p orangepi`。板子 Python 3.11 vs 本机 3.14，版本相关改动需板子真机复验。
+- **板子操作**：走 **ssh-mcp**（opencode 配置，root 密钥）——无 MCP 工具时用 `ssh_mcp.py "<命令>"` 封装调用（run-command，沙箱 npm/XDG 重定向已内置）；ssh-mcp 策略禁 `su`/`sudo`（privileged 类，root 无需 sudo；需以 orangepi 身份写文件用 `runuser` 或事后 `chown`）。直连 ssh 兜底：WSL `/etc/ssh/ssh_config.d/20-systemd-ssh-proxy.conf` 权限坏，须 `ssh -F /dev/null -i ~/.ssh/id_ed25519 user@192.168.1.100`；scp 才回退 `sshpass -p orangepi`。板子 Python 3.11 vs 本机 3.14，版本相关改动需板子真机复验。**部署命令**：`.venv/bin/python ssh_mcp.py "cd /opt/douyin-spark && cp /home/dev/projects/douyin-spark/{file} ."` 或 `scp`/`tar` 管道同步。板子离线时（ssh_mcp.py 超时）需等板子上线后再同步。
 
 ## 双环境兼容（opencode / deepseek harness）
 
