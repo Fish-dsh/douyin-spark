@@ -61,7 +61,7 @@ ruff check .                                        # lint（配置见 ruff.toml
 - **时间口径**：全部按**机器本地时**判定（板子 Asia/Shanghai，cron 00:00 = 北京 00:00 命中窗口 23:30-00:30）；2026-08-15 曾误用 UTC（cron 北京 00:00=UTC 16:00 永远不在 UTC 窗口→静默不发送）已改回本地时，勿再引入时区；改时机配置过「四方一致」。
 - **cron 陷阱**：`run_cron.sh` 的 shell 逻辑承载了 cron 对 `%` 的解析规避；部署后必须 `chmod +x` 且属主 `orangepi:orangepi`（scp/覆盖会丢 x 位→cron 静默 Permission denied，无日志）。
 - **启动时机**：`send_window` 必须包住 cron 00:00 时刻；改运行时机配置要过「四方一致」（配置×代码×cron×文档）。
-- **板子操作**：走 **ssh-mcp**（opencode 配置，root 密钥）——无 MCP 工具时用 `ssh_mcp.py "<命令>"` 封装调用（run-command，沙箱 npm/XDG 重定向已内置）；ssh-mcp 策略禁 `su`/`sudo`（privileged 类，root 无需 sudo；需以 orangepi 身份写文件用 `runuser` 或事后 `chown`）。直连 ssh 兜底：WSL `/etc/ssh/ssh_config.d/20-systemd-ssh-proxy.conf` 权限坏，须 `ssh -F /dev/null -i ~/.ssh/id_ed25519 user@192.168.1.100`；scp 才回退 `sshpass -p orangepi`。板子 Python 3.11 vs 本机 3.14，版本相关改动需板子真机复验。**部署命令**：`.venv/bin/python ssh_mcp.py "cd /opt/douyin-spark && cp /home/dev/projects/douyin-spark/{file} ."` 或 `scp`/`tar` 管道同步。板子离线时（ssh_mcp.py 超时）需等板子上线后再同步。
+- **板子操作**：opencode 走 **ssh 插件**（`opencode-ssh-session`）——`ssh orangepi "<命令>"`，`~/.ssh/config` 已配免密（Host orangepi，user@192.168.1.100，ControlPersist 复用），文件传输用 `ssh_upload`/`ssh_download`。**deepseek harness 无 ssh 插件** → 用 `ssh_mcp.py "<命令>"` 兜底（bash 封装，沙箱 npm/XDG 重定向已内置）。需以 orangepi 身份写文件用 `runuser` 或事后 `chown`（root 无需 sudo）。直连 ssh 兜底：WSL `/etc/ssh/ssh_config.d/20-systemd-ssh-proxy.conf` 权限坏，须 `ssh -F /dev/null -i ~/.ssh/id_ed25519 user@192.168.1.100`；scp 才回退 `sshpass -p orangepi`。板子 Python 3.11 vs 本机 3.14，版本相关改动需板子真机复验。**部署命令**：`ssh orangepi "cp /home/dev/projects/douyin-spark/{file} /opt/douyin-spark/"` 或 `scp`/`tar` 管道同步。板子离线时（ssh 超时）需等板子上线后再同步。
 
 ## 双环境兼容（opencode / deepseek harness）
 
@@ -69,19 +69,19 @@ ruff check .                                        # lint（配置见 ruff.toml
 
 | 操作 | opencode 环境 | deepseek harness 环境 |
 |---|---|---|
-| 板子执行命令 | 直接调 ssh-mcp MCP 工具（`run-command`，已配在 `~/.config/opencode/opencode.jsonc`） | 无 MCP 工具 → `ssh_mcp.py "<命令>"`（bash 封装同一 ssh-mcp，沙箱 npm/XDG 重定向内置） |
-| 板子文件传输 | ssh-mcp 工具（`sftp-upload`/`sftp-download`） | scp 回退 `sshpass -p orangepi`，或 `tar` 管道 + ssh |
+| 板子执行命令 | 调 ssh 插件（`opencode-ssh-session`）`ssh orangepi "<命令>"`（`~/.ssh/config` 免密） | 无 ssh 插件 → `ssh_mcp.py "<命令>"`（bash 封装，沙箱 npm/XDG 重定向内置） |
+| 板子文件传输 | ssh 插件 `ssh_upload`/`ssh_download` | scp 回退 `sshpass -p orangepi`，或 `tar` 管道 + ssh |
 | 代码审查（完成前四问④） | `requesting-code-review` skill / code-reviewer、architect 预设 agent | subagent 派审查代理（给完整自包含 prompt），如会话 11b |
 | 测试 / lint / 运行 | `.venv/bin/python ...`（与本表无关，两边命令相同） | 同左 |
 | 日志记录 | 按 WORKLOG 维护约定追加时间线条目 | 同左 |
 | 自愈 / pi | 无差别（`self_heal.py` 子进程调 pi） | 同左 |
 
-原则：**约定单一定义（板子走 ssh-mcp、审查过门禁、时间口径北京时等），落地按环境选择工具**；WORKLOG 历史条目记录的是当时环境，操作提示以本表为准。
+原则：**约定单一定义（板子走 ssh 插件/免密直连、审查过门禁、时间口径北京时等），落地按环境选择工具**；WORKLOG 历史条目记录的是当时环境，操作提示以本表为准。
 
 ## 破坏性操作前必备份
 
 ```bash
-cp -r /home/dev/douyin-spark /tmp/opencode-config-backup-$(date +%s)
+cp -r ~/projects/douyin-spark /tmp/opencode-config-backup-$(date +%s)
 ls -dt /tmp/opencode-config-backup-* | tail -n +6 | xargs rm -rf
 ```
 
@@ -113,5 +113,5 @@ ls -dt /tmp/opencode-config-backup-* | tail -n +6 | xargs rm -rf
 |---|---|---|
 | Python | 3.14 | 3.11 |
 | 内存 | 充足 | 1.5G（≤1G 占用） |
-| 操作方式 | 直接运行 | ssh-mcp (root 密钥) / scp 回退 sshpass |
+| 操作方式 | 直接运行 | ssh 插件/`ssh orangepi` 免密 / scp 回退 sshpass |
 | 真机验证 | .venv/bin/python | 需板子真机复验版本相关改动 |
