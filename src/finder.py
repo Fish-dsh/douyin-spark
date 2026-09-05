@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from playwright.sync_api import Page
+from rustwright.sync_api import Page
 
 from logutil import log
 

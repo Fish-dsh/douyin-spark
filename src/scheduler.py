@@ -8,7 +8,7 @@ import sys
 import time
 from datetime import datetime
 
-from playwright.sync_api import sync_playwright
+from rustwright.sync_api import sync_playwright
 
 from logutil import log
 from self_heal import self_heal
