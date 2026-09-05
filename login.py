@@ -261,7 +261,11 @@ def _open_home(page: Page) -> None:
 def _open_chat(page: Page) -> None:
     """打开聊天页: 未登录时会自动弹出登录框(扫码/密码), 是登录与续火的主入口。"""
     try:
-        page.goto(CHAT_URL, wait_until="domcontentloaded", timeout=30000)
+        # 先打开首页，触发登录态检查/弹层
+        page.goto(BASE_URL, wait_until="domcontentloaded", timeout=60000)
+        page.wait_for_timeout(2000)
+        # 再跳转聊天页
+        page.goto(CHAT_URL, wait_until="domcontentloaded", timeout=60000)
         _log("[page] 已打开 https://www.douyin.com/chat")
     except Exception as exc:
         _log(f"[page] 打开聊天页失败: {exc}")
@@ -347,9 +351,8 @@ ACCOUNT_INPUT_SELECTORS = (
 )
 PASSWORD_INPUT_SELECTORS = (
     "input[type='password']",
-    "input[placeholder*='密码']",
-    "input[placeholder*='验证码']",
     "[type='password']",
+    "input[placeholder*='密码']",
     "input[name='password']",
     "input[id*='password']",
     "input[class*='password']",
@@ -459,7 +462,7 @@ def password_login(page: Page, account: str, password: str) -> bool:
             page.keyboard.press("Enter")
             submitted = True
 
-    deadline = time.monotonic() + 25
+    deadline = time.monotonic() + 45
     while time.monotonic() < deadline:
         if _captcha_visible(page):
             _log("[pwd] 检测到滑块/行为验证, 自动登录失败, 请换扫码通道")
