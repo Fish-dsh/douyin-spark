@@ -13,7 +13,9 @@
 
 from __future__ import annotations
 
+import glob
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -21,6 +23,26 @@ from pathlib import Path
 from rustwright.sync_api import Browser, BrowserContext, Page, sync_playwright
 
 from src.config import CHAT_URL, load_env
+
+
+# rustwright 在 aarch64（OrangePi 板子）无法自动下载 chromium, 需探测已装浏览器。
+# 探测到后设 RUSTWRIGHT_CHROMIUM, 覆盖所有 launch 入口（板子 cron 跑 spark.py 也走这里）。
+def _resolve_chromium() -> str | None:
+    """返回可用的 chromium 可执行文件路径, 无则 None(交 rustwright 默认处理)。"""
+    if (env := os.environ.get("RUSTWRIGHT_CHROMIUM")) and os.path.isfile(
+        env
+    ) and os.access(env, os.X_OK):
+        return env
+    for user in (str(Path.home()), "/home/orangepi"):
+        for pat in ("chromium*/chrome-linux*/chrome", "chromium*/chrome-linux/chrome"):
+            for hit in glob.glob(f"{user}/.cache/ms-playwright/{pat}"):
+                if os.path.isfile(hit) and os.access(hit, os.X_OK):
+                    os.environ["RUSTWRIGHT_CHROMIUM"] = hit
+                    return hit
+    return None
+
+
+_resolve_chromium()
 
 STORAGE = "storage.json"
 LOGIN_TIMEOUT = 180
@@ -161,46 +183,53 @@ def is_logged_in(page: Page) -> bool:
     return False
 
 
-def _show_login_panel(page: Page) -> None:
-    """若登录弹层未出现, 尝试点击页面上的『登录』入口使其弹出二维码。"""
-    if _any(page, LOGIN_PANEL_SELECTORS):
-        _log("[action] 登录弹层已可见, 无需点击登录入口")
-        return
+def _show_login_panel(page: Page, timeout: float = 20.0) -> None:
+    """若登录弹层未出现, 尝试点击页面上的『登录』入口使其弹出二维码。
 
-    _log("[action] 未发现登录弹层, 尝试点击『登录』入口")
-    clicked = False
-    try:
-        clicked = bool(
-            page.evaluate(
-                """() => {
-                    const els = [...document.querySelectorAll('*')].filter(
-                        e => e.children.length === 0
-                          && e.innerText && e.innerText.trim() === '登录'
-                          && e.offsetParent !== null
-                    );
-                    if (els.length === 0) return false;
-                    els[0].click();
-                    return true;
-                }"""
-            )
-        )
-    except Exception:
+    /chat 未登录时登录面板并非立即渲染, 实测需 6-12s; 此处轮询等待 + 多轮点击。
+    """
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if _any(page, LOGIN_PANEL_SELECTORS):
+            _log("[action] 登录弹层已可见, 无需点击登录入口")
+            return
+
+        _log("[action] 未发现登录弹层, 尝试点击『登录』入口")
         clicked = False
+        try:
+            clicked = bool(
+                page.evaluate(
+                    """() => {
+                        const els = [...document.querySelectorAll('*')].filter(
+                            e => e.children.length === 0
+                              && e.innerText && e.innerText.trim() === '登录'
+                              && e.offsetParent !== null
+                        );
+                        if (els.length === 0) return false;
+                        els[0].click();
+                        return true;
+                    }"""
+                )
+            )
+        except Exception:
+            clicked = False
 
-    if not clicked:
-        for sel in ("a:has-text('登录')", "button:has-text('登录')"):
-            try:
-                page.locator(sel).first.click(timeout=3000)
-                clicked = True
-                break
-            except Exception:
-                continue
+        if not clicked:
+            for sel in ("a:has-text('登录')", "button:has-text('登录')"):
+                try:
+                    page.locator(sel).first.click(timeout=2000)
+                    clicked = True
+                    break
+                except Exception:
+                    continue
 
-    _log(
-        "[action] 已点击『登录』入口, 期待二维码出现"
-        if clicked
-        else "[action] 未找到可点击的『登录』入口"
-    )
+        _log(
+            "[action] 已点击『登录』入口, 期待二维码出现"
+            if clicked
+            else "[action] 未找到可点击的『登录』入口"
+        )
+        # 每轮尝试后等 2s 检测弹层是否浮现, 未出现则重试
+        page.wait_for_timeout(2000)
     try:
         page.wait_for_selector("#login-panel", state="visible", timeout=8000)
         _log("[action] 登录弹层已出现")
