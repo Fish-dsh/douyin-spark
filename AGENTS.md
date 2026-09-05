@@ -28,8 +28,7 @@ ruff check .                                        # lint（配置见 ruff.toml
 .venv/bin/python spark.py --force     # 强制：忽略发送窗口+今日幂等
 .venv/bin/python spark.py --no-jitter # 跳过 ±5min 抖动
 .venv/bin/python spark.py --verify-send  # 发送链路门禁：窗口内对第一个待续好友真实发送并确认（自愈验证用）
-.venv/bin/python login.py             # 有头扫码登录 → runtime/storage.json
-.venv/bin/python login.py --qr runtime/login_qr.png  # 无头，截图二维码供手机扫
+.venv/bin/python login.py --password  # 用 .env 账号密码登录(自动重登入口, 可带 --storage)
 ```
 
 > 运行 `spark.py` 会真实启动浏览器访问抖音。自愈流程中验证门禁 = `py_compile` + `spark.py --dry-run`（发现链路）+ 发送路径故障时额外 `--verify-send`（发送链路），由 `self_heal.py` 外层执行。所有运行时生成物在 `runtime/`。**时间口径=机器本地时**：窗口/state 日期/健康检查均按本地时判定（板子时区 Asia/Shanghai，cron 00:00 本地命中窗口 23:30-00:30；曾误用 UTC 已改回，勿再引入）。
@@ -40,7 +39,7 @@ ruff check .                                        # lint（配置见 ruff.toml
 |---|---|
 | 0 | 成功 / 无待续好友 / 窗口外 |
 | 1 | 一般异常 |
-| 2 | 未登录（提示走 `login.py --qr`） |
+| 2 | 未登录（提示走 `login.py --password`） |
 | 3 | 自愈成功但本进程重试仍失败 → `run_cron.sh` 冷却 180s 冷启动重跑 ≤3 次 |
 
 ## 核心模块
@@ -55,7 +54,7 @@ ruff check .                                        # lint（配置见 ruff.toml
 
 ## 必知约定与坑
 
-- **多账户**：`config.json` 的 `accounts` 字段为账号列表，每个账号含 `name`/`account`/`password`/`storage_file`/`state_file`。`storage_file` 和 `state_file` 可自定义，否则按 `{name}` 派生。账号凭据优先从 config.json 的 account dict 读取，回退到 `.env`。`auto_login` 将登录态保存到对应 `storage_file`。**新账号需先获取有效登录态**（`python login.py --password --storage runtime/storage_{name}.json` 或扫码）。
+- **多账户**：`config.json` 的 `accounts` 字段为账号列表，每个账号含 `name`/`account`/`password`/`storage_file`/`state_file`。`storage_file` 和 `state_file` 可自定义，否则按 `{name}` 派生。账号凭据优先从 config.json 的 account dict 读取，回退到 `.env`。`auto_login` 将登录态保存到对应 `storage_file`。**新账号需先获取有效登录态**（`python login.py --password --storage runtime/storage_{name}.json`）。
 - **配置**：`config.json` 的 `friends` 字段已废弃，好友固定自动发现（`engine` 固定 `chromium`）；不写死好友昵称/手机号等隐私，凭据只放 `.env`（须 `chmod 600`）。
 - **`.pi/maintainer.md` 铁律**：含字面量 `XX` 后缀的选择器（如 `conversationConversationItemwrapperXX`）一律无条件删除 `XX` 恢复原类名，是唯一正确的最小修复，禁止借机新增策略/JS/兜底逻辑。pi 只 py_compile 自证，权威验证由外层跑。
 - **状态文件**（`runtime/`，gitignored，勿改勿复述）：`storage.json`=登录态、`state.json`=幂等（date+sent 昵称）、`state.json` 日期不匹配则重置当天空列表；`login_state.json`=自动重登退避；`.health_failed`=健康检查失败标记。

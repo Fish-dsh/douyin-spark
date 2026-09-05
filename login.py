@@ -1,11 +1,10 @@
-"""抖音网页版（www.douyin.com）扫码登录模块.
+"""抖音网页版（www.douyin.com）登录模块.
 
 对外接口:
     is_logged_in(page)
     save_state(context)
     restore_state(browser)
-    scan_qr_and_login(headless=False)
-    run_qr_login(headless=False)
+    auto_login(browser, page, account, password, storage_path=None)
     main()
 
 登录态持久化到 storage.json, 供后续无人值守脚本复用。
@@ -45,13 +44,11 @@ def _resolve_chromium() -> str | None:
 _resolve_chromium()
 
 STORAGE = "storage.json"
-LOGIN_TIMEOUT = 180
-POLL_INTERVAL = 3.0
 
 BASE_URL = "https://www.douyin.com/"
 STORAGE_PATH = Path(__file__).resolve().parent / "runtime" / STORAGE
 
-# 登录弹层 / 二维码候选选择器, 任一可见即认为处于未登录(待扫码)状态。
+# 登录弹层候选选择器, 任一可见即认为处于未登录状态。
 LOGIN_PANEL_SELECTORS = (
     "#login-panel",
     "#login-modal",
@@ -288,7 +285,7 @@ def _open_home(page: Page) -> None:
 
 
 def _open_chat(page: Page) -> None:
-    """打开聊天页: 未登录时会自动弹出登录框(扫码/密码), 是登录与续火的主入口。"""
+    """打开聊天页: 未登录时会自动弹出登录框(密码/验证码), 是登录与续火的主入口。"""
     try:
         # 先打开首页，触发登录态检查/弹层
         page.goto(BASE_URL, wait_until="domcontentloaded", timeout=60000)
@@ -299,68 +296,6 @@ def _open_chat(page: Page) -> None:
     except Exception as exc:
         _log(f"[page] 打开聊天页失败: {exc}")
         sys.exit(1)
-
-
-def scan_qr_and_login(headless: bool = False, storage_path: str | Path | None = None) -> None:
-    """交互式扫码登录主流程.
-
-    1. 启动 chromium(headless 按参数)
-    2. 打开 https://www.douyin.com/
-    3. 若已有 storage.json 先恢复复用(storage_path 指定时用该文件)
-    4. 等待用户扫码, 轮询 is_logged_in(page) 为 True 即成功
-    5. save_state 保存并打印『登录成功, 登录态已保存』
-    6. 超时未登录则提示并退出码 1
-    """
-    if headless:
-        _log("[warn] 二维码在无头模式下不可见, 扫码前请勿使用 --headless")
-
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=headless, args=["--lang=zh-CN"])
-        context = restore_state(browser, storage_path)
-        page = context.new_page()
-
-        try:
-            _open_chat(page)
-            page.wait_for_timeout(2000)
-
-            if is_logged_in(page):
-                _log("[流程] 复用已有登录态, 无需扫码")
-            else:
-                _log("[流程] 未登录, 请用手机抖音扫页面上的二维码")
-                _show_login_panel(page)
-
-                start = time.monotonic()
-                while time.monotonic() - start < LOGIN_TIMEOUT:
-                    if is_logged_in(page):
-                        break
-                    if not _any(page, LOGIN_PANEL_SELECTORS):
-                        _show_login_panel(page)
-                    page.wait_for_timeout(int(POLL_INTERVAL * 1000))
-                else:
-                    _log(f"[流程] {LOGIN_TIMEOUT} 秒内未完成登录, 已退出")
-                    sys.exit(1)
-
-            save_state(context, storage_path)
-        except KeyboardInterrupt:
-            _log("[流程] 用户中断, 退出")
-            sys.exit(130)
-        except Exception as exc:
-            _log(f"[流程] 登录过程出错: {exc}")
-            sys.exit(1)
-        finally:
-            try:
-                context.close()
-            except Exception:
-                pass
-            try:
-                browser.close()
-            except Exception:
-                pass
-
-
-def run_qr_login(headless: bool = False, storage_path: str | Path | None = None) -> None:
-    """程序入口别名, 等价于 scan_qr_and_login。"""
-    scan_qr_and_login(headless=headless, storage_path=storage_path)
 
 
 # ---------------------------------------------------------------------------
@@ -494,7 +429,7 @@ def password_login(page: Page, account: str, password: str) -> bool:
     deadline = time.monotonic() + 45
     while time.monotonic() < deadline:
         if _captcha_visible(page):
-            _log("[pwd] 检测到滑块/行为验证, 自动登录失败, 请换扫码通道")
+            _log("[pwd] 检测到滑块/行为验证, 自动登录失败")
             return False
         if is_logged_in(page):
             _dismiss_save_login_prompt(page)
@@ -603,43 +538,9 @@ def auto_login(
     return False
 
 
-def dump_qr(page: Page, path: str = "") -> str:
-    """把当前登录面板中的二维码截图保存为 PNG, 返回文件绝对路径。
-
-    无头环境下也适用: 图片可用 scp/邮件等方式取走后用手机抖音『扫一扫-相册』扫码。
-    """
-    _show_login_panel(page)
-    out = Path(path) if path else Path(__file__).resolve().parent / "runtime" / "login_qr.png"
-    if not out.is_absolute():
-        out = Path(__file__).resolve().parent / out
-
-    qr_el = None
-    for sel in QR_CODE_SELECTORS:
-        try:
-            el = page.query_selector(sel)
-            if el and el.is_visible():
-                qr_el = el
-                break
-        except Exception:
-            continue
-    try:
-        if qr_el:
-            qr_el.screenshot(path=str(out))
-        else:
-            page.screenshot(path=str(out))
-        _log(f"[qr] 二维码已保存到 {out} (有效期约2-5分钟, 过期请重跑)")
-        return str(out)
-    except Exception as exc:
-        _log(f"[qr] 二维码截图失败: {exc}")
-        return ""
-
-
 def main() -> None:
     """CLI 入口.
 
-    python login.py [-s storage.json]            扫码登录(默认, 有头)
-    python login.py --headless -s storage.json   扫码登录(无头)
-    python login.py --qr [路径] [--storage file] 截图二维码保存为 PNG(供无头板子取图扫码)
     python login.py --password [--storage file]  用 .env 中的账号密码登录(自动重登入口)
     """
     args = sys.argv[1:]
@@ -649,24 +550,6 @@ def main() -> None:
         if idx + 1 < len(args):
             storage_path = args[idx + 1]
             args = [a for i, a in enumerate(args) if i not in (idx, idx + 1)]
-
-    if "--qr" in args:
-        idx = args.index("--qr")
-        qr_path = args[idx + 1] if idx + 1 < len(args) else ""
-        with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True, args=["--lang=zh-CN"])
-            context = browser.new_context(locale="zh-CN")
-            page = context.new_page()
-            try:
-                _open_chat(page)
-                page.wait_for_timeout(2000)
-                path = dump_qr(page, qr_path)
-                if not path:
-                    sys.exit(1)
-            finally:
-                context.close()
-                browser.close()
-        return
 
     headless = "--headless" in args
 
@@ -690,14 +573,15 @@ def main() -> None:
                 elif password_login(page, account, password):
                     save_state(context, storage_path)
                 else:
-                    _log("[pwd] 密码登录失败(可能弹滑块), 请改用扫码: python login.py")
+                    _log("[pwd] 密码登录失败(可能弹滑块)")
                     sys.exit(1)
             finally:
                 context.close()
                 browser.close()
         return
 
-    run_qr_login(headless=headless, storage_path=storage_path)
+    _log("[cli] 未指定登录方式, 请使用 --password(账号密码登录)")
+    sys.exit(2)
 
 
 if __name__ == "__main__":

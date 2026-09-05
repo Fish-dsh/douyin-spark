@@ -141,7 +141,7 @@ def _ensure_login(browser: Browser, page: Page, cfg: dict, account: dict | None 
         if ok:
             log(f"[登录] 账号 {acc_name} 自动登录成功")
             return
-        log("[登录] auto_login 未能完成登录, 转人工扫码")
+        log("[登录] auto_login 未能完成登录, 转密码登录")
     elif not cfg.get("auto_login"):
         log("[登录] config.auto_login 为 false, 跳过自动登录")
     elif auto_login is None:
@@ -151,7 +151,7 @@ def _ensure_login(browser: Browser, page: Page, cfg: dict, account: dict | None 
     from .debug import dump_page
     dump_page(page)
     log(
-        f"【未登录】账号 {acc_name} 请运行 .venv/bin/python login.py --qr 查看二维码图片扫码，或检查 config.json 账号配置"
+        f"【未登录】账号 {acc_name} 请运行 .venv/bin/python login.py --password 用账号密码重新登录，或检查 config.json 账号配置"
     )
     sys.exit(2)
 
