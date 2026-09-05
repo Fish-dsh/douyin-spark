@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import unittest
 from datetime import datetime
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from src.config import in_window
@@ -388,6 +389,46 @@ class TestRunDefaultBrowser(unittest.TestCase):
             self.assertEqual(mock_open.call_count, 3)
             for call in mock_open.call_args_list:
                 self.assertIsNone(call.kwargs.get("browser"))
+
+
+class TestHasLoginState(unittest.TestCase):
+    """调度判据: 有有效登录态(storage 有未过期 douyin cookie)即视为可处理账号。"""
+
+    @staticmethod
+    def _storage(expires_after_sec: float, domain: str = ".douyin.com"):
+        import json
+        import tempfile
+        import time
+
+        d = tempfile.mkdtemp()
+        p = Path(d) / "storage.json"
+        p.write_text(json.dumps({
+            "cookies": [
+                {"name": "sessionid", "domain": domain,
+                 "expires": time.time() + expires_after_sec},
+            ]
+        }), encoding="utf-8")
+        return str(p)
+
+    def _check(self, storage_path: str):
+        with patch("src.scheduler.get_account_storage_file", return_value=Path(storage_path)):
+            from src.scheduler import has_login_state
+            return has_login_state({"name": "main"})
+
+    def test_valid_cookie_returns_true(self):
+        self.assertTrue(self._check(self._storage(3600)), "未过期 douyin cookie 应判定有登录态")
+
+    def test_expired_cookie_returns_false(self):
+        self.assertFalse(self._check(self._storage(-3600)), "过期 cookie 应判定无登录态")
+
+    def test_missing_file_returns_false(self):
+        self.assertFalse(self._check("/nonexistent/storage.json"), "无文件应判定无登录态")
+
+    def test_non_douyin_domain_returns_false(self):
+        self.assertFalse(
+            self._check(self._storage(3600, domain=".example.com")),
+            "非 douyin 域 cookie 不应判定为登录态",
+        )
 
 
 if __name__ == "__main__":
