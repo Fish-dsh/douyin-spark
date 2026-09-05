@@ -20,7 +20,7 @@
 douyin-spark/
 ├── spark.py               # 主程序：窗口校验、自动发现、表情/文字发送、幂等（--verify-send 发送链路门禁）
 ├── spark_status.py        # 火花检测（3策略：CSS class / 文字特征 / 图标扫描）
-├── login.py               # 扫码/密码登录、登录态存取、自动重登、二维码截图
+├── login.py               # 密码登录、登录态存取、自动重登
 ├── self_heal.py           # 自愈：pi(轻量agent) + opencode zen 免费模型修代码（自愈前后自动 git commit）
 ├── health_check.py        # 健康检查：state 日期+当日日志收尾校验，失败执行 notify_cmd、退出码 1
 ├── logutil.py             # 日志（控制台 + 持久文件句柄，轮转友好）
@@ -30,7 +30,7 @@ douyin-spark/
 ├── config.example.json    # 配置模板，复制为 config.json 后修改
 ├── requirements.txt       # 依赖：playwright
 ├── logrotate.conf         # logrotate 配置模板（部署时手动复制到 /etc/logrotate.d/）
-├── runtime/               # 运行时生成物（gitignored）：spark.log / storage.json / state.json / heal_* / 二维码
+├── runtime/               # 运行时生成物（gitignored）：spark.log / storage.json / state.json / heal_*
 ├── .pi/
 │   ├── maintainer.md      # pi 的无人值守修复 Agent 提示词
 │   └── models.json        # pi 自定义 provider（opencode zen，免费模型）
@@ -63,12 +63,12 @@ python3 -m venv .venv
 # 3. 生成配置文件
 cp config.example.json config.json   # 编辑配置（好友自动发现，无需填列表）
 
-# 4. 填写登录凭据（非必需，扫码登录可跳过）
+# 4. 填写登录凭据（账号密码用于登录）
 cp .env.example .env 2>/dev/null     # 存在则编辑；否则手动创建
 chmod 600 .env                       # 权限收紧，保护账号密码
 
-# 5. 扫码登录（有头模式，会弹浏览器窗口）
-.venv/bin/python login.py            # 手机抖音扫码 → 生成 runtime/storage.json
+# 5. 密码登录（用 .env 账号密码生成登录态）
+.venv/bin/python login.py --password # 成功 → 生成 runtime/storage.json
 
 # 6. 演练验证（不真正发送，仅测定位链路）
 .venv/bin/python spark.py --dry-run

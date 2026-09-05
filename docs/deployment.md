@@ -1,18 +1,16 @@
 # 部署到 OrangePi Zero 3
 
-生产推荐：**在本机生成 runtime/storage.json 再传给板子**，板子全程无头、无扫码负担。
+生产推荐：**在本机生成 runtime/storage.json 再传给板子**，板子全程无头。
 
-## 方式 A：本机扫码 → 传到板子
+## 方式 A：本机 `login.py --password` → 传到板子
 
-1. 本机按「快速开始」（见 README）完成 `login.py` 扫码，得到 `runtime/storage.json`。
+1. 本机把账号密码填入 `.env`，跑 `python login.py --password`（有头会话）生成 `runtime/storage.json`。
 2. 把整个项目目录 scp 到板子：
    ```bash
    scp -r douyin-spark root@orangepi:/opt/
    ```
 
-## 方式 B：板子 --qr 取图扫码
-
-板子无头跑 `python login.py --qr runtime/login_qr.png`，把生成的 `runtime/login_qr.png` 拉回手机扫码，扫码后登录态落在板子 `runtime/storage.json`。
+账号需重新登录时，见 `docs/operations.md`「登录管理」。
 
 ## 手动部署步骤
 
