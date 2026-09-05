@@ -16,6 +16,7 @@ from self_heal import self_heal
 from .config import (
     CHAT_URL,
     SEND_STICKER,
+    get_account_storage_file,
     in_window,
     load_config,
     load_state,
@@ -99,6 +100,29 @@ def process_friend(page, account: dict, name: str, dry_run: bool) -> tuple[str, 
         return "ok", True
     log(f"[失败] 『{name}』发送未确认成功")
     return "fail", False
+
+
+def has_login_state(account: dict) -> bool:
+    """账号是否有已保存的登录态(storage 文件存在且有未过期 cookies)。
+
+    调度判据: 只要"当前能登录"就应处理——登录态有效 ≠ 必须配凭据。
+    main 账号有有效 storage.json 但无 account/password, 需靠本函数放行;
+    qyf 无 storage 文件则不放行(未登录不算可处理账号)。
+    """
+    try:
+        import json
+
+        sf = get_account_storage_file(account)
+        data = json.loads(sf.read_text(encoding="utf-8"))
+        cookies = data.get("cookies", []) or []
+        now = time.time()
+        return any(
+            c.get("expires", 0) > now
+            and "douyin.com" in str(c.get("domain", ""))
+            for c in cookies
+        )
+    except Exception:
+        return False
 
 
 def process_account(
@@ -355,7 +379,7 @@ def run() -> None:
 
     # 逐账号处理
     for idx, account in enumerate(accounts):
-        if account.get("password") or account.get("account"):
+        if account.get("password") or account.get("account") or has_login_state(account):
             rc = process_account(
                 None, account, cfg, now, start, end,
                 args.force, args.dry_run, args.verify_send,
@@ -364,4 +388,4 @@ def run() -> None:
             if args.verify_send or rc != 0:
                 sys.exit(rc)
         else:
-            log(f"【账号 {account.get('name', idx)} 未配置 account/password, 跳过】")
+            log(f"【账号 {account.get('name', idx)} 未配置 account/password 且无登录态, 跳过】")
