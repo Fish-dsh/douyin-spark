@@ -5,7 +5,7 @@ from __future__ import annotations
 import unittest
 from datetime import datetime
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import ANY, MagicMock, call, patch
 
 from src.config import in_window
 from src.scheduler import _HEALABLE_ERRORS, process_friend, run
@@ -237,7 +237,7 @@ class TestRunBrowserReuse(unittest.TestCase):
 
 
 class TestRunVerifySend(unittest.TestCase):
-    """--verify-send 门禁: 对第一个待续好友真实发送并写入 state(防重发)。"""
+    """--verify-send 门禁: 对全部待续好友逐一真实发送并写入 state(防重发)。"""
 
     def setUp(self):
         self.p = MagicMock()
@@ -254,7 +254,7 @@ class TestRunVerifySend(unittest.TestCase):
     @patch("src.scheduler.memory_report")
     @patch("src.scheduler.save_session_state")
     @patch("src.scheduler.process_friend", return_value=("ok", True))
-    def test_verify_send_sends_first_pending(self, mock_process, mock_save, mock_mem, mock_win):
+    def test_verify_send_sends_all_pending(self, mock_process, mock_save, mock_mem, mock_win):
         written = {}
 
         def fake_write(name, state):
@@ -271,9 +271,12 @@ class TestRunVerifySend(unittest.TestCase):
              self.assertRaises(SystemExit) as cm:
             run()
         self.assertEqual(cm.exception.code, 0)
-        # 仅处理第一个待续好友
-        mock_process.assert_called_once()
-        self.assertEqual(written.get("sent"), ["A"])
+        # 全部待续好友逐一真实发送并全部写入 state(含置顶强制续好友)
+        self.assertEqual(mock_process.call_count, 2)
+        mock_process.assert_has_calls(
+            [call(ANY, ANY, "A", dry_run=False), call(ANY, ANY, "B", dry_run=False)]
+        )
+        self.assertEqual(written.get("sent"), ["A", "B"])
 
     @patch("src.scheduler.in_window", return_value=True)
     @patch("src.scheduler.memory_report")
@@ -290,6 +293,30 @@ class TestRunVerifySend(unittest.TestCase):
              self.assertRaises(SystemExit) as cm:
             run()
         self.assertEqual(cm.exception.code, 1)
+
+    @patch("src.scheduler.in_window", return_value=True)
+    @patch("src.scheduler.memory_report")
+    @patch("src.scheduler.save_session_state")
+    @patch("src.scheduler.process_friend", side_effect=[("ok", True), ("fail", False)])
+    def test_verify_send_second_fail_exits_1(self, mock_process, mock_save, mock_mem, mock_win):
+        """任一待续好友发送失败, 门禁整体失败; 已成功的写入 state 防重发。"""
+        written = {}
+
+        def fake_write(name, state):
+            written.clear()
+            written.update(state)
+
+        with patch("src.scheduler.close_session"), \
+             patch("sys.argv", ["spark.py", "--verify-send", "--no-jitter"]), \
+             patch("src.scheduler.load_config", return_value=self.cfg), \
+             patch("src.scheduler.load_state", return_value={"date": "2026-08-13", "sent": []}), \
+             patch("src.scheduler.write_state", side_effect=fake_write), \
+             patch("src.scheduler.open_session", return_value=(MagicMock(), MagicMock(), MagicMock())), \
+             patch("src.scheduler.discover_pending_friends", return_value=["A", "B"]), \
+             self.assertRaises(SystemExit) as cm:
+            run()
+        self.assertEqual(cm.exception.code, 1)
+        self.assertEqual(written.get("sent"), ["A"])
 
     @patch("src.scheduler.in_window", return_value=True)
     @patch("src.scheduler.memory_report")

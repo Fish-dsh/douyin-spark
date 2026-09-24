@@ -340,10 +340,29 @@ AUTO_LOGIN_MIN_INTERVAL = 3600
 
 
 def _click_text(page: Page, text: str) -> bool:
-    """按精确文本点击页面上第一个可点击元素。"""
+    """按精确文本点击页面上第一个可见的文本叶子节点。
+
+    douyin 登录 tab 存在重复/隐藏文本副本, Playwright 的 text= 引擎会命中
+    非交互副本导致点击无效(实测「密码登录」tab 点了但面板不变切换);
+    JS 过滤(可见 + 叶子节点)后点击, 见 2026-09-24 排障。
+    """
     try:
-        page.locator(f"text={text}").first.click(timeout=3000)
-        return True
+        return bool(
+            page.evaluate(
+                """(text) => {
+                    const els = [...document.querySelectorAll('span,button,div,a')].filter(
+                        e => e.innerText && e.innerText.trim() === text
+                          && e.children.length === 0
+                          && e.offsetParent !== null
+                          && e.getBoundingClientRect().width > 0
+                    );
+                    if (!els.length) return false;
+                    els[0].click();
+                    return true;
+                }""",
+                text,
+            )
+        )
     except Exception:
         return False
 

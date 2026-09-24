@@ -1,6 +1,6 @@
 # AGENTS.md · douyin-spark
 
-抖音自动续火花：每天 00:00（cron 调 `run_cron.sh`）用 Playwright + chromium 给「有火花且需续」好友发"续火花"。**表情面板关闭=发送成功**（勿改判定逻辑）。
+抖音自动续火花：每天 00:00（cron 调 `run_cron.sh`）用 rustwright（Playwright 兼容的 Rust 实现，requirements 已弃 playwright）+ chromium 给「有火花且需续」好友发"续火花"。**表情面板关闭=发送成功**（`src/sender.py` 的 `send_sticker` 判定，勿改）。**置顶好友不受状态检测影响、一律强制续**（防误判断火花）。
 
 生产跑在 OrangePi Zero 3（1.5G 内存，占用须 ≤1G）；本机 WSL 是调试环境。**本仓库是 git repo**（2026-08-15 起，`self_heal.py` 自愈前后自动 commit 兜底），破坏性操作仍先备份。
 
@@ -18,7 +18,7 @@
 
 ```bash
 # 测试/校验
-.venv/bin/python -m unittest discover -s tests -v   # 全量单测（约 145 项）
+.venv/bin/python -m unittest discover -s tests -v   # 全量单测（170 项，已验证）
 ruff check .                                        # lint（配置见 ruff.toml，豁免项有注释）
 .venv/bin/python -m py_compile <file>               # 编译校验（自愈验证门禁用）
 .venv/bin/python health_check.py --quiet            # 健康检查：当日日志+state 校验，失败退出 1
@@ -27,7 +27,7 @@ ruff check .                                        # lint（配置见 ruff.toml
 .venv/bin/python spark.py --dry-run   # 演练：定位链路、不真正发送
 .venv/bin/python spark.py --force     # 强制：忽略发送窗口+今日幂等
 .venv/bin/python spark.py --no-jitter # 跳过 ±5min 抖动
-.venv/bin/python spark.py --verify-send  # 发送链路门禁：窗口内对第一个待续好友真实发送并确认（自愈验证用）
+.venv/bin/python spark.py --verify-send  # 发送链路门禁：窗口内对全部待续好友逐一真实发送并确认（自愈验证用）
 .venv/bin/python login.py --password  # 用 .env 账号密码登录(自动重登入口, 可带 --storage)
 ```
 
@@ -44,17 +44,18 @@ ruff check .                                        # lint（配置见 ruff.toml
 
 ## 核心模块
 
-- `spark.py`：主流程。窗口校验（`send_window` 23:30–00:30 跨天，只约束开始时刻）、±5min jitter、自动发现、逐好友发送（每好友独立浏览器实例防 OOM）。`_HEALABLE_ERRORS` = 瞬时故障，先免费重启浏览器重试，再 AI 自愈。
+- `spark.py`：精简入口，仅转调 `src/scheduler.run()`（`src/scheduler.py` 才是主流程）。两阶段（发现→发送）、窗口校验（`send_window` 23:30–00:30 跨天，只约束开始时刻）、±5min jitter、逐好友发送（默认每好友独立浏览器实例防 OOM；`browser_reuse:true` 时共享浏览器省冷启动，故障时丢弃重建）；**失败好友全部结束后换新会话补扫一轮**；`--verify-send` 对全部待续好友逐一真实发送，全过才门禁通过。`_HEALABLE_ERRORS` = 瞬时故障，先免费重启浏览器重试，再 AI 自愈。
 - `spark_status.py`：`discover_friends_with_spark` 三策略降级（CSS class / 文字特征 / 图标扫描）。全部未命中抛 `SparkDiscoveryError` → 触发自愈。**抖音改版需改这里的选择器**。
+- `src/` 分包：`discovery.py`=发现编排（调 spark_status，置顶 `isPinned` 强制续、`active` 跳过、`need` 待发）；`sender.py`=点击/发送/确认（`click_friend` 三策略 + reload 重试）；`session.py`=会话生命周期+登录保障+内存控制（未登录 `sys.exit(2)`）；`config.py`=配置/state/窗口判定/.env；`finder.py`=选择器工具；`debug.py`=截图 dump（`runtime/heal_screenshots/`）。
 - `login.py`：登录态存取（`runtime/storage.json`）、`auto_login` 密码重登、失败退避写 `runtime/login_state.json`。
-- `self_heal.py`：pi + opencode-fix 插件（`pi-opencode-native`，provider=`opencode-fix`，模型 `big-pickle`，`--thinking high`）修复代码；视觉诊断 mimo 直连 zen 也带 opencode UA（**zen 按 User-Agent 放行免费模型，非 opencode UA 一律 429**）；`_collect_context` 脱敏，不读 `.env`/`storage.json`/`state.json`；验证门禁三态（py_compile + dry-run + 发送路径故障时 `--verify-send`）**仅 `fail` 回滚**，OOM→`inconclusive` 不回滚；同错误签名每自然日冷却 1 次；**自愈前后自动 git commit**（非 git 仓库静默降级）。板子部署过 `pi install npm:pi-opencode-native`（root 用户，`~/.pi/agent/settings.json` 的 `packages`）。
+- `self_heal.py`：pi + opencode-fix 插件（`pi-opencode-native`，provider=`opencode-fix`，模型 `big-pickle`，`--thinking high`）修复代码；视觉诊断 mimo 直连 zen 也带 opencode UA（**zen 按 User-Agent 放行免费模型，非 opencode UA 一律 429**）；`_collect_context` 脱敏，不读 `.env`/`storage.json`/`state.json`；验证门禁（py_compile + dry-run，发送路径故障时 `--verify-send`）须通过**日志正向证据复核**（dry-run 须「待发送≥1」、verify-send 须「发送成功」，仅退出码 0 不算，防选择器退化白过门禁）**仅 `fail`/`noevidence` 回滚**，OOM→`inconclusive` 不回滚；同错误签名每自然日冷却 1 次；**自愈前后自动 git commit**（非 git 仓库静默降级）。板子部署过 `pi install npm:pi-opencode-native`（root 用户，`~/.pi/agent/settings.json` 的 `packages`）。
 - `health_check.py`：健康检查（state 日期=今天 + spark.log 当日有收尾记录）；失败执行 `config.json` 的 `notify_cmd`（摘要走环境变量 `HEALTH_FAIL_MSG`）、退出码 1。**刻意不写 spark.log**（防自证循环）。
 - `logutil.py`：`log()` 统一日志（控制台 + `runtime/spark.log` 持久句柄），勿各模块另写。
 - `run_cron.sh`：cron 入口。**stdout 重定向到 `> /dev/null`**（logutil 已写 runtime/spark.log，勿双写）。
 
 ## 必知约定与坑
 
-- **多账户**：`config.json` 的 `accounts` 字段为账号列表，每个账号含 `name`/`account`/`password`/`storage_file`/`state_file`。`storage_file` 和 `state_file` 可自定义，否则按 `{name}` 派生。账号凭据优先从 config.json 的 account dict 读取，回退到 `.env`。`auto_login` 将登录态保存到对应 `storage_file`。**新账号需先获取有效登录态**（`python login.py --password --storage runtime/storage_{name}.json`）。
+- **多账户**：`config.json` 的 `accounts` 字段为账号列表，每个账号含 `name`/`account`/`password`/`storage_file`/`state_file`。`storage_file` 和 `state_file` 可自定义，否则按 `{name}` 派生。账号凭据优先从 config.json 的 account dict 读取，回退到 `.env`。`auto_login` 将登录态保存到对应 `storage_file`。**调度放行判据 `has_login_state`**：配置了凭据或 storage 含未过期 douyin.com cookie 之一即处理，两者皆无则跳过该账号。**新账号需先获取有效登录态**（`python login.py --password --storage runtime/storage_{name}.json`）。
 - **配置**：`config.json` 的 `friends` 字段已废弃，好友固定自动发现（`engine` 固定 `chromium`）；不写死好友昵称/手机号等隐私，凭据只放 `.env`（须 `chmod 600`）。
 - **`.pi/maintainer.md` 铁律**：含字面量 `XX` 后缀的选择器（如 `conversationConversationItemwrapperXX`）一律无条件删除 `XX` 恢复原类名，是唯一正确的最小修复，禁止借机新增策略/JS/兜底逻辑。pi 只 py_compile 自证，权威验证由外层跑。
 - **状态文件**（`runtime/`，gitignored，勿改勿复述）：`storage.json`=登录态、`state.json`=幂等（date+sent 昵称）、`state.json` 日期不匹配则重置当天空列表；`login_state.json`=自动重登退避；`.health_failed`=健康检查失败标记。
@@ -98,7 +99,7 @@ ls -dt /tmp/opencode-config-backup-* | tail -n +6 | xargs rm -rf
 
 | 现象 | 排查方向 |
 |---|---|
-| 找不到好友 | `_click_friend` 双策略兜底仍失败 → 该好友标记 fail 跳过 |
+| 找不到好友 | `click_friend`（src/sender.py）三策略 + reload 重试仍失败 → 入 failure 列表，末尾补扫仍败则跳过 |
 | 火花状态误判 | `spark_status.py` 三策略选择器失效 → 触发自愈或手动改选择器 |
 | 滑块验证 | 密码自动登录触发 → 记录 `last_fail` 退避 1 小时，次日再试 |
 | 内存不足 | 检查 swap/zram；确认 chromium headless + 禁 GPU；缩小 viewport |
