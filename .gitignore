@@ -25,3 +25,6 @@ install.log
 # ssh-mcp 工具缓存(沙箱内 npm/XDG 重定向)
 .npm-cache/
 .xdg-data/
+
+# 备份文件
+*.bak-*
