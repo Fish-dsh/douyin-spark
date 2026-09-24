@@ -121,15 +121,14 @@ def close_session(browser: Browser | None, context: BrowserContext | None) -> No
 
 
 def _ensure_login(browser: Browser, page: Page, cfg: dict, account: dict | None = None) -> None:
-    """未登录时按配置尝试自动登录; 无法登录则打印指引并 sys.exit(2)。"""
+    """未登录时按账号 dict 配置尝试自动登录; 无法登录则打印指引并 sys.exit(2)。
+
+    严格同账号: account dict 缺凭据 = 不登录(不跨账号回退 .env, 避免
+    「.env 凭据登入另一账号的 storage 文件」事故, 2026-09-24 修复)。
+    """
     account = account or {}
     acc_name = account.get("name", "default")
     acc_cred = (account.get("account"), account.get("password"))
-    # 账号 dict 未带凭据时回退 .env(兼容只配置单账号凭据于 .env 的部署)
-    if not acc_cred[0] or not acc_cred[1]:
-        from .config import load_env
-        if not acc_cred[0]:
-            acc_cred = load_env()
     storage_path = get_account_storage_file(account) if account else None
     if cfg.get("auto_login") and auto_login is not None and acc_cred[0] and acc_cred[1]:
         log(f"[登录] 账号 {acc_name} 使用配置的账号密码自动登录")
@@ -151,7 +150,7 @@ def _ensure_login(browser: Browser, page: Page, cfg: dict, account: dict | None 
     from .debug import dump_page
     dump_page(page)
     log(
-        f"【未登录】账号 {acc_name} 请运行 .venv/bin/python login.py --password 用账号密码重新登录，或检查 config.json 账号配置"
+        f"【未登录】账号 {acc_name} 请运行 .venv/bin/python login.py --manual 用浏览器人工登录，或检查 config.json 账号配置"
     )
     sys.exit(2)
 
