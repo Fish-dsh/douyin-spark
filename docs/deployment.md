@@ -5,9 +5,10 @@
 ## 方式 A：本机 `login.py --password` → 传到板子
 
 1. 本机把账号密码填入 `.env`，跑 `python login.py --password`（有头会话）生成 `runtime/storage.json`。
-2. 把整个项目目录 scp 到板子：
+2. 把项目同步到板子（**本机 = 唯一正源，板子单向镜像**，完整流程见 `docs/board-sync-checklist.md` 第 1 节）：
    ```bash
-   scp -r douyin-spark root@orangepi:/opt/
+   git bundle create /tmp/spark-mirror.bundle --all && scp /tmp/spark-mirror.bundle orangepi:/tmp/
+   ssh orangepi 'git -C /opt/douyin-spark fetch -q /tmp/spark-mirror.bundle "refs/heads/main:refs/remotes/localsrc/main" && git -C /opt/douyin-spark reset --hard refs/remotes/localsrc/main && chown -R orangepi:orangepi /opt/douyin-spark'
    ```
 
 账号需重新登录时，见 `docs/operations.md`「登录管理」。
@@ -66,6 +67,6 @@ exit 1
 
 ## 开发约定（与板子操作相关）
 
-- **本机优先调试**：本机 WSL 已安装 python3（3.14.6）并重建 `.venv`（rustwright 0.3.0 + chromium），代码编译、`--dry-run`、单测一律在本机 `.venv/bin/python` 上做，跑通后再部署板子。
+- **本机优先调试**：本机 WSL 已安装 python3（3.14.4）并重建 `.venv`（rustwright 0.3.0 + ruff 0.16.8，版本已锁在 `requirements.txt`），代码编译、`--dry-run`、单测一律在本机 `.venv/bin/python` 上做，跑通后再同步板子。
 - **注意版本差异**：板子生产 venv 为 Python 3.11，本机为 3.14；涉及版本相关行为差异的改动，仍需在板子真机复验一次。
-- **操作板子走 ssh-mcp**（`ssh-mcp_exec` / `ssh-mcp_sudo-exec`，root + SSH 密钥免密）；ssh-mcp 不可用或需 scp 传文件时才退回 `sshpass -p orangepi ssh/scp`（仅限局域网）。
+- **操作板子走 ssh 免密直连**：`ssh orangepi "<命令>"`（`~/.ssh/config` 已配 Host orangepi = user@192.168.1.100，ControlPersist 复用），传文件用 `scp`。历史方案（ssh-mcp / `ssh_mcp.py` / `sshpass`）已弃用。

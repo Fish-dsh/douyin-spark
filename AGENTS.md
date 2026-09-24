@@ -62,22 +62,21 @@ ruff check .                                        # lint（配置见 ruff.toml
 - **时间口径**：全部按**机器本地时**判定（板子 Asia/Shanghai，cron 00:00 = 北京 00:00 命中窗口 23:30-00:30）；2026-08-15 曾误用 UTC（cron 北京 00:00=UTC 16:00 永远不在 UTC 窗口→静默不发送）已改回本地时，勿再引入时区；改时机配置过「四方一致」。
 - **cron 陷阱**：`run_cron.sh` 的 shell 逻辑承载了 cron 对 `%` 的解析规避；部署后必须 `chmod +x` 且属主 `orangepi:orangepi`（scp/覆盖会丢 x 位→cron 静默 Permission denied，无日志）。
 - **启动时机**：`send_window` 必须包住 cron 00:00 时刻；改运行时机配置要过「四方一致」（配置×代码×cron×文档）。
-- **板子操作**：opencode 走 **ssh 插件**（`opencode-ssh-session`）——`ssh orangepi "<命令>"`，`~/.ssh/config` 已配免密（Host orangepi，user@192.168.1.100，ControlPersist 复用），文件传输用 `ssh_upload`/`ssh_download`。**deepseek harness 无 ssh 插件** → 用 `ssh_mcp.py "<命令>"` 兜底（bash 封装，沙箱 npm/XDG 重定向已内置）。需以 orangepi 身份写文件用 `runuser` 或事后 `chown`（root 无需 sudo）。直连 ssh 兜底：WSL `/etc/ssh/ssh_config.d/20-systemd-ssh-proxy.conf` 权限坏，须 `ssh -F /dev/null -i ~/.ssh/id_ed25519 user@192.168.1.100`；scp 才回退 `sshpass -p orangepi`。板子 Python 3.11 vs 本机 3.14，版本相关改动需板子真机复验。**部署命令**：`ssh orangepi "cp /home/dev/projects/douyin-spark/{file} /opt/douyin-spark/"` 或 `scp`/`tar` 管道同步。板子离线时（ssh 超时）需等板子上线后再同步。
+- **板子操作**：`ssh orangepi "<命令>"` + `scp`——本机（Ubuntu WSL）`~/.ssh/config` 已配免密直连（Host orangepi，user@192.168.1.100，ControlPersist 复用）。需以 orangepi 身份写文件用 `runuser` 或事后 `chown`（root 无需 sudo）。板子 Python 3.11 vs 本机 3.14，版本相关改动需板子真机复验。**同步（本机 = 唯一正源，板子单向镜像）**：本机 commit 后 `git bundle create /tmp/spark-mirror.bundle --all && scp /tmp/spark-mirror.bundle orangepi:/tmp/` → 板子 `git -C /opt/douyin-spark fetch -q /tmp/spark-mirror.bundle "refs/heads/main:refs/remotes/localsrc/main" && git -C /opt/douyin-spark reset --hard refs/remotes/localsrc/main` → `ssh orangepi "chown -R orangepi:orangepi /opt/douyin-spark"`（cron 以 orangepi 跑，root 属主会挡住自愈改文件）。小改单文件也可直接 `scp <file> orangepi:/opt/douyin-spark/` 后同样 chown。板子离线时（ssh 超时）等板子上线后再同步。
 
-## 双环境兼容（opencode / deepseek harness）
+## 维护环境（pi）
 
-项目由 **两个 agent 环境共同维护**：opencode 与 deepseek harness。两者能力不同，同一约定的落地方式不同，按下表执行：
+项目现由 **pi** 单环境维护；WORKLOG 历史条目里的 opencode / deepseek harness / ssh-mcp 均已弃用（见 WORKLOG「已弃用」）。
 
-| 操作 | opencode 环境 | deepseek harness 环境 |
-|---|---|---|
-| 板子执行命令 | 调 ssh 插件（`opencode-ssh-session`）`ssh orangepi "<命令>"`（`~/.ssh/config` 免密） | 无 ssh 插件 → `ssh_mcp.py "<命令>"`（bash 封装，沙箱 npm/XDG 重定向内置） |
-| 板子文件传输 | ssh 插件 `ssh_upload`/`ssh_download` | scp 回退 `sshpass -p orangepi`，或 `tar` 管道 + ssh |
-| 代码审查（完成前四问④） | `requesting-code-review` skill / code-reviewer、architect 预设 agent | subagent 派审查代理（给完整自包含 prompt），如会话 11b |
-| 测试 / lint / 运行 | `.venv/bin/python ...`（与本表无关，两边命令相同） | 同左 |
-| 日志记录 | 按 WORKLOG 维护约定追加时间线条目 | 同左 |
-| 自愈 / pi | 无差别（`self_heal.py` 子进程调 pi） | 同左 |
+| 操作 | 做法 |
+|---|---|
+| 板子执行命令 / 传文件 | `ssh orangepi "<命令>"`、`scp`（`~/.ssh/config` 免密直连；同步方式见上「板子操作」） |
+| 代码审查（完成前四问④） | 派 subagent 审查代理（给完整自包含 prompt），如会话 11b |
+| 测试 / lint / 运行 | `.venv/bin/python ...`、`.venv/bin/ruff check .`（ruff 版本见 `requirements.txt`，已锁） |
+| 日志记录 | 按 WORKLOG 维护约定追加时间线条目 |
+| 自愈 / pi | `self_heal.py` 子进程调 pi（`_PI_PROVIDER=opencode-fix`，插件 `pi-opencode-native`） |
 
-原则：**约定单一定义（板子走 ssh 插件/免密直连、审查过门禁、时间口径北京时等），落地按环境选择工具**；WORKLOG 历史条目记录的是当时环境，操作提示以本表为准。
+原则：**约定单一定义（板子免密直连、审查过门禁、时间口径北京时等），落地按环境选择工具**；WORKLOG 历史条目记录的是当时环境，操作提示以本表为准。
 
 ## 破坏性操作前必备份
 
@@ -91,7 +90,11 @@ ls -dt /tmp/opencode-config-backup-* | tail -n +6 | xargs rm -rf
 1. **配置/时机**：四方一致（配置×代码×cron×文档）？时机命中？
 2. **逆场景**：什么场景会绕过验证或门禁（如网络 TimeoutError 不进重试链 / 验证子进程触发同签名递归自愈 / 先重改后重试顺序错）？
 3. **文档**：需同步？是否与实现矛盾？
-4. **审查门槛**：>30 行 / 配置联动 / 关键路径 → 派审查代理（opencode 用 `requesting-code-review` skill；deepseek harness 用 subagent 派审查代理，给完整自包含 prompt），重点查「配置-代码联动」「逆场景绕过」盲区。
+4. **审查门槛**：>30 行 / 配置联动 / 关键路径 → 派 subagent 审查代理（给完整自包含 prompt），重点查「配置-代码联动」「逆场景绕过」盲区。
+
+## 本机（WSL）不做生产监控
+
+板子才是生产：本机无 cron，`runtime/state.json` 日期不会自动跟当天 → 在本机手动跑 `health_check.py` 会判 FAIL 并**真实执行 notify_cmd 推送告警**。健康检查只在板子跑；本机调试用 `--dry-run`/单测，勿在本机跑 `health_check.py`。
 
 **小改动（≤30 行、行为零变化）可逐项声明「不涉及①/②/③/④」替代；涉及四项任一必须显式给结论。**
 

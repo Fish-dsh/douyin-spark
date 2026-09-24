@@ -5,8 +5,10 @@
 
 ## 1. 代码同步
 
-- [ ] 整目录 scp（带 `.git`）：`scp -r /home/dev/douyin-spark root@orangepi:/opt/`
-      （或只传代码文件，见下条 git 处理）
+- [ ] 本机（唯一正源 `~/projects/douyin-spark`）先 `git commit`，再整仓同步板子（单向镜像，带 `.git`）：
+      `git bundle create /tmp/spark-mirror.bundle --all && scp /tmp/spark-mirror.bundle orangepi:/tmp/`
+      板子上：`git -C /opt/douyin-spark fetch -q /tmp/spark-mirror.bundle "refs/heads/main:refs/remotes/localsrc/main" && git -C /opt/douyin-spark reset --hard refs/remotes/localsrc/main`
+      （单个文件小改可直接 `scp <file> orangepi:/opt/douyin-spark/`）
 - [ ] 属主/权限（scp 会丢 x 位，这是 8/10 事故根因）：
       `chown -R orangepi:orangepi /opt/douyin-spark && chmod +x /opt/douyin-spark/run_cron.sh && test -x /opt/douyin-spark/run_cron.sh`
 - [ ] 若只传了代码文件：板子上 `cd /opt/douyin-spark && git init -b main && git add -A && git commit -m "chore: board import"`
