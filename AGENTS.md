@@ -48,7 +48,7 @@ ruff check .                                        # lint（配置见 ruff.toml
 - `spark_status.py`：`discover_friends_with_spark` 三策略降级（CSS class / 文字特征 / 图标扫描）。全部未命中抛 `SparkDiscoveryError` → 触发自愈。**抖音改版需改这里的选择器**。
 - `src/` 分包：`discovery.py`=发现编排（调 spark_status，置顶 `isPinned` 强制续、`active` 跳过、`need` 待发）；`sender.py`=点击/发送/确认（`click_friend` 三策略 + reload 重试）；`session.py`=会话生命周期+登录保障+内存控制（未登录 `sys.exit(2)`）；`config.py`=配置/state/窗口判定/.env；`finder.py`=选择器工具；`debug.py`=截图 dump（`runtime/heal_screenshots/`）。
 - `login.py`：登录态存取（`runtime/storage.json`）、`auto_login` 密码重登、失败退避写 `runtime/login_state.json`。
-- `self_heal.py`：**默认关闭**（自愈会消耗**付费** API 并触发真实 dry-run/verify-send，须在 `config.json` 显式设 `"self_heal": true`，或临时 env `SPARK_SELF_HEAL=1` 才启用；关闭时只记日志等人工）：pi + provider `deepseek` / 模型 `deepseek-flash`（`--thinking high`）修复代码；视觉诊断也走 deepseek（key 取各机 `~/.pi/agent/auth.json`）；`_collect_context` 脱敏，不读 `.env`/`storage.json`/`state.json`；验证门禁（py_compile + dry-run，发送路径故障时 `--verify-send`）须通过**日志正向证据复核**（dry-run 须「待发送≥1」、verify-send 须「发送成功」，仅退出码 0 不算，防选择器退化白过门禁）**仅 `fail`/`noevidence` 回滚**，OOM→`inconclusive` 不回滚；同错误签名每自然日冷却 1 次；**自愈前后自动 git commit**（非 git 仓库静默降级）。板子部署过 `pi install npm:pi-opencode-native`（root 用户，`~/.pi/agent/settings.json` 的 `packages`）。
+- `self_heal.py`：**AI 修复引擎默认走 opencode 官方 CLI（Zen 免费模型，支持无人值守）**；仅显式 `config.json` `"self_heal_engine": "pi"` 才使用**付费** deepseek（pi + provider `deepseek` / 模型 `deepseek-flash`，`--thinking high`）。开关优先级：env `SPARK_SELF_HEAL=1/0` > `config.json` `self_heal` > 默认（免费引擎开、付费引擎关；opencode 不可用时只跳过错、**绝不回落付费引擎**）。视觉诊断同样默认走 opencode 免费多模态（`opencode/mimo-v2.6-flash-free`，`-f <截图>`）；`_collect_context` 脱敏，不读 `.env`/`storage.json`/`state.json`；验证门禁（py_compile + dry-run，发送路径故障时 `--verify-send`）须通过**日志正向证据复核**（dry-run 须「待发送≥1」、verify-send 须「发送成功」，仅退出码 0 不算，防选择器退化白过门禁）**仅 `fail`/`noevidence` 回滚**，OOM→`inconclusive` 不回滚；同错误签名每自然日冷却 1 次；**自愈前后自动 git commit**（非 git 仓库静默降级）。**前置**：`opencode` 须在 PATH（本机 `npm i -g opencode-ai`；板子 `npm i --prefix /opt/opencode opencode-ai` + `ln -s /opt/opencode/node_modules/.bin/opencode /usr/local/bin/opencode`），cron 下靠 `run_cron.sh` 的 `export PATH="/usr/local/bin:$PATH"` 可见；**opencode 会读 CWD 下的 `opencode.jsonc`**，调用时已固定 `cwd=项目根`。板子另部署过 `pi install npm:pi-opencode-native`（root，`~/.pi/agent/settings.json`），仅付费 pi 路径使用。
 - `health_check.py`：健康检查（state 日期=今天 + spark.log 当日有收尾记录）；失败执行 `config.json` 的 `notify_cmd`（摘要走环境变量 `HEALTH_FAIL_MSG`）、退出码 1。**刻意不写 spark.log**（防自证循环）。
 - `logutil.py`：`log()` 统一日志（控制台 + `runtime/spark.log` 持久句柄），勿各模块另写。
 - `run_cron.sh`：cron 入口。**stdout 重定向到 `> /dev/null`**（logutil 已写 runtime/spark.log，勿双写）。
@@ -74,7 +74,7 @@ ruff check .                                        # lint（配置见 ruff.toml
 | 代码审查（完成前四问④） | 派 subagent 审查代理（给完整自包含 prompt），如会话 11b |
 | 测试 / lint / 运行 | `.venv/bin/python ...`、`.venv/bin/ruff check .`（ruff 版本见 `requirements.txt`，已锁） |
 | 日志记录 | 按 WORKLOG 维护约定追加时间线条目 |
-| 自愈 / pi | `self_heal.py` 子进程调 pi（`_PI_PROVIDER=deepseek`，模型 `deepseek-flash`）；**默认关闭**，由 `config.json` 的 `self_heal` 控制 |
+| 自愈 | `self_heal.py` 子进程调 **opencode CLI**（`_OPENCODE_MODEL=opencode/big-pickle`，Zen 免费）；仅显式 `"self_heal_engine": "pi"` 才走付费 deepseek。免费引擎默认开，`SPARK_SELF_HEAL`/`self_heal` 可覆盖 |
 
 原则：**约定单一定义（板子免密直连、审查过门禁、时间口径北京时等），落地按环境选择工具**；WORKLOG 历史条目记录的是当时环境，操作提示以本表为准。
 
@@ -109,7 +109,7 @@ ls -dt /tmp/opencode-config-backup-* | tail -n +6 | xargs rm -rf
 | 登录失效当天 | `auto_login` 失败记录 `login_state.json`，当日不再重试 |
 | cron 无日志 | `test -x run_cron.sh` 校验可执行；`chown -R orangepi:orangepi` |
 | 板子断网 | YT8531 PHY 缺陷 → 固定 100M (`nmcli 802-3-ethernet.speed 100`)；无线强制 5G |
-| **第三方免费 API 限流(429)** | 先怀疑 **User-Agent 门控**：zen 免费模型非 opencode UA 恒定 429。改自愈模型/视觉诊断前，**先联网搜索现成适配**（如 pi-opencode-native 插件），别手写 UA/消息转换造轮子。**2026-09-25 起 zen 免费层已对非 OpenCode 本体全部 `403 FreeTierError`，此路已断**——自愈改走 deepseek（付费） |
+| **第三方免费 API 限流(429)** | 先怀疑 **User-Agent 门控**：zen 免费模型非 opencode UA 恒定 429。改自愈模型/视觉诊断前，**先联网搜索现成适配**（如 pi-opencode-native 插件），别手写 UA/消息转换造轮子。**2026-09-23 起 zen 匿名免费层已对一切伪装客户端的第三方调用全部 `403 FreeTierError`（头/UA/ULID 模拟均无效）**；但 **opencode 官方 CLI 本体仍免费** → 自愈默认改调 `opencode run`（免费），pi+deepseek 仅作显式付费备选 |
 
 ## 环境差异
 

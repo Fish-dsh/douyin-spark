@@ -185,14 +185,14 @@ class TestSelfHealCooldownBeforeVerify(unittest.TestCase):
                 return "ok"
 
             orig = (
-                self_heal._run_pi,
+                self_heal._run_agent,
                 self_heal._py_compile,
                 self_heal._dry_run,
                 self_heal._backup,
                 self_heal._rollback,
                 self_heal._self_heal_enabled,
             )
-            self_heal._run_pi = fake_report
+            self_heal._run_agent = fake_report
             self_heal._py_compile = fake_compile
             self_heal._dry_run = fake_dryrun
             self_heal._backup = lambda: proj / "heal_backups" / "t"
@@ -207,7 +207,7 @@ class TestSelfHealCooldownBeforeVerify(unittest.TestCase):
                 )
             finally:
                 (
-                    self_heal._run_pi,
+                    self_heal._run_agent,
                     self_heal._py_compile,
                     self_heal._dry_run,
                     self_heal._backup,
@@ -365,7 +365,7 @@ class TestSelfHealVerifySendGate(unittest.TestCase):
             calls = {"rolled_back": False}
 
             orig = (
-                self_heal._run_pi,
+                self_heal._run_agent,
                 self_heal._py_compile,
                 self_heal._dry_run,
                 self_heal._verify_send,
@@ -374,7 +374,7 @@ class TestSelfHealVerifySendGate(unittest.TestCase):
                 self_heal._git_commit,
                 self_heal._self_heal_enabled,
             )
-            self_heal._run_pi = self._fake_report
+            self_heal._run_agent = self._fake_report
             self_heal._py_compile = lambda: True
             self_heal._dry_run = lambda: "ok"
             self_heal._verify_send = lambda: "fail"
@@ -387,7 +387,7 @@ class TestSelfHealVerifySendGate(unittest.TestCase):
                 self.assertTrue(calls["rolled_back"], "verify-send 失败应回滚")
             finally:
                 (
-                    self_heal._run_pi,
+                    self_heal._run_agent,
                     self_heal._py_compile,
                     self_heal._dry_run,
                     self_heal._verify_send,
@@ -413,7 +413,7 @@ class TestSelfHealVerifySendGate(unittest.TestCase):
                 raise AssertionError("discover 类故障不应调用 verify-send")
 
             orig = (
-                self_heal._run_pi,
+                self_heal._run_agent,
                 self_heal._py_compile,
                 self_heal._dry_run,
                 self_heal._verify_send,
@@ -422,7 +422,7 @@ class TestSelfHealVerifySendGate(unittest.TestCase):
                 self_heal._git_commit,
                 self_heal._self_heal_enabled,
             )
-            self_heal._run_pi = self._fake_report
+            self_heal._run_agent = self._fake_report
             self_heal._py_compile = lambda: True
             self_heal._dry_run = lambda: "ok"
             self_heal._verify_send = boom
@@ -435,7 +435,7 @@ class TestSelfHealVerifySendGate(unittest.TestCase):
                 self.assertEqual(verify_called, [])
             finally:
                 (
-                    self_heal._run_pi,
+                    self_heal._run_agent,
                     self_heal._py_compile,
                     self_heal._dry_run,
                     self_heal._verify_send,
@@ -452,7 +452,10 @@ class TestSelfHealVerifySendGate(unittest.TestCase):
 
 
 class TestSelfHealGate(unittest.TestCase):
-    """AI 自愈默认关闭(会消耗付费 API), 须在 config.json 显式 self_heal=true 或 env 启用。"""
+    """AI 自愈开关: 免费引擎(opencode)默认开(无人值守), 付费引擎(pi/deepseek)默认关。"""
+
+    def _env(self, **kv):
+        return patch.dict(self_heal.os.environ, {"SPARK_SELF_HEAL": "", **kv})
 
     def test_disabled_unless_enabled(self):
         with tempfile.TemporaryDirectory() as tmpd:
@@ -460,7 +463,7 @@ class TestSelfHealGate(unittest.TestCase):
             (proj / "config.json").write_text('{"self_heal": false}', encoding="utf-8")
             with (
                 patch.object(self_heal, "_PROJECT_DIR", proj),
-                patch.dict(self_heal.os.environ, {"SPARK_SELF_HEAL": ""}),
+                self._env(),
             ):
                 self.assertFalse(self_heal._self_heal_enabled())
 
@@ -470,31 +473,130 @@ class TestSelfHealGate(unittest.TestCase):
             (proj / "config.json").write_text('{"self_heal": true}', encoding="utf-8")
             with (
                 patch.object(self_heal, "_PROJECT_DIR", proj),
-                patch.dict(self_heal.os.environ, {"SPARK_SELF_HEAL": ""}),
+                self._env(),
             ):
                 self.assertTrue(self_heal._self_heal_enabled())
 
-    def test_missing_config_is_off(self):
+    def test_missing_config_defaults_on_for_free_engine(self):
+        """未配置任何开关时, 免费引擎默认启用 —— 无人值守的前提(不花钱)。"""
         with (
             tempfile.TemporaryDirectory() as tmpd,
             patch.object(self_heal, "_PROJECT_DIR", Path(tmpd)),
-            patch.dict(self_heal.os.environ, {"SPARK_SELF_HEAL": ""}),
+            self._env(),
         ):
-            self.assertFalse(self_heal._self_heal_enabled())
+            self.assertTrue(self_heal._self_heal_enabled())
+
+    def test_missing_config_off_for_paid_engine(self):
+        """显式选了付费引擎且没写 self_heal → 不自动启用(防意外扣费)。"""
+        with tempfile.TemporaryDirectory() as tmpd:
+            proj = Path(tmpd)
+            (proj / "config.json").write_text(
+                '{"self_heal_engine": "pi"}', encoding="utf-8"
+            )
+            with (
+                patch.object(self_heal, "_PROJECT_DIR", proj),
+                self._env(),
+            ):
+                self.assertFalse(self_heal._self_heal_enabled())
+
+    def test_env_forces_off_even_when_config_enables(self):
+        with tempfile.TemporaryDirectory() as tmpd:
+            proj = Path(tmpd)
+            (proj / "config.json").write_text('{"self_heal": true}', encoding="utf-8")
+            with (
+                patch.object(self_heal, "_PROJECT_DIR", proj),
+                self._env(SPARK_SELF_HEAL="0"),
+            ):
+                self.assertFalse(self_heal._self_heal_enabled())
 
     def test_enabled_by_env_for_manual_debug(self):
-        with patch.dict(self_heal.os.environ, {"SPARK_SELF_HEAL": "1"}):
+        with self._env(SPARK_SELF_HEAL="1"):
             self.assertTrue(self_heal._self_heal_enabled())
 
     def test_disabled_short_circuits_before_any_api_call(self):
         with (
             patch.object(self_heal, "_self_heal_enabled", return_value=False),
-            patch.object(self_heal, "_run_pi") as run_pi,
+            patch.object(self_heal, "_run_agent") as run_agent,
             patch.object(self_heal, "_vision_diagnose") as vision,
         ):
             self.assertFalse(self_heal.self_heal("discover", "boom"))
-            run_pi.assert_not_called()
+            run_agent.assert_not_called()
             vision.assert_not_called()
+
+
+class TestEngineSelection(unittest.TestCase):
+    """引擎选择: 默认 opencode(Zen 免费, 官方 CLI); 显式 pi 才走付费 deepseek。"""
+
+    def test_engine_defaults_to_opencode(self):
+        with (
+            tempfile.TemporaryDirectory() as tmpd,
+            patch.object(self_heal, "_PROJECT_DIR", Path(tmpd)),
+        ):
+            self.assertEqual(self_heal._engine(), self_heal._ENGINE_OPENCODE)
+
+    def test_engine_pi_by_config(self):
+        with tempfile.TemporaryDirectory() as tmpd:
+            proj = Path(tmpd)
+            (proj / "config.json").write_text(
+                '{"self_heal_engine": "pi"}', encoding="utf-8"
+            )
+            with patch.object(self_heal, "_PROJECT_DIR", proj):
+                self.assertEqual(self_heal._engine(), self_heal._ENGINE_PI)
+
+    def test_run_agent_uses_opencode_by_default(self):
+        with (
+            patch.object(self_heal, "_run_opencode", return_value="oc") as oc,
+            patch.object(self_heal, "_run_pi", return_value="pi") as pi,
+        ):
+            self.assertEqual(self_heal._run_agent("bundle"), "oc")
+            oc.assert_called_once_with("bundle")
+            pi.assert_not_called()
+
+    def test_run_agent_uses_pi_when_configured(self):
+        with (
+            patch.object(self_heal, "_engine", return_value=self_heal._ENGINE_PI),
+            patch.object(self_heal, "_run_opencode", return_value="oc") as oc,
+            patch.object(self_heal, "_run_pi", return_value="pi") as pi,
+        ):
+            self.assertEqual(self_heal._run_agent("bundle"), "pi")
+            pi.assert_called_once_with("bundle")
+            oc.assert_not_called()
+
+    def test_vision_uses_opencode_by_default(self):
+        with (
+            patch.object(
+                self_heal, "_vision_diagnose_opencode", return_value="d"
+            ) as oc,
+            patch.object(self_heal, "_api_key") as api_key,
+        ):
+            self.assertEqual(self_heal._vision_diagnose("/tmp/x.png"), "d")
+            oc.assert_called_once_with("/tmp/x.png")
+            api_key.assert_not_called()
+
+    def test_run_opencode_missing_binary_skips_without_paid_fallback(self):
+        """opencode 不可用时只跳过: 不能静默回落到付费 deepseek。"""
+        for exc in (
+            FileNotFoundError("no opencode"),
+            PermissionError("not executable"),
+        ):
+            with (
+                self.subTest(exc=type(exc).__name__),
+                patch.object(self_heal, "_PROMPT_FILE", Path("/dev/null")),
+                patch.object(self_heal.subprocess, "run", side_effect=exc),
+                patch.object(self_heal, "_run_pi") as pi,
+            ):
+                self.assertEqual(self_heal._run_opencode("bundle"), "")
+                pi.assert_not_called()
+
+    def test_run_opencode_strips_ansi(self):
+        fake = MagicMock(returncode=0, stdout="\x1b[0m## 根因\x1b[0m\nok", stderr="")
+        with (
+            patch.object(self_heal, "_PROMPT_FILE", Path("/dev/null")),
+            patch.object(self_heal.subprocess, "run", return_value=fake),
+        ):
+            out = self_heal._run_opencode("bundle")
+        self.assertIn("## 根因", out)
+        self.assertNotIn("\x1b", out)
 
 
 class TestRunCron(unittest.TestCase):

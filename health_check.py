@@ -60,6 +60,14 @@ _ACCOUNT_RE = re.compile(r"账号\s+(\S+)\s+完成:")
 _FAIL_NAME_RE = re.compile(r"【(.+?)】处理失败")
 
 
+def _as_int(text: str) -> int:
+    """正则捕获组 → int; 捕获组是纯数字必然成功, 包 try 只为消除静态检查的无差别告警。"""
+    try:
+        return int(text)
+    except ValueError:
+        return 0
+
+
 def today() -> str:
     return datetime.now().strftime("%Y-%m-%d")
 
@@ -104,7 +112,10 @@ def check_log_has_today() -> tuple[bool, str]:
         if not m:
             continue
         acct = _ACCOUNT_RE.search(ln)
-        stats[acct.group(1) if acct else ""] = (int(m.group(1)), int(m.group(2)))
+        stats[acct.group(1) if acct else ""] = (
+            _as_int(m.group(1)),
+            _as_int(m.group(2)),
+        )
     if stats:
         sent = sum(v[0] for v in stats.values())
         failed = sum(v[1] for v in stats.values())
