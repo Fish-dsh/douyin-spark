@@ -27,8 +27,12 @@ class TestHealthCheck(unittest.TestCase):
         health_check.FAIL_MARKER = self.root / ".health_failed"
 
     def tearDown(self):
-        (health_check.STATE_FILE, health_check.LOG_FILE,
-         health_check.CONFIG_FILE, health_check.FAIL_MARKER) = self.old
+        (
+            health_check.STATE_FILE,
+            health_check.LOG_FILE,
+            health_check.CONFIG_FILE,
+            health_check.FAIL_MARKER,
+        ) = self.old
         self.tmpdir.cleanup()
 
     def _today(self):
@@ -36,12 +40,16 @@ class TestHealthCheck(unittest.TestCase):
 
     def _write_state(self, day=None):
         health_check.STATE_FILE.write_text(
-            json.dumps({"date": day or self._today(), "sent": []}), encoding="utf-8")
+            json.dumps({"date": day or self._today(), "sent": []}), encoding="utf-8"
+        )
 
     def _write_log(self, complete=True):
         lines = [f"[{self._today()} 00:00:01] [wait] 聊天列表已就绪"]
         if complete:
-            lines.append(f"[{self._today()} 00:00:10] ==== 完成: 发送 1 个 / 失败 0 个 ====")
+            # 生产真实格式(scheduler.py): 多账号串行收尾带账号名
+            lines.append(
+                f"[{self._today()} 00:00:10] ==== 账号 main 完成: 发送 1 个 / 失败 0 个 ===="
+            )
         else:
             lines.append(f"[{self._today()} 00:00:10] [heal] 自愈后重试失败, 返回码 3")
         health_check.LOG_FILE.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -80,7 +88,8 @@ class TestHealthCheck(unittest.TestCase):
         # 生产真实格式: 日期插在中间「今日(2026-08-15)没有需要续火花的好友」
         health_check.LOG_FILE.write_text(
             f"[{self._today()} 00:00:01] 今日({self._today()})没有需要续火花的好友, 程序结束\n",
-            encoding="utf-8")
+            encoding="utf-8",
+        )
         ok, _ = health_check.check_log_has_today()
         self.assertTrue(ok)
 
@@ -88,6 +97,41 @@ class TestHealthCheck(unittest.TestCase):
         """防漂移: 无待续标记必须是生产日志行的子串(scheduler.py 输出格式)。"""
         prod_line = f"[{self._today()} 00:00:01] 今日({self._today()})没有需要续火花的好友, 程序结束"
         self.assertIn(health_check._NO_PENDING_MARK, prod_line)
+
+    def test_complete_mark_matches_production_line(self):
+        """防漂移: 收尾标记/统计正则必须匹配生产日志行(多账号带账号名)。"""
+        prod_line = f"[{self._today()} 00:00:10] ==== 账号 13800000002 完成: 发送 10 个 / 失败 2 个 ===="
+        self.assertIn(health_check._COMPLETE_MARK, prod_line)
+        self.assertIsNotNone(health_check._COMPLETE_RE.search(prod_line))
+        self.assertEqual(
+            health_check._ACCOUNT_RE.search(prod_line).group(1), "13800000002"
+        )
+
+    def test_log_multi_account_earlier_failure_detected(self):
+        """多账号: 前一个账号漏发不能被后一个账号的正常收尾掩盖。"""
+        self._write_state()
+        day = self._today()
+        lines = [
+            f"[{day} 00:01:00] 【好友K】处理失败(不中断其他好友)",
+            f"[{day} 00:02:00] ==== 账号 main 完成: 发送 2 个 / 失败 1 个 ====",
+            f"[{day} 00:03:00] ==== 账号 13800000002 完成: 发送 10 个 / 失败 0 个 ====",
+        ]
+        health_check.LOG_FILE.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        ok, msg = health_check.check_log_has_today()
+        self.assertFalse(ok)
+        self.assertIn("好友K", msg)
+
+    def test_log_cold_restart_uses_last_stats_per_account(self):
+        """同一账号冷启动重跑: 取最后一次统计, 自愈重试成功后不误报。"""
+        self._write_state()
+        day = self._today()
+        lines = [
+            f"[{day} 00:01:00] ==== 账号 main 完成: 发送 0 个 / 失败 3 个 ====",
+            f"[{day} 00:05:00] ==== 账号 main 完成: 发送 3 个 / 失败 0 个 ====",
+        ]
+        health_check.LOG_FILE.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        ok, msg = health_check.check_log_has_today()
+        self.assertTrue(ok, msg)
 
     def test_log_today_without_finish(self):
         self._write_log(complete=False)
@@ -103,23 +147,29 @@ class TestHealthCheck(unittest.TestCase):
             self.assertEqual(health_check.main(), 0)
 
     def test_main_exit_one_when_failed(self):
-        with patch("sys.argv", ["health_check.py", "--quiet"]), \
-             patch("health_check.notify"):
+        with (
+            patch("sys.argv", ["health_check.py", "--quiet"]),
+            patch("health_check.notify"),
+        ):
             self.assertEqual(health_check.main(), 1)
 
     def test_main_writes_fail_marker(self):
         self._write_state(day="2000-01-01")
         self._write_log()
-        with patch("sys.argv", ["health_check.py", "--quiet"]), \
-             patch("health_check.notify"):
+        with (
+            patch("sys.argv", ["health_check.py", "--quiet"]),
+            patch("health_check.notify"),
+        ):
             self.assertEqual(health_check.main(), 1)
         self.assertTrue(health_check.FAIL_MARKER.is_file())
 
     def test_recovery_clears_marker(self):
         self._write_state(day="2000-01-01")
         self._write_log()
-        with patch("sys.argv", ["health_check.py", "--quiet"]), \
-             patch("health_check.notify"):
+        with (
+            patch("sys.argv", ["health_check.py", "--quiet"]),
+            patch("health_check.notify"),
+        ):
             self.assertEqual(health_check.main(), 1)
         self.assertTrue(health_check.FAIL_MARKER.is_file())
         # 恢复健康 → 清除标记
@@ -131,8 +181,12 @@ class TestHealthCheck(unittest.TestCase):
     def test_notify_only_on_change_skips_repeat(self):
         self._write_state(day="2000-01-01")
         self._write_log()
-        with patch("sys.argv", ["health_check.py", "--quiet", "--notify-only-on-change"]), \
-             patch("health_check.notify") as mock_notify:
+        with (
+            patch(
+                "sys.argv", ["health_check.py", "--quiet", "--notify-only-on-change"]
+            ),
+            patch("health_check.notify") as mock_notify,
+        ):
             self.assertEqual(health_check.main(), 1)
             self.assertEqual(mock_notify.call_count, 1)
             self.assertEqual(health_check.main(), 1)
@@ -140,7 +194,8 @@ class TestHealthCheck(unittest.TestCase):
 
     def test_notify_cmd_read_from_config(self):
         health_check.CONFIG_FILE.write_text(
-            json.dumps({"notify_cmd": "echo hi > /dev/null"}), encoding="utf-8")
+            json.dumps({"notify_cmd": "echo hi > /dev/null"}), encoding="utf-8"
+        )
         self.assertEqual(health_check.load_notify_cmd(), "echo hi > /dev/null")
 
     def test_notify_cmd_missing_returns_none(self):
