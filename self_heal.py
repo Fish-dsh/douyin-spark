@@ -87,6 +87,22 @@ _SENSITIVE_RE = re.compile(
 _PHONE_RE = re.compile(r"1[3-9]\d{9}")
 
 
+def _self_heal_enabled() -> bool:
+    """AI 自愈总开关: **默认关闭**。
+
+    自愈会消耗**付费** API(deepseek)并触发真实 dry-run / verify-send, 故缺省不启用。
+    需要时在 `config.json` 里显式写 `"self_heal": true`, 或临时用环境变量
+    `SPARK_SELF_HEAL=1` 启用(便于人工排障); 未启用时只记录错误、等人工处理。
+    """
+    if os.environ.get("SPARK_SELF_HEAL") == "1":
+        return True
+    try:
+        cfg = json.loads((_PROJECT_DIR / "config.json").read_text(encoding="utf-8"))
+    except Exception:
+        return False
+    return bool(cfg.get("self_heal", False))
+
+
 def _error_signature(error_type: str, error_msg: str) -> str:
     raw = f"{error_type}:{error_msg[:100]}"
     return hashlib.md5(raw.encode()).hexdigest()[:12]
@@ -625,6 +641,13 @@ def self_heal(
     error_type: str, error_msg: str, extra: str = "", screenshot_path: str = ""
 ) -> bool:
     """尝试 AI 自愈。返回 True 表示修复成功且验证通过, 建议重试。"""
+    if not _self_heal_enabled():
+        log(
+            "[heal] AI 自愈未启用(config.json 的 self_heal 非 true), 跳过: "
+            "仅记录错误等待人工处理"
+        )
+        return False
+
     sig = _error_signature(error_type, error_msg)
 
     if _in_cooldown(sig):
