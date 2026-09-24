@@ -21,19 +21,19 @@ douyin-spark/
 ├── spark.py               # 主程序：窗口校验、自动发现、表情/文字发送、幂等（--verify-send 发送链路门禁）
 ├── spark_status.py        # 火花检测（3策略：CSS class / 文字特征 / 图标扫描）
 ├── login.py               # 密码登录、登录态存取、自动重登
-├── self_heal.py           # 自愈：pi(轻量agent) + opencode zen 免费模型修代码（自愈前后自动 git commit）
+├── self_heal.py           # 自愈：opencode CLI + Zen 免费模型修代码（自愈前后自动 git commit）
 ├── health_check.py        # 健康检查：state 日期+当日日志收尾校验，失败执行 notify_cmd、退出码 1
 ├── logutil.py             # 日志（控制台 + 持久文件句柄，轮转友好）
 ├── run_cron.sh            # cron 入口包装脚本（承载 shell 逻辑，规避 cron 对 % 的解析）
 ├── ruff.toml              # ruff 配置（豁免 BLE001/S110/S112 并注释原因）
-├── tests/                 # unittest 全量测试（约 145 项，含自愈/调度/健康检查）
+├── tests/                 # unittest 全量测试（约 200 项，含自愈/调度/健康检查）
 ├── config.example.json    # 配置模板，复制为 config.json 后修改
 ├── requirements.txt       # 依赖：rustwright + ruff（版本已锁）
 ├── logrotate.conf         # logrotate 配置模板（部署时手动复制到 /etc/logrotate.d/）
 ├── runtime/               # 运行时生成物（gitignored）：spark.log / storage.json / state.json / heal_*
 ├── .pi/
 │   ├── maintainer.md      # pi 的无人值守修复 Agent 提示词
-│   └── models.json        # pi 自定义 provider（opencode zen，免费模型）
+│   └── models.json        # pi 自定义 provider（zen；2026-09-23 起第三方已 403，仅历史/付费备选）
 ├── docs/
 │   ├── deployment.md      # 部署到 OrangePi + cron + 内存优化
 │   ├── operations.md      # 配置说明 + 登录管理 + 运维/FAQ
@@ -50,8 +50,10 @@ douyin-spark/
 ```bash
 cd douyin-spark
 
-# 0. 安装 pi 自愈引擎（需要 Node.js 18+；zen provider 已内置在 .pi/models.json）
-npm install -g --ignore-scripts @earendil-works/pi-coding-agent
+# 0. 安装自愈 AI 引擎（默认免费：opencode 官方 CLI，走 Zen 免费模型；需要 Node.js 18+）
+npm install -g --ignore-scripts opencode-ai
+#    可选付费备选：npm install -g --ignore-scripts @earendil-works/pi-coding-agent
+#    （仅当 config.json 显式 "self_heal_engine": "pi" 时才用，需 deepseek key）
 
 # 1. 创建虚拟环境并安装依赖
 python3 -m venv .venv

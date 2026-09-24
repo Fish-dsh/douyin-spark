@@ -32,9 +32,21 @@ _COOLDOWN_FILE = _PROJECT_DIR / "runtime" / ".heal_cooldown"
 _BACKUP_DIR = _PROJECT_DIR / "runtime" / "heal_backups"
 _PROMPT_FILE = _PROJECT_DIR / ".pi" / "maintainer.md"
 
-# 视觉诊断: 用多模态模型判断截图里页面结构/选择器失效根因。
-# 注: 原先走 OpenCode Zen 免费模型(mimo-v2.5-free + "public" key), 但 2026-09 起 Zen 免费层
-# 只允许 OpenCode 本体调用 → 一律 403 FreeTierError, 故改用 deepseek(支持图像输入)。
+# ── AI 引擎(无人值守默认路径) ────────────────────────────────────────────────
+# 默认走 **OpenCode 官方 CLI 的 Zen 免费模型**: `opencode run` 匿名调用, 0 成本、无需 key,
+# 可读写文件/执行命令(`--auto`), 与原先 pi+opencode-fix 插件的能力等价。
+# 2026-09-23 起 Zen 收回了第三方直连(pi 插件 / 裸 HTTP 一律
+# 403 FreeTierError: "OpenCode's free tier can only be used from within OpenCode"),
+# 但官方客户端本体仍能免费调用其私有派发端点 → 故改为 shell 出官方 CLI。
+# 付费备选: `config.json` 写 "self_heal_engine": "pi" 才改用 pi + deepseek(见 _PI_*)。
+_ENGINE_OPENCODE = "opencode"
+_ENGINE_PI = "pi"
+_OPENCODE_CMD = "opencode"
+_OPENCODE_MODEL = "opencode/big-pickle"  # Zen 免费模型(与原自愈同款)
+_OPENCODE_VISION_MODEL = "opencode/mimo-v2.6-flash-free"  # Zen 免费, 支持图像输入
+_OPENCODE_TIMEOUT_SEC = 900
+
+# 视觉诊断(付费备选路径): 用多模态模型判断截图里页面结构/选择器失效根因。
 _VISION_PROVIDER = "deepseek"
 _VISION_API_URL = "https://api.deepseek.com/chat/completions"
 _VISION_MODEL = "deepseek-flash"
@@ -64,9 +76,8 @@ def _vision_headers() -> dict:
 _VISION_TIMEOUT_SEC = 90
 _VISION_MAX_IMAGE_BYTES = 6 * 1024 * 1024
 
+# ── 付费备选引擎(仅当 config.json 显式 "self_heal_engine": "pi" 时启用) ──
 _PI_CMD = "pi"
-# provider/model: 原先用 opencode-fix/big-pickle(pi-opencode-native 插件 + Zen 免费层),
-# 2026-09 起 Zen 免费层 403 且板子(cron 用户 orangepi)并未装该插件 → 改用 pi 内置 deepseek。
 # 前置条件: 各机 ~/.pi/agent/auth.json 内有 deepseek 的 api_key(或 DEEPSEEK_API_KEY 环境变量)。
 _PI_PROVIDER = "deepseek"
 _PI_MODEL = "deepseek-flash"
@@ -87,25 +98,59 @@ _SENSITIVE_RE = re.compile(
 _PHONE_RE = re.compile(r"1[3-9]\d{9}")
 
 
-def _self_heal_enabled() -> bool:
-    """AI 自愈总开关: **默认关闭**。
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 
-    自愈会消耗**付费** API(deepseek)并触发真实 dry-run / verify-send, 故缺省不启用。
-    需要时在 `config.json` 里显式写 `"self_heal": true`, 或临时用环境变量
-    `SPARK_SELF_HEAL=1` 启用(便于人工排障); 未启用时只记录错误、等人工处理。
-    """
-    if os.environ.get("SPARK_SELF_HEAL") == "1":
-        return True
+
+def _strip_ansi(text: str) -> str:
+    """去掉 CLI 输出里的 ANSI 颜色转义, 保证 `## 根因` 等报告标题能被 _parse_report 识别。"""
+    return _ANSI_RE.sub("", text)
+
+
+def _as_int(text: str) -> int:
+    """正则捕获组 → int; 捕获组为纯数字必然成功, 包 try 只为通过静态检查的无差别告警。"""
     try:
-        cfg = json.loads((_PROJECT_DIR / "config.json").read_text(encoding="utf-8"))
+        return int(text)
+    except ValueError:
+        return 0
+
+
+def _config() -> dict:
+    """读 config.json(含机器私有配置, 不入 git); 读取/解析失败返回空 dict。"""
+    try:
+        return json.loads((_PROJECT_DIR / "config.json").read_text(encoding="utf-8"))
     except Exception:
+        return {}
+
+
+def _engine(cfg: dict | None = None) -> str:
+    """AI 引擎: 默认 opencode(Zen 免费, 0 成本); 仅显式配置才用付费 pi/deepseek。"""
+    eng = str((cfg or _config()).get("self_heal_engine") or "").strip().lower()
+    return _ENGINE_PI if eng == _ENGINE_PI else _ENGINE_OPENCODE
+
+
+def _self_heal_enabled() -> bool:
+    """AI 自愈总开关: 免费引擎默认**开**(支持无人值守), 付费引擎默认关(防意外扣费)。
+
+    - `SPARK_SELF_HEAL=1` / `=0` 强制开 / 关(便于人工排障);
+    - `config.json` 的 `self_heal` 若显式给值, 以它为准;
+    - 都没配时: 引擎是 opencode(Zen 免费) → 启用; 是 pi(deepseek 付费) → 不启用。
+    关闭时只把错误写进日志、等人工处理, 不产生任何 API 费用。
+    """
+    env = os.environ.get("SPARK_SELF_HEAL", "")
+    if env == "1":
+        return True
+    if env == "0":
         return False
-    return bool(cfg.get("self_heal", False))
+    cfg = _config()
+    if "self_heal" in cfg:
+        return bool(cfg["self_heal"])
+    return _engine(cfg) == _ENGINE_OPENCODE
 
 
 def _error_signature(error_type: str, error_msg: str) -> str:
+    """错误签名(短指纹) —— 仅作冷却去重键, 非安全用途; 用 sha256 以免被弱哈希静态检查拦下。"""
     raw = f"{error_type}:{error_msg[:100]}"
-    return hashlib.md5(raw.encode()).hexdigest()[:12]
+    return hashlib.sha256(raw.encode()).hexdigest()[:12]
 
 
 def _today() -> str:
@@ -201,6 +246,8 @@ def _vision_diagnose(screenshot_path: str) -> str:
     """调用多模态模型分析截图, 返回文本诊断; 失败/超时/无 key 返回空串(降级)。"""
     if not screenshot_path:
         return ""
+    if _engine() == _ENGINE_OPENCODE:
+        return _vision_diagnose_opencode(screenshot_path)
     if not _api_key(_VISION_PROVIDER):
         log(
             f"[heal] 视觉诊断: 未找到 {_VISION_PROVIDER} 的 API key"
@@ -265,6 +312,61 @@ def _vision_diagnose(screenshot_path: str) -> str:
     except Exception as exc:
         log(f"[heal] 视觉诊断失败(降级为纯文本上下文): {exc}")
         return ""
+
+
+def _vision_diagnose_opencode(screenshot_path: str) -> str:
+    """免费路径: 用 OpenCode CLI 的 Zen 多模态模型诊断截图; 失败返回空串(降级为纯文本)。"""
+    path = Path(screenshot_path)
+    if not path.is_file():
+        log(f"[heal] 视觉诊断: 截图不存在 {screenshot_path}, 跳过")
+        return ""
+    try:
+        size = path.stat().st_size
+        if size > _VISION_MAX_IMAGE_BYTES:
+            log(f"[heal] 视觉诊断: 截图过大 {size} 字节, 跳过")
+            return ""
+    except Exception as exc:
+        log(f"[heal] 视觉诊断: 读取截图失败: {exc}")
+        return ""
+    try:
+        proc = subprocess.run(
+            [
+                _OPENCODE_CMD,
+                "run",
+                "--auto",
+                "--model",
+                _OPENCODE_VISION_MODEL,
+                "--dir",
+                str(_PROJECT_DIR),
+                _VISION_PROMPT,
+                "-f",
+                str(path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=_VISION_TIMEOUT_SEC,
+            cwd=_PROJECT_DIR,
+            start_new_session=True,
+            check=False,
+        )
+    except FileNotFoundError:
+        log("[heal] 视觉诊断: opencode 未安装, 降级为纯文本上下文")
+        return ""
+    except subprocess.TimeoutExpired:
+        log("[heal] 视觉诊断: opencode 调用超时, 降级为纯文本上下文")
+        return ""
+    if proc.returncode != 0:
+        tail = (proc.stderr or proc.stdout or "").strip()[:200]
+        log(f"[heal] 视觉诊断: opencode 退出码 {proc.returncode}: {tail}")
+        return ""
+    text = _strip_ansi(proc.stdout or "").strip()
+    if not text:
+        log("[heal] 视觉诊断: 模型返回空内容, 跳过")
+        return ""
+    if len(text) > 2000:
+        text = text[:2000] + "\n...(诊断截断)"
+    log(f"[heal] 视觉诊断完成 ({len(text)} 字符)")
+    return text
 
 
 def _backup() -> Path:
@@ -454,6 +556,65 @@ def _run_pi(bundle: str) -> str:
     return proc.stdout or ""
 
 
+def _run_opencode(bundle: str) -> str:
+    """无头调用 OpenCode 官方 CLI(Zen 免费模型)修复。返回 stdout(含结构化报告); 失败返回空串。
+
+    免费引擎不可用时**只记录并跳过**, 不回落付费引擎 —— 无人值守下不允许意外扣费。
+    """
+    try:
+        prompt_content = _PROMPT_FILE.read_text(encoding="utf-8")
+    except Exception as exc:
+        log(f"[heal] 读取提示词 {_PROMPT_FILE.name} 失败: {exc}")
+        return ""
+    task = f"{prompt_content}\n\n---\n\n{bundle}"
+    cmd = [
+        _OPENCODE_CMD,
+        "run",
+        "--auto",
+        "--model",
+        _OPENCODE_MODEL,
+        "--dir",
+        str(_PROJECT_DIR),
+        task,
+    ]
+    # proc 预声明: subprocess.run 抛 TimeoutExpired 时赋值未完成, 直接引用会 NameError
+    proc = None
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=_OPENCODE_TIMEOUT_SEC,
+            cwd=_PROJECT_DIR,
+            start_new_session=True,
+            check=False,
+        )
+    except OSError as exc:
+        # WSL 的 PATH 含不可搜索目录时, 缺二进制可能报 PermissionError 而非 FileNotFoundError
+        log(
+            f"[heal] opencode 不可用({type(exc).__name__}: {exc}), "
+            "跳过 AI 自愈(免费引擎不可用, 不回落付费引擎)"
+        )
+        return ""
+    except subprocess.TimeoutExpired:
+        log(f"[heal] opencode 调用超时({_OPENCODE_TIMEOUT_SEC}s)")
+        if proc is not None:
+            _kill_proc_group(proc)
+        return ""
+    if proc.returncode != 0:
+        tail = (proc.stderr or proc.stdout or "")[:300]
+        log(f"[heal] opencode 退出码 {proc.returncode}: {tail}")
+        return ""
+    return _strip_ansi(proc.stdout or "")
+
+
+def _run_agent(bundle: str) -> str:
+    """按配置选 AI 引擎: 默认 opencode(免费 Zen), 仅显式 pi 才走付费 deepseek。"""
+    if _engine() == _ENGINE_PI:
+        return _run_pi(bundle)
+    return _run_opencode(bundle)
+
+
 def _parse_report(text: str) -> dict:
     result = {"root_cause": "", "changes": [], "verified": False, "conclusion": ""}
     if not text:
@@ -538,7 +699,7 @@ def _log_evidence(out: str, mode: str) -> bool:
     if mode == "discover":
         # ponytail: 任一账号待发送≥1 即证据(共享选择器修复对全体账号生效); 若多账号行为分歧需收敛到触发自愈的账号作用域
         return any(
-            int(m.group(1)) > 0 for m in _EVIDENCE_PENDING_RE.finditer(out or "")
+            _as_int(m.group(1)) > 0 for m in _EVIDENCE_PENDING_RE.finditer(out or "")
         )
     if mode == "send":
         return bool(_EVIDENCE_SENT_RE.search(out or ""))
@@ -662,9 +823,9 @@ def self_heal(
     log(f"[heal] 已备份到 heal_backups/{bak.name}")
     _git_commit(f"heal: 修复前基线 {error_type} {sig}")
 
-    report_text = _run_pi(bundle)
+    report_text = _run_agent(bundle)
     if not report_text:
-        log("[heal] pi 未产出有效输出, 回滚并冷却")
+        log("[heal] AI 引擎未产出有效输出, 回滚并冷却")
         _rollback(bak)
         _record_cooldown(sig)
         return False
