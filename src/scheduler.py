@@ -182,30 +182,35 @@ def process_account(
             if not pending:
                 log("[verify-send] 无待续好友, 发送链路验证通过(无可验证对象)")
                 return 0
-            fname = pending[0]
-            log(f"[verify-send] 对『{fname}』执行真实发送验证 (账号 {name})")
-            fb = fctx = fpage = None
-            try:
-                fb, fctx, fpage = open_session(p2, cfg, account)
-                status, sent = process_friend(fpage, account, fname, dry_run=False)
-                save_session_state(fctx, account, tag=" (verify-send)")
-            except KeyboardInterrupt:
-                raise
-            except Exception as exc:
-                log(f"[verify-send] 验证发送异常: {exc}")
+            log(f"[verify-send] 对 {len(pending)} 个待续好友逐一真实发送验证 (账号 {name}): {', '.join(pending)}")
+            all_sent = True
+            for fname in pending:
+                fb = fctx = fpage = None
                 status, sent = "fail", False
-            finally:
-                if fpage is not None:
-                    free_page_memory(fpage)
-                close_session(fb, fctx)
-                memory_report("verify-send")
-            if sent:
-                if fname not in state["sent"]:
-                    state["sent"].append(fname)
-                    write_state(account, state)
-                log("[verify-send] 发送成功并确认, 门禁通过")
+                try:
+                    fb, fctx, fpage = open_session(p2, cfg, account)
+                    status, sent = process_friend(fpage, account, fname, dry_run=False)
+                    save_session_state(fctx, account, tag=" (verify-send)")
+                except KeyboardInterrupt:
+                    raise
+                except Exception as exc:
+                    log(f"[verify-send] 『{fname}』验证发送异常: {exc}")
+                finally:
+                    if fpage is not None:
+                        free_page_memory(fpage)
+                    close_session(fb, fctx)
+                    memory_report(f"verify-send-{fname}")
+                if sent:
+                    if fname not in state["sent"]:
+                        state["sent"].append(fname)
+                        write_state(account, state)
+                    log(f"[verify-send] 『{fname}』发送成功并确认")
+                else:
+                    all_sent = False
+                    log(f"[verify-send] 『{fname}』发送未确认成功 (status={status}), 门禁失败")
+            if all_sent:
+                log("[verify-send] 全部待续好友发送成功并确认, 门禁通过")
                 return 0
-            log(f"[verify-send] 发送未确认成功 (status={status}), 门禁失败")
             return 1
 
         # ---- 阶段2: 发送会话 ----
@@ -341,7 +346,7 @@ def run() -> None:
     parser = argparse.ArgumentParser(description="抖音网页版自动续火花(多账号)")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true", help="演练定位链路, 不真正发送")
-    mode.add_argument("--verify-send", action="store_true", help="发送链路门禁: 窗口内对第一个待续好友真实发送并确认(自愈验证用)")
+    mode.add_argument("--verify-send", action="store_true", help="发送链路门禁: 窗口内对全部待续好友逐一真实发送并确认(自愈验证用)")
     parser.add_argument("--no-jitter", action="store_true", help="跳过随机抖动(自动化验证用)")
     parser.add_argument("--force", action="store_true", help="忽略发送窗口与今日幂等限制")
     args = parser.parse_args()

@@ -29,7 +29,7 @@ class TestDiscoverPendingFriends(unittest.TestCase):
 
         pending = discover_pending_friends(self.page, self.cfg, self.state, self.today, False, False)
 
-        self.assertEqual(pending, ["需续好友1"])
+        self.assertEqual(pending, ["需续好友1", "置顶无火花"])
 
     @patch("src.discovery.discover_friends_with_spark")
     @patch("src.discovery.dump_page")
@@ -56,7 +56,34 @@ class TestDiscoverPendingFriends(unittest.TestCase):
 
         pending = discover_pending_friends(self.page, self.cfg, self.state, self.today, False, False)
 
-        self.assertEqual(pending, ["需续"])
+        self.assertEqual(pending, ["置顶", "需续"])
+
+    @patch("src.discovery.discover_friends_with_spark")
+    @patch("src.discovery.dump_page")
+    def test_pinned_active_still_forced(self, mock_dump, mock_discover):
+        mock_discover.return_value = [
+            {"name": "置顶已续", "streak_days": 8, "status": "active", "isPinned": True},
+            {"name": "普通已续", "streak_days": 8, "status": "active", "isPinned": False},
+            {"name": "需续", "streak_days": 3, "status": "need", "isPinned": False},
+        ]
+        mock_dump.return_value = "/tmp/shot.png"
+
+        pending = discover_pending_friends(self.page, self.cfg, self.state, self.today, False, False)
+
+        self.assertEqual(pending, ["置顶已续", "需续"])
+
+    @patch("src.discovery.discover_friends_with_spark")
+    @patch("src.discovery.dump_page")
+    def test_pinned_sent_today_skipped(self, mock_dump, mock_discover):
+        mock_discover.return_value = [
+            {"name": "置顶", "streak_days": 0, "status": "pinned", "isPinned": True},
+        ]
+        mock_dump.return_value = "/tmp/shot.png"
+
+        state = {"date": "2026-08-13", "sent": ["置顶"]}
+        pending = discover_pending_friends(self.page, self.cfg, state, self.today, False, False)
+
+        self.assertEqual(pending, [])
 
     @patch("src.discovery.discover_friends_with_spark")
     @patch("src.discovery.self_heal")

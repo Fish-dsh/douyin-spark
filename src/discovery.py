@@ -30,7 +30,7 @@ def discover_pending_friends(
     force: bool,
     dry_run: bool,
 ) -> list[str]:
-    """发现阶段：自动发现有火花且需续的好友，返回待发送昵称列表。"""
+    """发现阶段：自动发现有火花且需续的好友；置顶好友不受状态检测限制强制待发送。"""
     log("[auto] 自动发现有火花且需续的好友")
 
     try:
@@ -67,6 +67,10 @@ def discover_pending_friends(
         name = d["name"]
         if not force and name in state["sent"]:
             log(f"【{name}】今日已发送过, 跳过")
+            continue
+        if d.get("isPinned"):
+            log(f"【{name}】置顶好友, 忽略状态检测({d['status']})强制续")
+            pending.append(name)
             continue
         if d["status"] == "active":
             log(f"【{name}】火花已续({d['streak_days']}天), 跳过")

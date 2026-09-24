@@ -194,7 +194,7 @@ class TestSelfHealCooldownBeforeVerify(unittest.TestCase):
 
 
 class TestVerifySend(unittest.TestCase):
-    """_verify_send: 退出码 → 三态语义映射(ok/login/inconclusive/fail)。"""
+    """_verify_send: 退出码 → 状态语义映射(ok/login/inconclusive/fail/noevidence)。"""
 
     @staticmethod
     def _fake_run(rc: int, out: str = ""):
@@ -205,9 +205,15 @@ class TestVerifySend(unittest.TestCase):
         return proc
 
     @patch("self_heal.subprocess.run")
-    def test_rc0_ok(self, mock_run):
-        mock_run.return_value = self._fake_run(0)
+    def test_rc0_with_send_evidence_ok(self, mock_run):
+        mock_run.return_value = self._fake_run(0, "[verify-send] 『A』发送成功并确认, 门禁通过")
         self.assertEqual(self_heal._verify_send(), "ok")
+
+    @patch("self_heal.subprocess.run")
+    def test_rc0_without_evidence_noevidence(self, mock_run):
+        """退出码 0 但日志无「发送成功」正向证据 → noevidence(须回滚)。"""
+        mock_run.return_value = self._fake_run(0, "[verify-send] 无待续好友, 发送链路验证通过")
+        self.assertEqual(self_heal._verify_send(), "noevidence")
 
     @patch("self_heal.subprocess.run")
     def test_rc2_login(self, mock_run):
@@ -227,6 +233,66 @@ class TestVerifySend(unittest.TestCase):
         mock_run.side_effect = [self._fake_run(1, "boom"), self._fake_run(1, "boom")]
         self.assertEqual(self_heal._verify_send(), "fail")
         self.assertEqual(mock_run.call_count, 2)
+
+
+class TestLogEvidence(unittest.TestCase):
+    """_log_evidence: 日志正向证据判据(仅退出码 0 不算续到火花)。"""
+
+    def test_discover_positive(self):
+        self.assertTrue(self_heal._log_evidence("[auto] 待发送 2 个好友", "discover"))
+
+    def test_discover_zero_negative(self):
+        self.assertFalse(self_heal._log_evidence("[auto] 待发送 0 个好友", "discover"))
+        self.assertFalse(self_heal._log_evidence("今日没有需要续火花的好友", "discover"))
+        self.assertFalse(self_heal._log_evidence("", "discover"))
+        self.assertFalse(self_heal._log_evidence(None, "discover"))
+
+    def test_discover_multi_account_any_positive(self):
+        """多账号串行: main=0 + qyf=2 → 任一账号≥1 即证据, 防误回滚有效修复。"""
+        self.assertTrue(self_heal._log_evidence(
+            "[auto] 待发送 0 个好友\n[auto] 待发送 2 个好友", "discover"))
+
+    def test_send_positive(self):
+        self.assertTrue(self_heal._log_evidence("【A】发送成功, state.json 已更新", "send"))
+        self.assertTrue(self_heal._log_evidence("[verify-send] 『A』发送成功并确认, 门禁通过", "send"))
+
+    def test_send_negative(self):
+        self.assertFalse(self_heal._log_evidence("[失败] 『A』发送未确认成功", "send"))
+        self.assertFalse(self_heal._log_evidence("[确认] 未能确认发送 (输入框未清空)", "send"))
+        self.assertFalse(self_heal._log_evidence("", "send"))
+
+    def test_unknown_mode_false(self):
+        self.assertFalse(self_heal._log_evidence("任意日志", "other"))
+
+
+class TestDryRun(unittest.TestCase):
+    """_dry_run: 退出码 0 叠加「待发送≥1」正向证据才算 ok, 防选择器退化白过门禁。"""
+
+    @staticmethod
+    def _fake_run(rc: int, out: str = ""):
+        proc = MagicMock()
+        proc.returncode = rc
+        proc.stdout = out
+        proc.stderr = ""
+        return proc
+
+    @patch("self_heal.subprocess.run")
+    def test_rc0_with_pending_ok(self, mock_run):
+        mock_run.return_value = self._fake_run(0, "[auto] 待发送 3 个好友")
+        self.assertEqual(self_heal._dry_run(), "ok")
+
+    @patch("self_heal.subprocess.run")
+    def test_rc0_no_pending_noevidence(self, mock_run):
+        """旧门禁的最大盲区: 发现 0 人也会退出码 0, 必须判 noevidence 回滚。"""
+        mock_run.return_value = self._fake_run(
+            0, "[auto] 待发送 0 个好友\n今日没有需要续火花的好友"
+        )
+        self.assertEqual(self_heal._dry_run(), "noevidence")
+
+    @patch("self_heal.subprocess.run")
+    def test_rc2_login(self, mock_run):
+        mock_run.return_value = self._fake_run(2, "【未登录】请运行 login.py")
+        self.assertEqual(self_heal._dry_run(), "login")
 
 
 class TestSelfHealVerifySendGate(unittest.TestCase):

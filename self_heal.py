@@ -422,8 +422,28 @@ def _looks_like_oom(out: str) -> bool:
     return any(s in low for s in _OOM_SIGNS)
 
 
+_EVIDENCE_PENDING_RE = re.compile(r"\[auto\] 待发送 (\d+) 个好友")
+_EVIDENCE_SENT_RE = re.compile(r"发送成功")
+
+
+def _log_evidence(out: str, mode: str) -> bool:
+    """验证门禁的「正向证据」复核: 仅退出码 0 不算续到火花, 须在本次运行日志中看到真实痕迹。
+
+    反场景: dry-run 退出码 0 也会出现在「发现 0 好友」(选择器退化, 日志打 warn/今日无待续)时,
+    旧门禁会白过导致火花静默断; 这里要求:
+      - discover: 日志须有「待发送 N≥1」(发现链路真实找到待续好友; 多账号串行时任一账号命中即可);
+      - send:     日志须有「发送成功」(verify-send 对全部待续好友真实发出并确认, 含置顶强制续)。
+    """
+    if mode == "discover":
+        # ponytail: 任一账号待发送≥1 即证据(共享选择器修复对全体账号生效); 若多账号行为分歧需收敛到触发自愈的账号作用域
+        return any(int(m.group(1)) > 0 for m in _EVIDENCE_PENDING_RE.finditer(out or ""))
+    if mode == "send":
+        return bool(_EVIDENCE_SENT_RE.search(out or ""))
+    return False
+
+
 def _dry_run() -> str:
-    """真实跑 spark.py --dry-run 验证定位链路。返回 'ok'/'login'/'fail'/'inconclusive'。"""
+    """真实跑 spark.py --dry-run 验证定位链路。返回 'ok'/'login'/'fail'/'inconclusive'/'noevidence'。"""
     cmd = [sys.executable, "spark.py", "--dry-run", "--no-jitter"]
     proc = None  # 预声明: 超时时赋值未完成, 直接引用会 NameError
     for attempt in (1, 2):
@@ -440,7 +460,10 @@ def _dry_run() -> str:
             return "fail"
         out = (proc.stdout or "") + "\n" + (proc.stderr or "")
         if proc.returncode == 0:
-            return "ok"
+            if _log_evidence(out, "discover"):
+                return "ok"
+            log("[heal] dry-run 退出码 0 但日志无「待发送≥1」正向证据(疑似发现链路退化), 判为未通过")
+            return "noevidence"
         if proc.returncode == 2 and "未登录" in out:
             log("[heal] dry-run 因登录态失效失败(非代码问题)")
             return "login"
@@ -456,9 +479,9 @@ def _dry_run() -> str:
 
 
 def _verify_send() -> str:
-    """真实发送第一个待续好友验证发送链路(补 dry-run 覆盖不到的盲区)。
+    """真实发送全部待续好友(含置顶强制续)验证发送链路(补 dry-run 覆盖不到的盲区)。
 
-    与 _dry_run 相同的三态语义: ok / login / fail / inconclusive。
+    与 _dry_run 相同的三态语义: ok / login / fail / inconclusive / noevidence。
     仅在窗口内才会真正发送(并写入 state.json 防重发); 窗口外/无待续好友退出码 0。
     """
     cmd = [sys.executable, "spark.py", "--verify-send", "--no-jitter"]
@@ -477,7 +500,10 @@ def _verify_send() -> str:
             return "fail"
         out = (proc.stdout or "") + "\n" + (proc.stderr or "")
         if proc.returncode == 0:
-            return "ok"
+            if _log_evidence(out, "send"):
+                return "ok"
+            log("[heal] verify-send 退出码 0 但日志无「发送成功」正向证据, 判为未通过")
+            return "noevidence"
         if proc.returncode == 2 and "未登录" in out:
             log("[heal] verify-send 因登录态失效失败(非代码问题)")
             return "login"
@@ -535,7 +561,7 @@ def self_heal(error_type: str, error_msg: str, extra: str = "", screenshot_path:
             log("[heal] dry-run 验证失败, 视为修复未通过")
             ok = False
 
-    # 发送链路门禁: 仅当故障出在发送路径(process_friend)时, 额外真实发送第一个待续好友验证。
+    # 发送链路门禁: 仅当故障出在发送路径(process_friend)时, 额外真实发送全部待续好友验证。
     # dry-run 只覆盖发现链路, 补上「能发现≠能发送」的盲区; 发现类故障(dry-run 已权威)不再额外发送。
     if ok and error_type == "process_friend":
         vs = _verify_send()
