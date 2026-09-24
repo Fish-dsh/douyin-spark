@@ -3,7 +3,7 @@
 程序出错时自动尝试修复，全程无需人工。两层配合：
 
 1. **运行时自愈（进程内，无 AI）**：浏览器崩溃自动重启会话重试、登录失效自动重登、页面加载失败重载（`spark.py` 内部）。
-2. **AI 修复（`self_heal.py` + pi）**：运行时自愈仍失败时，调用轻量 agent **pi** 接 **deepseek**（provider `deepseek`，模型 `deepseek-flash`，`--thinking high`）修复代码。**2026-09-25 变更**：原走 OpenCode Zen 免费层（`pi-opencode-native` 插件 provider `opencode-fix` + 模型 `big-pickle`），但 Zen 免费层已收紧为「只允许 OpenCode 本体调用」，任何伪装 UA 均返回 `403 FreeTierError`（旧「按 User-Agent 放行」的 429 规避手段失效）→ 改用 pi 内置 provider `deepseek`。**前置条件**：各机 `~/.pi/agent/auth.json` 里须有 `deepseek` 的 `api_key`（或环境变量 `DEEPSEEK_API_KEY`）；凭据不入仓库。
+2. **AI 修复（`self_heal.py` + pi）**：运行时自愈仍失败时，调用轻量 agent **pi** 接 **deepseek**（provider `deepseek`，模型 `deepseek-flash`，`--thinking high`）修复代码。**2026-09-25 变更**：原走 OpenCode Zen 免费层（`pi-opencode-native` 插件 provider `opencode-fix` + 模型 `big-pickle`），但 Zen 免费层已收紧为「只允许 OpenCode 本体调用」，任何伪装 UA 均返回 `403 FreeTierError`（旧「按 User-Agent 放行」的 429 规避手段失效）→ 改用 pi 内置 provider `deepseek`。**前置条件**：各机 `~/.pi/agent/auth.json` 里须有 `deepseek` 的 `api_key`（或环境变量 `DEEPSEEK_API_KEY`）；凭据不入仓库。**总开关（2026-09-25 新增）**：AI 修复**默认关闭**——它会消耗**付费** API 并触发真实 `dry-run`/`verify-send`，须在 `config.json` 显式设 `"self_heal": true`（或临时 `SPARK_SELF_HEAL=1` 环境变量）才启用；关闭时只记日志、等人工处理（第 1 层运行时自愈与第 3 层保底重跑不受影响）。
 
 ## 流程
 

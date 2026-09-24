@@ -190,12 +190,14 @@ class TestSelfHealCooldownBeforeVerify(unittest.TestCase):
                 self_heal._dry_run,
                 self_heal._backup,
                 self_heal._rollback,
+                self_heal._self_heal_enabled,
             )
             self_heal._run_pi = fake_report
             self_heal._py_compile = fake_compile
             self_heal._dry_run = fake_dryrun
             self_heal._backup = lambda: proj / "heal_backups" / "t"
             self_heal._rollback = lambda _bak: None
+            self_heal._self_heal_enabled = lambda: True
             try:
                 sig = self_heal._error_signature("discover", "三策略全未命中")
                 self.assertTrue(self_heal.self_heal("discover", "三策略全未命中"))
@@ -210,6 +212,7 @@ class TestSelfHealCooldownBeforeVerify(unittest.TestCase):
                     self_heal._dry_run,
                     self_heal._backup,
                     self_heal._rollback,
+                    self_heal._self_heal_enabled,
                 ) = orig
                 (
                     self_heal._PROJECT_DIR,
@@ -369,6 +372,7 @@ class TestSelfHealVerifySendGate(unittest.TestCase):
                 self_heal._backup,
                 self_heal._rollback,
                 self_heal._git_commit,
+                self_heal._self_heal_enabled,
             )
             self_heal._run_pi = self._fake_report
             self_heal._py_compile = lambda: True
@@ -377,6 +381,7 @@ class TestSelfHealVerifySendGate(unittest.TestCase):
             self_heal._backup = lambda: proj / "heal_backups" / "t"
             self_heal._rollback = lambda _bak: calls.__setitem__("rolled_back", True)
             self_heal._git_commit = lambda _m: None
+            self_heal._self_heal_enabled = lambda: True
             try:
                 self.assertFalse(self_heal.self_heal("process_friend", "boom"))
                 self.assertTrue(calls["rolled_back"], "verify-send 失败应回滚")
@@ -389,6 +394,7 @@ class TestSelfHealVerifySendGate(unittest.TestCase):
                     self_heal._backup,
                     self_heal._rollback,
                     self_heal._git_commit,
+                    self_heal._self_heal_enabled,
                 ) = orig
                 (
                     self_heal._PROJECT_DIR,
@@ -414,6 +420,7 @@ class TestSelfHealVerifySendGate(unittest.TestCase):
                 self_heal._backup,
                 self_heal._rollback,
                 self_heal._git_commit,
+                self_heal._self_heal_enabled,
             )
             self_heal._run_pi = self._fake_report
             self_heal._py_compile = lambda: True
@@ -422,6 +429,7 @@ class TestSelfHealVerifySendGate(unittest.TestCase):
             self_heal._backup = lambda: proj / "heal_backups" / "t"
             self_heal._rollback = lambda _bak: None
             self_heal._git_commit = lambda _m: None
+            self_heal._self_heal_enabled = lambda: True
             try:
                 self.assertTrue(self_heal.self_heal("discover", "三策略全未命中"))
                 self.assertEqual(verify_called, [])
@@ -434,12 +442,59 @@ class TestSelfHealVerifySendGate(unittest.TestCase):
                     self_heal._backup,
                     self_heal._rollback,
                     self_heal._git_commit,
+                    self_heal._self_heal_enabled,
                 ) = orig
                 (
                     self_heal._PROJECT_DIR,
                     self_heal._BACKUP_DIR,
                     self_heal._COOLDOWN_FILE,
                 ) = old
+
+
+class TestSelfHealGate(unittest.TestCase):
+    """AI 自愈默认关闭(会消耗付费 API), 须在 config.json 显式 self_heal=true 或 env 启用。"""
+
+    def test_disabled_unless_enabled(self):
+        with tempfile.TemporaryDirectory() as tmpd:
+            proj = Path(tmpd)
+            (proj / "config.json").write_text('{"self_heal": false}', encoding="utf-8")
+            with (
+                patch.object(self_heal, "_PROJECT_DIR", proj),
+                patch.dict(self_heal.os.environ, {"SPARK_SELF_HEAL": ""}),
+            ):
+                self.assertFalse(self_heal._self_heal_enabled())
+
+    def test_enabled_by_config(self):
+        with tempfile.TemporaryDirectory() as tmpd:
+            proj = Path(tmpd)
+            (proj / "config.json").write_text('{"self_heal": true}', encoding="utf-8")
+            with (
+                patch.object(self_heal, "_PROJECT_DIR", proj),
+                patch.dict(self_heal.os.environ, {"SPARK_SELF_HEAL": ""}),
+            ):
+                self.assertTrue(self_heal._self_heal_enabled())
+
+    def test_missing_config_is_off(self):
+        with (
+            tempfile.TemporaryDirectory() as tmpd,
+            patch.object(self_heal, "_PROJECT_DIR", Path(tmpd)),
+            patch.dict(self_heal.os.environ, {"SPARK_SELF_HEAL": ""}),
+        ):
+            self.assertFalse(self_heal._self_heal_enabled())
+
+    def test_enabled_by_env_for_manual_debug(self):
+        with patch.dict(self_heal.os.environ, {"SPARK_SELF_HEAL": "1"}):
+            self.assertTrue(self_heal._self_heal_enabled())
+
+    def test_disabled_short_circuits_before_any_api_call(self):
+        with (
+            patch.object(self_heal, "_self_heal_enabled", return_value=False),
+            patch.object(self_heal, "_run_pi") as run_pi,
+            patch.object(self_heal, "_vision_diagnose") as vision,
+        ):
+            self.assertFalse(self_heal.self_heal("discover", "boom"))
+            run_pi.assert_not_called()
+            vision.assert_not_called()
 
 
 class TestRunCron(unittest.TestCase):
