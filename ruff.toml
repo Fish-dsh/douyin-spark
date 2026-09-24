@@ -10,6 +10,7 @@ ignore = [
   "BLE001",  # blind except Exception: 有意兜底, 见文件头注释
   "S110",    # try-except-pass: 候选策略失败继续, 见文件头注释
   "S112",    # try-except-continue: 同上
+  "EXE001",  # shebang 却无 exec 位: 入口统一由 .venv/bin/python 调用, 不需可执行位; 且本仓经常经 WSL /mnt/c 传输(会丢 exec 位)。新增确需直接执行的脚本(如 cron 包装)请 chmod +x 并从此豁免移除
 ]
 
 [lint.per-file-ignores]
