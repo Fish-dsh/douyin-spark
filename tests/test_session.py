@@ -11,6 +11,7 @@ from src.session import (
     block_resources,
     close_session,
     free_page_memory,
+    launch_browser,
     memory_report,
     open_session,
     save_session_state,
@@ -241,6 +242,63 @@ class TestLaunchArgs(unittest.TestCase):
         self.assertIn("--no-sandbox", LAUNCH_ARGS)
         self.assertIn("--disable-dev-shm-usage", LAUNCH_ARGS)
         self.assertIn("--renderer-process-limit=1", LAUNCH_ARGS)
+
+
+class TestLaunchBrowser(unittest.TestCase):
+    """headless/display 走 cfg 驱动(板子 Xvfb headed 模式, 2026-09-24)。"""
+
+    def test_default_headless_true(self):
+        p = MagicMock()
+        with patch("src.session.memory_report"):
+            launch_browser(p, {})
+        _, kwargs = p.chromium.launch.call_args
+        self.assertTrue(kwargs["headless"])
+        self.assertIs(kwargs["args"], LAUNCH_ARGS)
+
+    def test_cfg_headed_with_display(self):
+        import os
+        p = MagicMock()
+        with patch("src.session.memory_report"), patch.dict(
+            "src.session.os.environ", {"DISPLAY": ":0"}, clear=True
+        ):
+            launch_browser(p, {"headless": False, "display": ":99"})
+            self.assertEqual(os.environ["DISPLAY"], ":99")
+        _, kwargs = p.chromium.launch.call_args
+        self.assertFalse(kwargs["headless"])
+
+    def test_headed_swiftgl_args(self):
+        """headed + 虚拟显示: 必须去掉禁用软件光栅器, 补 SwiftShader 参数。"""
+        p = MagicMock()
+        with patch("src.session.memory_report"):
+            launch_browser(p, {"headless": False})
+        _, kwargs = p.chromium.launch.call_args
+        args = kwargs["args"]
+        self.assertNotIn("--disable-software-rasterizer", args)
+        for flag in (
+            "--enable-unsafe-swiftshader",
+            "--use-gl=angle",
+            "--use-angle=swiftshader",
+            "--disable-gpu-compositing",
+        ):
+            self.assertIn(flag, args)
+
+    def test_headless_keeps_software_rasterizer_disabled(self):
+        """headless 路径参数必须与旧行为完全一致(零回归)。"""
+        p = MagicMock()
+        with patch("src.session.memory_report"):
+            launch_browser(p, {"headless": True})
+        _, kwargs = p.chromium.launch.call_args
+        self.assertIs(kwargs["args"], LAUNCH_ARGS)
+        self.assertIn("--disable-software-rasterizer", LAUNCH_ARGS)
+
+    def test_headed_without_display_keeps_env(self):
+        import os
+        p = MagicMock()
+        with patch("src.session.memory_report"), patch.dict(
+            "src.session.os.environ", {"DISPLAY": ":0"}, clear=True
+        ):
+            launch_browser(p, {"headless": False})
+            self.assertEqual(os.environ["DISPLAY"], ":0")
 
 
 if __name__ == "__main__":
