@@ -52,15 +52,27 @@ def wait_chat_ui(page: Page) -> bool:
         return False
 
 
-def wait_chat_list(page: Page, tries: int = 16, interval_ms: int = 2500) -> None:
-    """轮询等待左侧会话列表渲染完成（列表中无会话时也会超时返回, 不抛错）。"""
-    for _ in range(tries):
+def wait_chat_list(page: Page, tries: int = 24, interval_ms: int = 5000) -> bool:
+    """轮询等待左侧会话列表「真正渲染出内容」。
+
+    旧判定 querySelectorAll('[class*=conversation]').length>0 会命中空骨架容器,
+    板子 Xvfb 软渲染下列表 ~75s 才填充, 44s 即误判就绪导致发现阶段空跑
+    (2026-09-24 实测)。新判定要求至少一个 conversation 元素 innerText 非空。
+
+    列表中无会话(新账号)时也会超时返回 False, 不抛错。
+    """
+    js = (
+        "() => Array.from(document.querySelectorAll('[class*=conversation]'))"
+        ".filter(el => (el.innerText || '').trim().length > 0).length"
+    )
+    for i in range(tries):
         try:
-            count = page.evaluate(
-                "() => document.querySelectorAll('[class*=conversation]').length"
-            )
+            count = page.evaluate(js)
         except Exception:
             count = 0
-        if count > 0:
-            return
+        if count and count > 0:
+            log(f"[wait] 会话列表已渲染出 {count} 个会话项 (第 {i + 1} 轮)")
+            return True
         page.wait_for_timeout(interval_ms)
+    log("[wait] 等待会话列表内容超时(可能确无会话, 或页面渲染异常)")
+    return False

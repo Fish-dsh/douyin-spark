@@ -127,6 +127,21 @@ class TestWaitChatList(unittest.TestCase):
 
         self.assertEqual(self.page.evaluate.call_count, 2)
 
+    def test_returns_true_when_populated(self):
+        self.page.evaluate.return_value = 3
+        self.assertTrue(wait_chat_list(self.page, tries=2, interval_ms=10))
+
+    def test_returns_false_on_timeout(self):
+        self.page.evaluate.return_value = 0
+        self.assertFalse(wait_chat_list(self.page, tries=2, interval_ms=10))
+
+    def test_predicate_requires_nonempty_text(self):
+        """新判定必须过滤掉空骨架容器(2026-09-24 板子 Xvfb 误判事故)。"""
+        import inspect
+        src = inspect.getsource(wait_chat_list)
+        self.assertIn("innerText", src)
+        self.assertIn("trim()", src)
+
 
 class TestChatUISelectors(unittest.TestCase):
     def test_selectors_not_empty(self):

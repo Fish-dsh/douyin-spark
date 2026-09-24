@@ -4,6 +4,9 @@ cd /opt/douyin-spark 2>>/tmp/run_cron.err || {
     exit 1
 }
 mkdir -p runtime
+# 有头 chromium 跑在 Xvfb 虚拟显示上(规避抖音 headless 拦截, 2026-09-24)
+# Xvfb 由 xvfb.service 常驻 :99; 可用 SPARK_DISPLAY 覆盖
+export DISPLAY="${SPARK_DISPLAY:-:99}"
 # 退出码语义:
 #   0 = 成功/无待续好友/窗口外
 #   3 = 自愈成功但本进程重试失败(代码已修复) → 冷却180s冷启动重跑, 最多3次

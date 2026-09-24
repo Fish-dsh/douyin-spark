@@ -4,6 +4,8 @@
   "block_resources": true,
   "engine": "chromium",
   "browser_reuse": false,
+  "headless": true,
+  "display": "",
   "accounts": [
     {
       "name": "main",

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 
 from rustwright.sync_api import Browser, BrowserContext, Page
@@ -30,6 +31,17 @@ LAUNCH_ARGS = [
 ]
 
 _BLOCKED_TYPES = {"media"}
+
+# 无物理 GPU 的虚拟显示(Xvfb)下 headed 模式必需: 保留软件光栅器 + 固定
+# SwiftShader GL, 否则重型页面(抖音/chat)合成器挂死、body 仅留 a11y 标签、
+# 截图超时; Chrome 124+ 用 SwiftShader 还需 --enable-unsafe-swiftshader
+# (2026-09-24 板子实测)
+_SOFTWARE_GL_ARGS = [
+    "--enable-unsafe-swiftshader",
+    "--use-gl=angle",
+    "--use-angle=swiftshader",
+    "--disable-gpu-compositing",
+]
 
 _BLOCKED_DOMAINS = {
     "mon.snssdk.com", "monitor", "analytics", "beacon", "log.snssdk.com",
@@ -79,6 +91,28 @@ def free_page_memory(page: Page) -> None:
         log(f"[mem] localStorage 清理失败: {exc}")
 
 
+def launch_browser(p, cfg: dict):
+    """按 cfg 启动 chromium。
+
+    headless: 默认 True; 设 false 时以有头模式启动(用于 Xvfb/WSLg 虚拟显示,
+    规避抖音对 headless chromium 的登录拦截页, 2026-09-24 实测)。
+    display: 有头模式下注入 DISPLAY 环境变量(如板子 Xvfb :99)。
+    """
+    headless = bool(cfg.get("headless", True))
+    if headless:
+        args = LAUNCH_ARGS
+    else:
+        # --disable-software-rasterizer 与虚拟显示冲突, headed 下必须移除
+        args = [a for a in LAUNCH_ARGS if a != "--disable-software-rasterizer"]
+        args += _SOFTWARE_GL_ARGS
+        display = cfg.get("display")
+        if display:
+            os.environ["DISPLAY"] = str(display)
+    browser = p.chromium.launch(headless=headless, args=args)
+    memory_report("launch")
+    return browser
+
+
 def open_session(
     p, cfg: dict, account: dict, browser: Browser | None = None
 ) -> tuple[Browser, BrowserContext, Page]:
@@ -89,8 +123,7 @@ def open_session(
     """
     from login import restore_state
     if browser is None:
-        browser = p.chromium.launch(headless=True, args=LAUNCH_ARGS)
-        memory_report("launch")
+        browser = launch_browser(p, cfg)
     storage_file = get_account_storage_file(account)
     context = restore_state(browser, storage_file)
     page = context.new_page()

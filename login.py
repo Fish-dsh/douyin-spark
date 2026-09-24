@@ -285,13 +285,13 @@ def _open_home(page: Page) -> None:
 
 
 def _open_chat(page: Page) -> None:
-    """打开聊天页: 未登录时会自动弹出登录框(密码/验证码), 是登录与续火的主入口。"""
+    """打开聊天页: 未登录时会自动弹出登录框(密码/验证码), 是登录与续火的主入口。
+
+    直接 goto /chat(登录弹层在该页自动出现, 无需先开首页触发);
+    wait_until=commit 不阻塞等首页海量视频资源, 兼容弱设备/X 转发(2026-09-24)。
+    """
     try:
-        # 先打开首页，触发登录态检查/弹层
-        page.goto(BASE_URL, wait_until="domcontentloaded", timeout=60000)
-        page.wait_for_timeout(2000)
-        # 再跳转聊天页
-        page.goto(CHAT_URL, wait_until="domcontentloaded", timeout=60000)
+        page.goto(CHAT_URL, wait_until="commit", timeout=120000)
         _log("[page] 已打开 https://www.douyin.com/chat")
     except Exception as exc:
         _log(f"[page] 打开聊天页失败: {exc}")
