@@ -81,7 +81,7 @@ chmod 600 .env                       # 权限收紧，保护账号密码
 
 | 文档 | 内容 |
 | ---- | ---- |
-| [docs/deployment.md](docs/deployment.md) | 部署到 OrangePi、cron 配置、内存优化、ssh-mcp 操作约定 |
+| [docs/deployment.md](docs/deployment.md) | 部署到 OrangePi、cron 配置、内存优化、ssh 免密直连操作约定 |
 | [docs/operations.md](docs/operations.md) | config.json 配置、登录管理、常见问题、日常维护 |
 | [docs/self-heal.md](docs/self-heal.md) | 自愈机制（运行时自愈 + AI 修复 + 视觉诊断 + 保底重跑） |
 | [docs/decisions/2026-08-09-self-heal-pi-design.md](docs/decisions/2026-08-09-self-heal-pi-design.md) | 自愈重写架构决策（ADR） |

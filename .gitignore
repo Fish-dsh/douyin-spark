@@ -22,9 +22,5 @@ install.log
 # opencode 工具状态(非项目代码)
 .opencode/
 
-# ssh-mcp 工具缓存(沙箱内 npm/XDG 重定向)
-.npm-cache/
-.xdg-data/
-
 # 备份文件
 *.bak-*
