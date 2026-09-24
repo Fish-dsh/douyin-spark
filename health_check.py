@@ -50,9 +50,13 @@ FAIL_MARKER = BASE_DIR / "runtime" / ".health_failed"
 # spark.py 正常收尾的两类日志标记(均带 [YYYY-MM-DD 前缀)
 # 注意: 无待续好友的真实日志是「今日(2026-08-15)没有需要续火花的好友, 程序结束」,
 # 日期插在中间, 故标记只用中间稳定子串, 防止与生产格式漂移。
-_COMPLETE_MARK = "==== 完成:"
+# 收尾行真实格式(多账号串行会带账号名): "==== 账号 {name} 完成: 发送 N 个 / 失败 M 个 ===="。
+# 曾按单账号写成 "==== 完成:" → 被账号名隔断 → 永远匹配失败 → 健康检查恒 FAIL,
+# 且因 --notify-only-on-change 的去重标记永不翻转, 告警被永久静音(2026-08-31~09-25 实测)。
+_COMPLETE_MARK = "完成:"
 _NO_PENDING_MARK = "没有需要续火花的好友"
 _COMPLETE_RE = re.compile(r"发送\s*(\d+)\s*个\s*/\s*失败\s*(\d+)\s*个")
+_ACCOUNT_RE = re.compile(r"账号\s+(\S+)\s+完成:")
 _FAIL_NAME_RE = re.compile(r"【(.+?)】处理失败")
 
 
@@ -70,7 +74,10 @@ def check_state_date() -> tuple[bool, str]:
     day = data.get("date")
     today_local = today()
     if day != today_local:
-        return False, f"state.json 日期 {day!r} != 今天 {today_local!r} (脚本未运行或 state 未更新)"
+        return (
+            False,
+            f"state.json 日期 {day!r} != 今天 {today_local!r} (脚本未运行或 state 未更新)",
+        )
     return True, f"state.json 已更新到 {today_local}"
 
 
@@ -87,15 +94,20 @@ def check_log_has_today() -> tuple[bool, str]:
         return False, f"spark.log 无 {today} 的运行记录"
     # 要求当日有「收尾」: 正常完成或明确无待续(而非中途退出/自愈链失败)
     # 收尾统计里「失败 N 个」(N>0)视为部分失败 —— 有漏发好友, 同样告警。
-    # 取当日最后一次收尾统计: 冷启动重跑成功后, 失败计数会被最新收尾覆盖。
-    complete = None
+    # 多账号串行各自收尾, 故按账号取当日最后一次统计后汇总(防前一个账号漏发被后一个掩盖);
+    # 单账号冷启动重跑同样取最后一次(自愈重试成功后不误报)。
+    stats: dict[str, tuple[int, int]] = {}
     for ln in lines:
-        if _COMPLETE_MARK in ln:
-            m = _COMPLETE_RE.search(ln)
-            if m:
-                complete = (int(m.group(1)), int(m.group(2)))
-    if complete is not None:
-        sent, failed = complete
+        if _COMPLETE_MARK not in ln:
+            continue
+        m = _COMPLETE_RE.search(ln)
+        if not m:
+            continue
+        acct = _ACCOUNT_RE.search(ln)
+        stats[acct.group(1) if acct else ""] = (int(m.group(1)), int(m.group(2)))
+    if stats:
+        sent = sum(v[0] for v in stats.values())
+        failed = sum(v[1] for v in stats.values())
         if failed > 0:
             names = []
             for ln in lines:
@@ -126,7 +138,10 @@ def load_notify_cmd() -> str | None:
 def notify(fail_summary: str) -> None:
     cmd = load_notify_cmd()
     if not cmd:
-        print("[health] 未配置 notify_cmd, 仅以退出码告警(可加 cron mail 或 webhook)", file=sys.stderr)
+        print(
+            "[health] 未配置 notify_cmd, 仅以退出码告警(可加 cron mail 或 webhook)",
+            file=sys.stderr,
+        )
         return
     env = {**os.environ, "HEALTH_FAIL_MSG": fail_summary}
     try:
@@ -140,7 +155,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="抖音自动续火花健康检查")
     parser.add_argument("--quiet", action="store_true", help="健康时静默输出")
     parser.add_argument(
-        "--notify-only-on-change", action="store_true",
+        "--notify-only-on-change",
+        action="store_true",
         help="状态翻转时才提醒(连续失败不重复告警), 用 runtime/.health_failed 标记",
     )
     args = parser.parse_args()
