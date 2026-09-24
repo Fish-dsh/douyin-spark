@@ -18,14 +18,19 @@
 工具: list-connections / run-command / read-command(只读白名单) /
       open-session / read-session-output / sftp-upload / sftp-download ...
 """
+
 import json
 import os
 import subprocess
 import sys
 
 MCP_CMD = [
-    "npx", "-y", "ssh-mcp", "--",
-    "--host=192.168.1.100", "--user=root",
+    "npx",
+    "-y",
+    "ssh-mcp",
+    "--",
+    "--host=192.168.1.100",
+    "--user=root",
     "--key=/home/dev/.ssh/id_ed25519",
     "--maxChars=0",
 ]
@@ -52,24 +57,42 @@ def read_msg(proc) -> dict:
 def main() -> int:
     cmd = sys.argv[1] if len(sys.argv) > 1 else "date; hostname"
     proc = subprocess.Popen(
-        MCP_CMD, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        MCP_CMD,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         env=MCP_ENV,
     )
     try:
-        send_msg(proc, {
-            "jsonrpc": "2.0", "id": 1, "method": "initialize",
-            "params": {
-                "protocolVersion": "2024-11-05",
-                "capabilities": {},
-                "clientInfo": {"name": "dsh-ssh-mcp-client", "version": "1.0"},
+        send_msg(
+            proc,
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": {"name": "dsh-ssh-mcp-client", "version": "1.0"},
+                },
             },
-        })
+        )
         init = read_msg(proc)
         assert "result" in init, f"initialize 失败: {init}"
-        send_msg(proc, {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}})
+        send_msg(
+            proc,
+            {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}},
+        )
 
-        send_msg(proc, {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
-                        "params": {"name": "run-command", "arguments": {"command": cmd}}})
+        send_msg(
+            proc,
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "run-command", "arguments": {"command": cmd}},
+            },
+        )
         resp = read_msg(proc)
         result = resp.get("result", resp)
         if isinstance(result, dict) and "content" in result:
@@ -83,6 +106,7 @@ def main() -> int:
         return 0
     except Exception:
         import traceback
+
         traceback.print_exc()
         try:
             err = proc.stderr.read(2000)

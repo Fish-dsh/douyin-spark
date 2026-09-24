@@ -25,7 +25,9 @@ class TestRedact(unittest.TestCase):
         self.assertNotIn("abc.def.ghi", self_heal._redact(line))
 
     def test_plain_line_unchanged(self):
-        self.assertEqual(self_heal._redact("普通日志行 spark.py:1082"), "普通日志行 spark.py:1082")
+        self.assertEqual(
+            self_heal._redact("普通日志行 spark.py:1082"), "普通日志行 spark.py:1082"
+        )
 
 
 class TestSignatureAndCooldown(unittest.TestCase):
@@ -91,8 +93,12 @@ class TestBackupRollback(unittest.TestCase):
                 self.assertEqual((proj / "spark.py").read_text(), "print('broken')\n")
 
                 self_heal._rollback(bak)
-                self.assertEqual((proj / "spark.py").read_text(), "print('orig-spark')\n")
-                self.assertEqual((proj / "spark_status.py").read_text(), "print('orig-status')\n")
+                self.assertEqual(
+                    (proj / "spark.py").read_text(), "print('orig-spark')\n"
+                )
+                self.assertEqual(
+                    (proj / "spark_status.py").read_text(), "print('orig-status')\n"
+                )
             finally:
                 self_heal._PROJECT_DIR = old_dir
                 self_heal._BACKUP_DIR = old_backup
@@ -104,7 +110,9 @@ class TestCollectContext(unittest.TestCase):
             proj = Path(tmpd) / "proj"
             proj.mkdir()
             (proj / "spark.py").write_text("print(1)\n", encoding="utf-8")
-            (proj / ".env").write_text("DOUYIN_ACCOUNT=secret_phone\n", encoding="utf-8")
+            (proj / ".env").write_text(
+                "DOUYIN_ACCOUNT=secret_phone\n", encoding="utf-8"
+            )
             old = self_heal._PROJECT_DIR
             self_heal._PROJECT_DIR = proj
             # Mock LOG_FILE to avoid reading real log file which contains ".env" from other tests
@@ -155,7 +163,11 @@ class TestSelfHealCooldownBeforeVerify(unittest.TestCase):
             proj.mkdir()
             (proj / "spark.py").write_text("x = 1\n", encoding="utf-8")
             (proj / "spark_status.py").write_text("y = 1\n", encoding="utf-8")
-            old = (self_heal._PROJECT_DIR, self_heal._BACKUP_DIR, self_heal._COOLDOWN_FILE)
+            old = (
+                self_heal._PROJECT_DIR,
+                self_heal._BACKUP_DIR,
+                self_heal._COOLDOWN_FILE,
+            )
             self_heal._PROJECT_DIR = proj
             self_heal._BACKUP_DIR = proj / "heal_backups"
             self_heal._COOLDOWN_FILE = proj / ".heal_cooldown"
@@ -172,8 +184,13 @@ class TestSelfHealCooldownBeforeVerify(unittest.TestCase):
             def fake_dryrun():
                 return "ok"
 
-            orig = (self_heal._run_pi, self_heal._py_compile, self_heal._dry_run,
-                    self_heal._backup, self_heal._rollback)
+            orig = (
+                self_heal._run_pi,
+                self_heal._py_compile,
+                self_heal._dry_run,
+                self_heal._backup,
+                self_heal._rollback,
+            )
             self_heal._run_pi = fake_report
             self_heal._py_compile = fake_compile
             self_heal._dry_run = fake_dryrun
@@ -187,10 +204,18 @@ class TestSelfHealCooldownBeforeVerify(unittest.TestCase):
                     "验证期间冷却应已生效(防止 dry-run 子进程触发嵌套递归自愈)",
                 )
             finally:
-                (self_heal._run_pi, self_heal._py_compile, self_heal._dry_run,
-                 self_heal._backup, self_heal._rollback) = orig
-                (self_heal._PROJECT_DIR, self_heal._BACKUP_DIR,
-                 self_heal._COOLDOWN_FILE) = old
+                (
+                    self_heal._run_pi,
+                    self_heal._py_compile,
+                    self_heal._dry_run,
+                    self_heal._backup,
+                    self_heal._rollback,
+                ) = orig
+                (
+                    self_heal._PROJECT_DIR,
+                    self_heal._BACKUP_DIR,
+                    self_heal._COOLDOWN_FILE,
+                ) = old
 
 
 class TestVerifySend(unittest.TestCase):
@@ -206,13 +231,17 @@ class TestVerifySend(unittest.TestCase):
 
     @patch("self_heal.subprocess.run")
     def test_rc0_with_send_evidence_ok(self, mock_run):
-        mock_run.return_value = self._fake_run(0, "[verify-send] 『A』发送成功并确认, 门禁通过")
+        mock_run.return_value = self._fake_run(
+            0, "[verify-send] 『A』发送成功并确认, 门禁通过"
+        )
         self.assertEqual(self_heal._verify_send(), "ok")
 
     @patch("self_heal.subprocess.run")
     def test_rc0_without_evidence_noevidence(self, mock_run):
         """退出码 0 但日志无「发送成功」正向证据 → noevidence(须回滚)。"""
-        mock_run.return_value = self._fake_run(0, "[verify-send] 无待续好友, 发送链路验证通过")
+        mock_run.return_value = self._fake_run(
+            0, "[verify-send] 无待续好友, 发送链路验证通过"
+        )
         self.assertEqual(self_heal._verify_send(), "noevidence")
 
     @patch("self_heal.subprocess.run")
@@ -243,22 +272,35 @@ class TestLogEvidence(unittest.TestCase):
 
     def test_discover_zero_negative(self):
         self.assertFalse(self_heal._log_evidence("[auto] 待发送 0 个好友", "discover"))
-        self.assertFalse(self_heal._log_evidence("今日没有需要续火花的好友", "discover"))
+        self.assertFalse(
+            self_heal._log_evidence("今日没有需要续火花的好友", "discover")
+        )
         self.assertFalse(self_heal._log_evidence("", "discover"))
         self.assertFalse(self_heal._log_evidence(None, "discover"))
 
     def test_discover_multi_account_any_positive(self):
         """多账号串行: main=0 + qyf=2 → 任一账号≥1 即证据, 防误回滚有效修复。"""
-        self.assertTrue(self_heal._log_evidence(
-            "[auto] 待发送 0 个好友\n[auto] 待发送 2 个好友", "discover"))
+        self.assertTrue(
+            self_heal._log_evidence(
+                "[auto] 待发送 0 个好友\n[auto] 待发送 2 个好友", "discover"
+            )
+        )
 
     def test_send_positive(self):
-        self.assertTrue(self_heal._log_evidence("【A】发送成功, state.json 已更新", "send"))
-        self.assertTrue(self_heal._log_evidence("[verify-send] 『A』发送成功并确认, 门禁通过", "send"))
+        self.assertTrue(
+            self_heal._log_evidence("【A】发送成功, state.json 已更新", "send")
+        )
+        self.assertTrue(
+            self_heal._log_evidence(
+                "[verify-send] 『A』发送成功并确认, 门禁通过", "send"
+            )
+        )
 
     def test_send_negative(self):
         self.assertFalse(self_heal._log_evidence("[失败] 『A』发送未确认成功", "send"))
-        self.assertFalse(self_heal._log_evidence("[确认] 未能确认发送 (输入框未清空)", "send"))
+        self.assertFalse(
+            self_heal._log_evidence("[确认] 未能确认发送 (输入框未清空)", "send")
+        )
         self.assertFalse(self_heal._log_evidence("", "send"))
 
     def test_unknown_mode_false(self):
@@ -310,16 +352,24 @@ class TestSelfHealVerifySendGate(unittest.TestCase):
         return proj, old
 
     def _fake_report(self, _bundle):
-        return "## 根因\nx\n\n## 改动\n- spark.py: x\n\n## 验证\n- 通过\n\n## 结论\n修复\n"
+        return (
+            "## 根因\nx\n\n## 改动\n- spark.py: x\n\n## 验证\n- 通过\n\n## 结论\n修复\n"
+        )
 
     def test_verify_send_fail_rolls_back(self):
         with tempfile.TemporaryDirectory() as tmpd:
             proj, old = self._setup(tmpd)
             calls = {"rolled_back": False}
 
-            orig = (self_heal._run_pi, self_heal._py_compile, self_heal._dry_run,
-                    self_heal._verify_send, self_heal._backup, self_heal._rollback,
-                    self_heal._git_commit)
+            orig = (
+                self_heal._run_pi,
+                self_heal._py_compile,
+                self_heal._dry_run,
+                self_heal._verify_send,
+                self_heal._backup,
+                self_heal._rollback,
+                self_heal._git_commit,
+            )
             self_heal._run_pi = self._fake_report
             self_heal._py_compile = lambda: True
             self_heal._dry_run = lambda: "ok"
@@ -331,11 +381,20 @@ class TestSelfHealVerifySendGate(unittest.TestCase):
                 self.assertFalse(self_heal.self_heal("process_friend", "boom"))
                 self.assertTrue(calls["rolled_back"], "verify-send 失败应回滚")
             finally:
-                (self_heal._run_pi, self_heal._py_compile, self_heal._dry_run,
-                 self_heal._verify_send, self_heal._backup, self_heal._rollback,
-                 self_heal._git_commit) = orig
-                (self_heal._PROJECT_DIR, self_heal._BACKUP_DIR,
-                 self_heal._COOLDOWN_FILE) = old
+                (
+                    self_heal._run_pi,
+                    self_heal._py_compile,
+                    self_heal._dry_run,
+                    self_heal._verify_send,
+                    self_heal._backup,
+                    self_heal._rollback,
+                    self_heal._git_commit,
+                ) = orig
+                (
+                    self_heal._PROJECT_DIR,
+                    self_heal._BACKUP_DIR,
+                    self_heal._COOLDOWN_FILE,
+                ) = old
 
     def test_discover_heal_skips_verify_send(self):
         """发现类故障(dry-run 已权威)不额外跑 verify-send, 避免无谓的真实发送。"""
@@ -347,9 +406,15 @@ class TestSelfHealVerifySendGate(unittest.TestCase):
                 verify_called.append(1)
                 raise AssertionError("discover 类故障不应调用 verify-send")
 
-            orig = (self_heal._run_pi, self_heal._py_compile, self_heal._dry_run,
-                    self_heal._verify_send, self_heal._backup, self_heal._rollback,
-                    self_heal._git_commit)
+            orig = (
+                self_heal._run_pi,
+                self_heal._py_compile,
+                self_heal._dry_run,
+                self_heal._verify_send,
+                self_heal._backup,
+                self_heal._rollback,
+                self_heal._git_commit,
+            )
             self_heal._run_pi = self._fake_report
             self_heal._py_compile = lambda: True
             self_heal._dry_run = lambda: "ok"
@@ -361,22 +426,33 @@ class TestSelfHealVerifySendGate(unittest.TestCase):
                 self.assertTrue(self_heal.self_heal("discover", "三策略全未命中"))
                 self.assertEqual(verify_called, [])
             finally:
-                (self_heal._run_pi, self_heal._py_compile, self_heal._dry_run,
-                 self_heal._verify_send, self_heal._backup, self_heal._rollback,
-                 self_heal._git_commit) = orig
-                (self_heal._PROJECT_DIR, self_heal._BACKUP_DIR,
-                 self_heal._COOLDOWN_FILE) = old
+                (
+                    self_heal._run_pi,
+                    self_heal._py_compile,
+                    self_heal._dry_run,
+                    self_heal._verify_send,
+                    self_heal._backup,
+                    self_heal._rollback,
+                    self_heal._git_commit,
+                ) = orig
+                (
+                    self_heal._PROJECT_DIR,
+                    self_heal._BACKUP_DIR,
+                    self_heal._COOLDOWN_FILE,
+                ) = old
 
 
 class TestRunCron(unittest.TestCase):
     """run_cron.sh 退出码 3 → 冷却后冷启动重跑(最多 3 次)的语义。"""
 
-    FAKE_SPARK = "#!/bin/bash\n" \
-        "count=$(cat count 2>/dev/null || echo 0)\n" \
-        "count=$((count + 1))\n" \
-        "echo $count > count\n" \
-        "if [ $count -le 2 ]; then exit 3; fi\n" \
+    FAKE_SPARK = (
+        "#!/bin/bash\n"
+        "count=$(cat count 2>/dev/null || echo 0)\n"
+        "count=$((count + 1))\n"
+        "echo $count > count\n"
+        "if [ $count -le 2 ]; then exit 3; fi\n"
         "exit 0\n"
+    )
     FAKE_SPARK_ALWAYS3 = "#!/bin/bash\ncount=$(cat count 2>/dev/null || echo 0); echo $((count+1)) > count; exit 3\n"
 
     def _setup(self, tmpd, spark_src):
@@ -388,10 +464,17 @@ class TestRunCron(unittest.TestCase):
         bin_dir = proj / ".venv" / "bin"
         bin_dir.mkdir(parents=True)
         fake_py = bin_dir / "python"
-        fake_py.write_text("#!/bin/bash\nexec bash \"$@\"\n", encoding="utf-8")
+        fake_py.write_text('#!/bin/bash\nexec bash "$@"\n', encoding="utf-8")
         fake_py.chmod(0o755)
-        src = Path(__file__).resolve().parent.parent.joinpath("run_cron.sh").read_text(encoding="utf-8")
-        src = src.replace("/opt/douyin-spark", str(proj)).replace("sleep 180", "sleep 0")
+        src = (
+            Path(__file__)
+            .resolve()
+            .parent.parent.joinpath("run_cron.sh")
+            .read_text(encoding="utf-8")
+        )
+        src = src.replace("/opt/douyin-spark", str(proj)).replace(
+            "sleep 180", "sleep 0"
+        )
         src = src.replace("/tmp/run_cron.err", str(proj / "run_cron.err"))
         (proj / "run_cron.sh").write_text(src, encoding="utf-8")
         return proj
@@ -399,16 +482,26 @@ class TestRunCron(unittest.TestCase):
     def test_rc3_reruns_then_success(self):
         with tempfile.TemporaryDirectory() as tmpd:
             proj = self._setup(tmpd, self.FAKE_SPARK)
-            r = subprocess.run(["bash", str(proj / "run_cron.sh")],
-                               capture_output=True, text=True, timeout=30, check=False)
+            r = subprocess.run(
+                ["bash", str(proj / "run_cron.sh")],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
             self.assertEqual(r.returncode, 0)
             self.assertEqual((proj / "count").read_text().strip(), "3")
 
     def test_rc3_always_fails_after_3(self):
         with tempfile.TemporaryDirectory() as tmpd:
             proj = self._setup(tmpd, self.FAKE_SPARK_ALWAYS3)
-            r = subprocess.run(["bash", str(proj / "run_cron.sh")],
-                               capture_output=True, text=True, timeout=30, check=False)
+            r = subprocess.run(
+                ["bash", str(proj / "run_cron.sh")],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
             self.assertEqual(r.returncode, 1)
             self.assertEqual((proj / "count").read_text().strip(), "3")
 

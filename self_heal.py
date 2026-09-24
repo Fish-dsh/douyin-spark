@@ -46,6 +46,8 @@ def _zen_headers() -> dict:
         "User-Agent": "opencode/1.15.5",
         "x-opencode-client": "opencode/1.15.5",
     }
+
+
 _VISION_TIMEOUT_SEC = 90
 _VISION_MAX_IMAGE_BYTES = 6 * 1024 * 1024
 
@@ -109,7 +111,9 @@ def _redact(line: str) -> str:
     return line
 
 
-def _collect_context(error_type: str, error_msg: str, extra: str = "", vision: str = "") -> str:
+def _collect_context(
+    error_type: str, error_msg: str, extra: str = "", vision: str = ""
+) -> str:
     lines = [
         "# 故障报告",
         f"- 故障类型: {error_type}",
@@ -146,7 +150,7 @@ def _collect_context(error_type: str, error_msg: str, extra: str = "", vision: s
 
     bundle = "\n".join(lines)
     if len(bundle) > _BUNDLE_MAX:
-        bundle = bundle[: _BUNDLE_MAX] + "\n...(截断)"
+        bundle = bundle[:_BUNDLE_MAX] + "\n...(截断)"
     return bundle
 
 
@@ -258,7 +262,10 @@ def _git_commit(message: str) -> None:
     try:
         probe = subprocess.run(
             ["git", "rev-parse", "--is-inside-work-tree"],
-            capture_output=True, cwd=_PROJECT_DIR, timeout=10, check=False,
+            capture_output=True,
+            cwd=_PROJECT_DIR,
+            timeout=10,
+            check=False,
         )
         if probe.returncode != 0:
             log("[heal] 非 git 仓库, 跳过自动提交")
@@ -271,11 +278,18 @@ def _git_commit(message: str) -> None:
         add_targets = []
         for pattern in ("*.py", "src/**/*.py", ".pi/**", "tests/**/*.py"):
             add_targets.extend(str(f) for f in _PROJECT_DIR.glob(pattern))
-        add_targets.extend([
-            "AGENTS.md", "WORKLOG.md", "README.md",
-            "run_cron.sh", "ruff.toml", "requirements.txt",
-            "config.example.json", ".gitignore",
-        ])
+        add_targets.extend(
+            [
+                "AGENTS.md",
+                "WORKLOG.md",
+                "README.md",
+                "run_cron.sh",
+                "ruff.toml",
+                "requirements.txt",
+                "config.example.json",
+                ".gitignore",
+            ]
+        )
         # 只 add 确实存在的文件
         existing = [f for f in add_targets if (_PROJECT_DIR / f).is_file()]
         if not existing:
@@ -283,25 +297,54 @@ def _git_commit(message: str) -> None:
             return
         subprocess.run(
             ["git", "add", "--"] + existing,
-            capture_output=True, cwd=_PROJECT_DIR, timeout=30, check=False,
+            capture_output=True,
+            cwd=_PROJECT_DIR,
+            timeout=30,
+            check=False,
         )
         # 二次校验: 检查暂存区是否包含敏感文件名(防御 .gitignore 被改)
         check = subprocess.run(
             ["git", "diff", "--cached", "--name-only"],
-            capture_output=True, text=True, cwd=_PROJECT_DIR, timeout=10, check=False,
+            capture_output=True,
+            text=True,
+            cwd=_PROJECT_DIR,
+            timeout=10,
+            check=False,
         )
         staged = (check.stdout or "").splitlines()
-        sensitive_in_staged = [f for f in staged if any(s in f for s in (".env", "config.json", "storage.json", "state.json"))]
+        sensitive_in_staged = [
+            f
+            for f in staged
+            if any(
+                s in f for s in (".env", "config.json", "storage.json", "state.json")
+            )
+        ]
         if sensitive_in_staged:
             log(f"[heal] 暂存区含敏感文件, 撤回: {sensitive_in_staged}")
             subprocess.run(
                 ["git", "reset", "HEAD", "--"] + sensitive_in_staged,
-                capture_output=True, cwd=_PROJECT_DIR, timeout=10, check=False,
+                capture_output=True,
+                cwd=_PROJECT_DIR,
+                timeout=10,
+                check=False,
             )
         proc = subprocess.run(
-            ["git", "-c", "user.name=douyin-spark", "-c", "user.email=douyin-spark@local",
-             "commit", "-m", message, "--no-verify"],
-            capture_output=True, text=True, cwd=_PROJECT_DIR, timeout=30, check=False,
+            [
+                "git",
+                "-c",
+                "user.name=douyin-spark",
+                "-c",
+                "user.email=douyin-spark@local",
+                "commit",
+                "-m",
+                message,
+                "--no-verify",
+            ],
+            capture_output=True,
+            text=True,
+            cwd=_PROJECT_DIR,
+            timeout=30,
+            check=False,
         )
         if proc.returncode == 0:
             log(f"[heal] git 已提交: {message}")
@@ -329,21 +372,32 @@ def _run_pi(bundle: str) -> str:
         log(f"[heal] 读取提示词 {_PROMPT_FILE.name} 失败: {exc}")
         return ""
     cmd = [
-        _PI_CMD, "-p", "-a",
-        "--provider", _PI_PROVIDER,
-        "--model", _PI_MODEL,
-        "--thinking", _PI_THINKING,
-        "--tools", _PI_TOOLS,
-        "--append-system-prompt", prompt_content,
+        _PI_CMD,
+        "-p",
+        "-a",
+        "--provider",
+        _PI_PROVIDER,
+        "--model",
+        _PI_MODEL,
+        "--thinking",
+        _PI_THINKING,
+        "--tools",
+        _PI_TOOLS,
+        "--append-system-prompt",
+        prompt_content,
         bundle,
     ]
     # proc 预声明: subprocess.run 抛 TimeoutExpired 时赋值未完成, 直接引用会 NameError
     proc = None
     try:
         proc = subprocess.run(
-            cmd, capture_output=True, text=True,
-            timeout=_PI_TIMEOUT_SEC, cwd=_PROJECT_DIR,
-            start_new_session=True, check=False,
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=_PI_TIMEOUT_SEC,
+            cwd=_PROJECT_DIR,
+            start_new_session=True,
+            check=False,
         )
     except FileNotFoundError:
         log("[heal] pi 未安装, 跳过自愈")
@@ -355,7 +409,9 @@ def _run_pi(bundle: str) -> str:
             _kill_proc_group(proc)
         return ""
     if proc.returncode != 0:
-        log(f"[heal] pi 退出码 {proc.returncode}: {(proc.stderr or proc.stdout or '')[:300]}")
+        log(
+            f"[heal] pi 退出码 {proc.returncode}: {(proc.stderr or proc.stdout or '')[:300]}"
+        )
         return ""
     return proc.stdout or ""
 
@@ -392,7 +448,14 @@ def _py_compile() -> bool:
     py_files = sorted(f.name for f in _PROJECT_DIR.glob("*.py"))
     cmd = [sys.executable, "-m", "py_compile", *py_files]
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60, cwd=_PROJECT_DIR, check=False)
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            cwd=_PROJECT_DIR,
+            check=False,
+        )
     except Exception as exc:
         log(f"[heal] py_compile 执行异常: {exc}")
         return False
@@ -436,7 +499,9 @@ def _log_evidence(out: str, mode: str) -> bool:
     """
     if mode == "discover":
         # ponytail: 任一账号待发送≥1 即证据(共享选择器修复对全体账号生效); 若多账号行为分歧需收敛到触发自愈的账号作用域
-        return any(int(m.group(1)) > 0 for m in _EVIDENCE_PENDING_RE.finditer(out or ""))
+        return any(
+            int(m.group(1)) > 0 for m in _EVIDENCE_PENDING_RE.finditer(out or "")
+        )
     if mode == "send":
         return bool(_EVIDENCE_SENT_RE.search(out or ""))
     return False
@@ -449,9 +514,13 @@ def _dry_run() -> str:
     for attempt in (1, 2):
         try:
             proc = subprocess.run(
-                cmd, capture_output=True, text=True,
-                timeout=_DRY_RUN_TIMEOUT_SEC, cwd=_PROJECT_DIR,
-                start_new_session=True, check=False,
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=_DRY_RUN_TIMEOUT_SEC,
+                cwd=_PROJECT_DIR,
+                start_new_session=True,
+                check=False,
             )
         except subprocess.TimeoutExpired:
             log(f"[heal] dry-run 第{attempt}次超时({_DRY_RUN_TIMEOUT_SEC}s)")
@@ -462,7 +531,9 @@ def _dry_run() -> str:
         if proc.returncode == 0:
             if _log_evidence(out, "discover"):
                 return "ok"
-            log("[heal] dry-run 退出码 0 但日志无「待发送≥1」正向证据(疑似发现链路退化), 判为未通过")
+            log(
+                "[heal] dry-run 退出码 0 但日志无「待发送≥1」正向证据(疑似发现链路退化), 判为未通过"
+            )
             return "noevidence"
         if proc.returncode == 2 and "未登录" in out:
             log("[heal] dry-run 因登录态失效失败(非代码问题)")
@@ -471,7 +542,9 @@ def _dry_run() -> str:
             log(f"[heal] dry-run 第1次退出码 {proc.returncode}, 重试一次排除瞬时抖动")
             continue
         if _looks_like_oom(out):
-            log(f"[heal] dry-run 退出码 {proc.returncode} 疑似内存压力导致(非代码问题), 验证结果不确定: {out[-300:]}")
+            log(
+                f"[heal] dry-run 退出码 {proc.returncode} 疑似内存压力导致(非代码问题), 验证结果不确定: {out[-300:]}"
+            )
             return "inconclusive"
         log(f"[heal] dry-run 退出码 {proc.returncode}: {out[-500:]}")
         return "fail"
@@ -489,9 +562,13 @@ def _verify_send() -> str:
     for attempt in (1, 2):
         try:
             proc = subprocess.run(
-                cmd, capture_output=True, text=True,
-                timeout=_DRY_RUN_TIMEOUT_SEC, cwd=_PROJECT_DIR,
-                start_new_session=True, check=False,
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=_DRY_RUN_TIMEOUT_SEC,
+                cwd=_PROJECT_DIR,
+                start_new_session=True,
+                check=False,
             )
         except subprocess.TimeoutExpired:
             log(f"[heal] verify-send 第{attempt}次超时({_DRY_RUN_TIMEOUT_SEC}s)")
@@ -508,17 +585,23 @@ def _verify_send() -> str:
             log("[heal] verify-send 因登录态失效失败(非代码问题)")
             return "login"
         if attempt == 1:
-            log(f"[heal] verify-send 第1次退出码 {proc.returncode}, 重试一次排除瞬时抖动")
+            log(
+                f"[heal] verify-send 第1次退出码 {proc.returncode}, 重试一次排除瞬时抖动"
+            )
             continue
         if _looks_like_oom(out):
-            log(f"[heal] verify-send 退出码 {proc.returncode} 疑似内存压力导致(非代码问题), 验证结果不确定: {out[-300:]}")
+            log(
+                f"[heal] verify-send 退出码 {proc.returncode} 疑似内存压力导致(非代码问题), 验证结果不确定: {out[-300:]}"
+            )
             return "inconclusive"
         log(f"[heal] verify-send 退出码 {proc.returncode}: {out[-500:]}")
         return "fail"
     return "fail"
 
 
-def self_heal(error_type: str, error_msg: str, extra: str = "", screenshot_path: str = "") -> bool:
+def self_heal(
+    error_type: str, error_msg: str, extra: str = "", screenshot_path: str = ""
+) -> bool:
     """尝试 AI 自愈。返回 True 表示修复成功且验证通过, 建议重试。"""
     sig = _error_signature(error_type, error_msg)
 
@@ -556,7 +639,9 @@ def self_heal(error_type: str, error_msg: str, extra: str = "", screenshot_path:
         if dry == "login":
             log("[heal] dry-run 为登录态问题, 代码验证降级为仅 py_compile 通过")
         elif dry == "inconclusive":
-            log("[heal] dry-run 结果不确定(疑似内存压力), 保留修复不回滚, 交由重试/下次 cron 复核")
+            log(
+                "[heal] dry-run 结果不确定(疑似内存压力), 保留修复不回滚, 交由重试/下次 cron 复核"
+            )
         elif dry != "ok":
             log("[heal] dry-run 验证失败, 视为修复未通过")
             ok = False
@@ -566,9 +651,13 @@ def self_heal(error_type: str, error_msg: str, extra: str = "", screenshot_path:
     if ok and error_type == "process_friend":
         vs = _verify_send()
         if vs == "login":
-            log("[heal] verify-send 为登录态问题, 发送链路验证降级(以 dry-run 结果为准)")
+            log(
+                "[heal] verify-send 为登录态问题, 发送链路验证降级(以 dry-run 结果为准)"
+            )
         elif vs == "inconclusive":
-            log("[heal] verify-send 结果不确定(疑似内存压力), 保留修复不回滚, 交由重试/下次 cron 复核")
+            log(
+                "[heal] verify-send 结果不确定(疑似内存压力), 保留修复不回滚, 交由重试/下次 cron 复核"
+            )
         elif vs != "ok":
             log("[heal] verify-send 验证失败, 视为修复未通过")
             ok = False

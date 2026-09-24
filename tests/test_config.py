@@ -75,7 +75,10 @@ class TestLoadConfig(unittest.TestCase):
     def test_invalid_json_exits(self):
         self.config_path.write_text("not valid json", encoding="utf-8")
 
-        with patch("src.config.CONFIG_FILE", self.config_path), self.assertRaises(SystemExit) as cm:
+        with (
+            patch("src.config.CONFIG_FILE", self.config_path),
+            self.assertRaises(SystemExit) as cm,
+        ):
             load_config()
         self.assertEqual(cm.exception.code, 1)
 
@@ -186,8 +189,7 @@ class TestLoadEnv(unittest.TestCase):
 
     def test_load_account_password(self):
         self.env_path.write_text(
-            'DOUYIN_ACCOUNT=13800138000\nDOUYIN_PASSWORD=secret123\n',
-            encoding="utf-8"
+            "DOUYIN_ACCOUNT=13800138000\nDOUYIN_PASSWORD=secret123\n", encoding="utf-8"
         )
 
         with patch("src.config.ENV_FILE", self.env_path):
@@ -205,8 +207,8 @@ class TestLoadEnv(unittest.TestCase):
 
     def test_strips_quotes(self):
         self.env_path.write_text(
-            'DOUYIN_ACCOUNT="13800138000"\nDOUYIN_PASSWORD=\'secret123\'\n',
-            encoding="utf-8"
+            "DOUYIN_ACCOUNT=\"13800138000\"\nDOUYIN_PASSWORD='secret123'\n",
+            encoding="utf-8",
         )
 
         with patch("src.config.ENV_FILE", self.env_path):
@@ -217,8 +219,8 @@ class TestLoadEnv(unittest.TestCase):
 
     def test_ignores_comments_and_empty(self):
         self.env_path.write_text(
-            '# This is a comment\n\nDOUYIN_ACCOUNT=13800138000\n\n# Another comment\nDOUYIN_PASSWORD=secret\n',
-            encoding="utf-8"
+            "# This is a comment\n\nDOUYIN_ACCOUNT=13800138000\n\n# Another comment\nDOUYIN_PASSWORD=secret\n",
+            encoding="utf-8",
         )
 
         with patch("src.config.ENV_FILE", self.env_path):
@@ -229,8 +231,7 @@ class TestLoadEnv(unittest.TestCase):
 
     def test_first_match_wins(self):
         self.env_path.write_text(
-            'DOUYIN_ACCOUNT=first\nDOUYIN_ACCOUNT=second\n',
-            encoding="utf-8"
+            "DOUYIN_ACCOUNT=first\nDOUYIN_ACCOUNT=second\n", encoding="utf-8"
         )
 
         with patch("src.config.ENV_FILE", self.env_path):

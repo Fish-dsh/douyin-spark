@@ -195,6 +195,7 @@ def _wait_for_streaks(page, max_wait_ms: int = 20000) -> bool:
     返回是否检测到至少一个火花容器；超时返回 False（不阻塞, 交由后续策略兜底）。
     """
     import time as _time
+
     deadline = _time.monotonic() + max_wait_ms / 1000
     while _time.monotonic() < deadline:
         try:
@@ -236,7 +237,9 @@ def _run_discover(page) -> list[dict]:
         if items:
             methods_used.append("text")
             for item in items:
-                if (item.get("hasStreak") or item.get("isPinned")) and item["name"] not in seen:
+                if (item.get("hasStreak") or item.get("isPinned")) and item[
+                    "name"
+                ] not in seen:
                     seen[item["name"]] = item
     except Exception:
         pass
@@ -246,7 +249,9 @@ def _run_discover(page) -> list[dict]:
         if items:
             methods_used.append("icon")
             for item in items:
-                if (item.get("hasStreak") or item.get("isPinned")) and item["name"] not in seen:
+                if (item.get("hasStreak") or item.get("isPinned")) and item[
+                    "name"
+                ] not in seen:
                     seen[item["name"]] = item
     except Exception:
         pass
@@ -295,7 +300,9 @@ def discover_friends_with_spark(page) -> list[dict]:
             new_items = _run_discover(page)
             new_count = 0
             for item in new_items:
-                if (item.get("hasStreak") or item.get("isPinned")) and item["name"] not in all_items:
+                if (item.get("hasStreak") or item.get("isPinned")) and item[
+                    "name"
+                ] not in all_items:
                     all_items[item["name"]] = item
                     new_count += 1
             if new_count == 0:
@@ -320,9 +327,8 @@ def discover_friends_with_spark(page) -> list[dict]:
         result.append(entry)
         log(
             f"[spark] 发现: {item['name']} {item.get('streakNum', 0)}天 "
-            f"status={status} pinned={is_pinned} icon={icon} method={item.get('method','?')}"
+            f"status={status} pinned={is_pinned} icon={icon} method={item.get('method', '?')}"
         )
 
     log(f"[spark] 共发现 {len(result)} 个有火花的好友")
     return result
-

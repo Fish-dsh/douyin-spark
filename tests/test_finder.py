@@ -25,7 +25,9 @@ class TestFind(unittest.TestCase):
         result = find(self.page, "[data-test='first']")
 
         self.assertEqual(result, locator_mock)
-        self.page.wait_for_selector.assert_called_with("[data-test='first']", state="attached", timeout=1500)
+        self.page.wait_for_selector.assert_called_with(
+            "[data-test='first']", state="attached", timeout=1500
+        )
 
     def test_second_selector_matches(self):
         handle1 = None
@@ -138,6 +140,7 @@ class TestWaitChatList(unittest.TestCase):
     def test_predicate_requires_nonempty_text(self):
         """新判定必须过滤掉空骨架容器(2026-09-24 板子 Xvfb 误判事故)。"""
         import inspect
+
         src = inspect.getsource(wait_chat_list)
         self.assertIn("innerText", src)
         self.assertIn("trim()", src)

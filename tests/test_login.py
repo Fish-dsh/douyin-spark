@@ -18,7 +18,7 @@ class TestPasswordInputSelectors(unittest.TestCase):
         self.assertIn("input[type='password']", PASSWORD_INPUT_SELECTORS)
 
     def test_contains_placeholder_selectors(self):
-        self.assertTrue(any('placeholder' in sel for sel in PASSWORD_INPUT_SELECTORS))
+        self.assertTrue(any("placeholder" in sel for sel in PASSWORD_INPUT_SELECTORS))
 
     def test_contains_name_and_class_selectors(self):
         self.assertIn("input[name='password']", PASSWORD_INPUT_SELECTORS)
@@ -32,8 +32,9 @@ class TestAutoLoginStoragePath(unittest.TestCase):
     @patch("login._read_login_state", return_value={})
     @patch("login.password_login", return_value=True)
     @patch("login.save_state")
-    def test_auto_login_passes_storage_path(self, mock_save, mock_pwd,
-                                            mock_read, mock_write):
+    def test_auto_login_passes_storage_path(
+        self, mock_save, mock_pwd, mock_read, mock_write
+    ):
         browser = MagicMock()
         page = MagicMock()
         storage_path = "runtime/storage_13800000002.json"
@@ -50,8 +51,9 @@ class TestAutoLoginStoragePath(unittest.TestCase):
     @patch("login._read_login_state", return_value={})
     @patch("login.password_login", return_value=True)
     @patch("login.save_state")
-    def test_auto_login_default_storage_path(self, mock_save, mock_pwd,
-                                             mock_read, mock_write):
+    def test_auto_login_default_storage_path(
+        self, mock_save, mock_pwd, mock_read, mock_write
+    ):
         """storage_path 为 None 时应传给 save_state(None)。"""
         browser = MagicMock()
         page = MagicMock()

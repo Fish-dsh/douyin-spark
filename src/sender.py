@@ -274,7 +274,9 @@ def send_sticker(page: Page, sticker_name: str) -> tuple:
         try:
             page.wait_for_selector(
                 '[class*="emojiItem"]:not([class*="Desc"])',
-                state="visible", timeout=5000)
+                state="visible",
+                timeout=5000,
+            )
         except Exception:
             return False, "表情面板内容未加载"
 
@@ -296,6 +298,9 @@ def send_sticker(page: Page, sticker_name: str) -> tuple:
                 return True, f"表情已发送: {sticker_name} (最新消息匹配 {last[:30]!r})"
             if page.evaluate(JS_PANEL_CLOSED):
                 return True, f"表情已发送: {sticker_name} (面板已关闭, 抖音自动发送)"
-        return False, f"表情面板未关闭, 发送可能失败 (最新消息 {str(page.evaluate(_JS_LAST_MSG) or '')[:30]!r})"
+        return (
+            False,
+            f"表情面板未关闭, 发送可能失败 (最新消息 {str(page.evaluate(_JS_LAST_MSG) or '')[:30]!r})",
+        )
     except Exception as exc:
         return False, f"表情发送异常: {exc}"
