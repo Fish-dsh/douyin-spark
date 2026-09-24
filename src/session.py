@@ -44,8 +44,14 @@ _SOFTWARE_GL_ARGS = [
 ]
 
 _BLOCKED_DOMAINS = {
-    "mon.snssdk.com", "monitor", "analytics", "beacon", "log.snssdk.com",
-    "frontier.tiktokv.com", "ad.toutiao.com", "sso.toutiao.com",
+    "mon.snssdk.com",
+    "monitor",
+    "analytics",
+    "beacon",
+    "log.snssdk.com",
+    "frontier.tiktokv.com",
+    "ad.toutiao.com",
+    "sso.toutiao.com",
 }
 
 
@@ -61,6 +67,7 @@ def block_resources(page: Page) -> None:
             route.abort()
             return
         route.continue_()
+
     page.route("**/*", _route)
 
 
@@ -122,6 +129,7 @@ def open_session(
     account: 包含 name, storage_file 等信息的账号配置
     """
     from login import restore_state
+
     if browser is None:
         browser = launch_browser(p, cfg)
     storage_file = get_account_storage_file(account)
@@ -134,6 +142,7 @@ def open_session(
     if not is_logged_in(page):
         _ensure_login(browser, page, cfg, account)
     from .finder import wait_chat_list
+
     wait_chat_list(page)
     memory_report("session-ready")
     return browser, context, page
@@ -153,7 +162,9 @@ def close_session(browser: Browser | None, context: BrowserContext | None) -> No
         log(f"[session] browser 关闭失败: {exc}")
 
 
-def _ensure_login(browser: Browser, page: Page, cfg: dict, account: dict | None = None) -> None:
+def _ensure_login(
+    browser: Browser, page: Page, cfg: dict, account: dict | None = None
+) -> None:
     """未登录时按账号 dict 配置尝试自动登录; 无法登录则打印指引并 sys.exit(2)。
 
     严格同账号: account dict 缺凭据 = 不登录(不跨账号回退 .env, 避免
@@ -181,6 +192,7 @@ def _ensure_login(browser: Browser, page: Page, cfg: dict, account: dict | None 
     else:
         log(f"[登录] 账号 {acc_name} 缺少 account/password 配置, 跳过密码重登")
     from .debug import dump_page
+
     dump_page(page)
     log(
         f"【未登录】账号 {acc_name} 请运行 .venv/bin/python login.py --manual 用浏览器人工登录，或检查 config.json 账号配置"

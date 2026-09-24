@@ -38,7 +38,9 @@ def discover_pending_friends(
     except SparkDiscoveryError as exc:
         log(f"[heal] 火花发现策略全失效, 触发 AI 自愈: {exc}")
         shot = dump_page(page)
-        if self_heal("discover", str(exc), extra="好友发现返回空", screenshot_path=shot):
+        if self_heal(
+            "discover", str(exc), extra="好友发现返回空", screenshot_path=shot
+        ):
             discovered = None
             for attempt in (0, 1):
                 try:
@@ -47,7 +49,9 @@ def discover_pending_friends(
                         page.reload(wait_until="domcontentloaded", timeout=30000)
                     else:
                         log("[heal] reload 重试仍失败, 冷重开页面再试")
-                        page.goto(CHAT_URL, wait_until="domcontentloaded", timeout=30000)
+                        page.goto(
+                            CHAT_URL, wait_until="domcontentloaded", timeout=30000
+                        )
                     page.wait_for_timeout(2000)
                     wait_for_streaks(page, 60000)
                     discovered = discover_friends_with_spark(page)

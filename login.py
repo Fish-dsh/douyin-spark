@@ -28,9 +28,11 @@ from src.config import CHAT_URL, load_env
 # 探测到后设 RUSTWRIGHT_CHROMIUM, 覆盖所有 launch 入口（板子 cron 跑 spark.py 也走这里）。
 def _resolve_chromium() -> str | None:
     """返回可用的 chromium 可执行文件路径, 无则 None(交 rustwright 默认处理)。"""
-    if (env := os.environ.get("RUSTWRIGHT_CHROMIUM")) and os.path.isfile(
-        env
-    ) and os.access(env, os.X_OK):
+    if (
+        (env := os.environ.get("RUSTWRIGHT_CHROMIUM"))
+        and os.path.isfile(env)
+        and os.access(env, os.X_OK)
+    ):
         return env
     for user in (str(Path.home()), "/home/orangepi"):
         for pat in ("chromium*/chrome-linux*/chrome", "chromium*/chrome-linux/chrome"):
@@ -173,10 +175,14 @@ def is_logged_in(page: Page) -> bool:
         return True
 
     if path_logged and (cookies or user_hit):
-        _log(f"[detect] 判定=已登录: 处于已登录路径且无登录弹层, 且有会话依据 cookie={cookies}")
+        _log(
+            f"[detect] 判定=已登录: 处于已登录路径且无登录弹层, 且有会话依据 cookie={cookies}"
+        )
         return True
 
-    _log("[detect] 判定=未登录: 无用户信息且非已登录路径(或处于已登录路径但无任何会话依据)")
+    _log(
+        "[detect] 判定=未登录: 无用户信息且非已登录路径(或处于已登录路径但无任何会话依据)"
+    )
     return False
 
 
@@ -249,7 +255,9 @@ def save_state(context: BrowserContext, storage_path: str | Path | None = None) 
         sys.exit(1)
 
 
-def restore_state(browser: Browser, storage_path: str | Path | None = None) -> BrowserContext:
+def restore_state(
+    browser: Browser, storage_path: str | Path | None = None
+) -> BrowserContext:
     """从指定 storage 文件恢复 context, 文件不存在时返回干净 context 并打日志。
 
     storage_path 为 None 时用默认 STORAGE_PATH(兼容旧单账号调用)。
@@ -509,7 +517,10 @@ def _write_login_state(state: dict) -> None:
 
 
 def auto_login(
-    browser: Browser, page: Page, account: str | None, password: str | None,
+    browser: Browser,
+    page: Page,
+    account: str | None,
+    password: str | None,
     storage_path: str | Path | None = None,
 ) -> bool:
     """无人值守自动重登: 用账号密码重新登录并保存登录态.
@@ -558,7 +569,9 @@ def auto_login(
 
 
 def manual_login(
-    page: Page, storage_path: str | Path | None = None, timeout: float = 900.0,
+    page: Page,
+    storage_path: str | Path | None = None,
+    timeout: float = 900.0,
 ) -> bool:
     """人工交互登录: 打开聊天页后由用户在浏览器窗口内自行完成登录.
 
@@ -573,7 +586,9 @@ def manual_login(
         save_state(page.context, storage_path)
         return True
 
-    _log(f"[manual] 请在浏览器窗口内完成登录(如短信验证码), 最多等待 {timeout / 60:.0f} 分钟")
+    _log(
+        f"[manual] 请在浏览器窗口内完成登录(如短信验证码), 最多等待 {timeout / 60:.0f} 分钟"
+    )
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if is_logged_in(page):
@@ -652,7 +667,9 @@ def main() -> None:
                 browser.close()
         return
 
-    _log("[cli] 未指定登录方式, 请使用 --password(账号密码登录) 或 --manual(有头人工登录)")
+    _log(
+        "[cli] 未指定登录方式, 请使用 --password(账号密码登录) 或 --manual(有头人工登录)"
+    )
     sys.exit(2)
 
 

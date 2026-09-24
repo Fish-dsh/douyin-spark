@@ -218,7 +218,12 @@ class TestSendSticker(unittest.TestCase):
         # First call: find emoji button, next 6: panel visible check
         self.page.evaluate.side_effect = [
             {"x": 100, "y": 200},  # emoji button
-            False, False, False, False, False, False  # panel visible check x6
+            False,
+            False,
+            False,
+            False,
+            False,
+            False,  # panel visible check x6
         ]
 
         sent, method = send_sticker(self.page, "续火花")
@@ -229,7 +234,12 @@ class TestSendSticker(unittest.TestCase):
     def test_panel_content_not_loaded(self):
         self.page.evaluate.side_effect = [
             {"x": 100, "y": 200},  # emoji button
-            True, True, True, True, True, True,  # panel visible x6
+            True,
+            True,
+            True,
+            True,
+            True,
+            True,  # panel visible x6
         ]
         self.page.wait_for_selector.side_effect = Exception("timeout")
 
@@ -245,11 +255,15 @@ class TestSendSticker(unittest.TestCase):
         # 3. wait_for_selector (not evaluate)
         # 4. evaluate(JS_FIND_STICKER, name) -> {"error": "sticker_not_found"}
         # Then loop 6 times: evaluate(_JS_LAST_MSG) + evaluate(JS_PANEL_CLOSED)
-        self.page.evaluate.side_effect = [
-            {"x": 100, "y": 200},  # emoji button
-            True,  # panel visible (breaks after 1)
-            {"error": "sticker_not_found"},  # find sticker
-        ] + [""] * 6 + [False] * 6  # last_msg x6, panel_closed x6
+        self.page.evaluate.side_effect = (
+            [
+                {"x": 100, "y": 200},  # emoji button
+                True,  # panel visible (breaks after 1)
+                {"error": "sticker_not_found"},  # find sticker
+            ]
+            + [""] * 6
+            + [False] * 6
+        )  # last_msg x6, panel_closed x6
 
         sent, method = send_sticker(self.page, "续火花")
 

@@ -53,6 +53,7 @@ def process_friend(page, account: dict, name: str, dry_run: bool) -> tuple[str, 
         if not wait_chat_ui(page):
             log("[warn] 聊天区域未完全就绪, 继续尝试")
         from login import is_logged_in
+
         if not is_logged_in(page):
             log("[登录] 会话已失效, 终止后续好友")
             return "logged_out", False
@@ -60,6 +61,7 @@ def process_friend(page, account: dict, name: str, dry_run: bool) -> tuple[str, 
     except Exception as exc:
         log(f"[错误] 打开聊天页失败: {exc}")
         from .debug import dump_page
+
         dump_page(page)
         return "fail", False
 
@@ -117,8 +119,7 @@ def has_login_state(account: dict) -> bool:
         cookies = data.get("cookies", []) or []
         now = time.time()
         return any(
-            c.get("expires", 0) > now
-            and "douyin.com" in str(c.get("domain", ""))
+            c.get("expires", 0) > now and "douyin.com" in str(c.get("domain", ""))
             for c in cookies
         )
     except Exception:
@@ -126,8 +127,15 @@ def has_login_state(account: dict) -> bool:
 
 
 def process_account(
-    p, account: dict, cfg: dict, now, start: str, end: str,
-    force: bool, dry_run: bool, verify_send: bool,
+    p,
+    account: dict,
+    cfg: dict,
+    now,
+    start: str,
+    end: str,
+    force: bool,
+    dry_run: bool,
+    verify_send: bool,
 ) -> int:
     """处理单个账号的全流程(发现→发送); 返回退出码。"""
     name = account["name"]
@@ -153,7 +161,9 @@ def process_account(
                 return 0
 
             if not force and not in_window(now, start, end):
-                log(f"【窗口外】发现 {len(pending)} 个好友待续, 但当前不在发送窗口({start}-{end}), 跳过发送")
+                log(
+                    f"【窗口外】发现 {len(pending)} 个好友待续, 但当前不在发送窗口({start}-{end}), 跳过发送"
+                )
                 for fname in pending:
                     log(f"  - {fname}")
                 close_session(browser, context)
@@ -170,6 +180,7 @@ def process_account(
         except Exception as exc:
             log(f"发现阶段异常: {exc}")
             from .debug import dump_page
+
             dump_page(page)
             close_session(browser, context)
             return 1
@@ -182,7 +193,9 @@ def process_account(
             if not pending:
                 log("[verify-send] 无待续好友, 发送链路验证通过(无可验证对象)")
                 return 0
-            log(f"[verify-send] 对 {len(pending)} 个待续好友逐一真实发送验证 (账号 {name}): {', '.join(pending)}")
+            log(
+                f"[verify-send] 对 {len(pending)} 个待续好友逐一真实发送验证 (账号 {name}): {', '.join(pending)}"
+            )
             all_sent = True
             for fname in pending:
                 fb = fctx = fpage = None
@@ -207,7 +220,9 @@ def process_account(
                     log(f"[verify-send] 『{fname}』发送成功并确认")
                 else:
                     all_sent = False
-                    log(f"[verify-send] 『{fname}』发送未确认成功 (status={status}), 门禁失败")
+                    log(
+                        f"[verify-send] 『{fname}』发送未确认成功 (status={status}), 门禁失败"
+                    )
             if all_sent:
                 log("[verify-send] 全部待续好友发送成功并确认, 门禁通过")
                 return 0
@@ -228,7 +243,9 @@ def process_account(
             while True:
                 fb = fctx = fpage = None
                 try:
-                    fb, fctx, fpage = open_session(p2, cfg, account, browser=shared_browser)
+                    fb, fctx, fpage = open_session(
+                        p2, cfg, account, browser=shared_browser
+                    )
                     if reuse and shared_browser is None:
                         shared_browser = fb
                     status, sent = process_friend(fpage, account, fname, dry_run)
@@ -238,7 +255,9 @@ def process_account(
                     raise
                 except Exception as exc:
                     log(f"【{fname}】处理异常: {exc}")
-                    is_critical = isinstance(exc, _HEALABLE_ERRORS) or "Target closed" in str(exc)
+                    is_critical = isinstance(
+                        exc, _HEALABLE_ERRORS
+                    ) or "Target closed" in str(exc)
                     if is_critical and not retried:
                         log(f"【{fname}】瞬时故障, 先重启浏览器重试(不启动 AI)")
                         if reuse:
@@ -250,9 +269,17 @@ def process_account(
                     shot = ""
                     if fpage is not None:
                         from .debug import dump_page
+
                         shot = dump_page(fpage)
-                    if is_critical and not ai_healed and self_heal(
-                        "process_friend", str(exc), f"friend={fname}", screenshot_path=shot
+                    if (
+                        is_critical
+                        and not ai_healed
+                        and self_heal(
+                            "process_friend",
+                            str(exc),
+                            f"friend={fname}",
+                            screenshot_path=shot,
+                        )
                     ):
                         log(f"【{fname}】AI 修复完成, 重启浏览器重试")
                         if reuse:
@@ -298,7 +325,9 @@ def process_account(
         # ---- 阶段3: 失败补扫 ----
         retry_ok = retry_fail = 0
         if failed_names and not dry_run:
-            log(f"[补扫] 首轮失败 {len(failed_names)} 个({', '.join(failed_names)}), 换新会话重试")
+            log(
+                f"[补扫] 首轮失败 {len(failed_names)} 个({', '.join(failed_names)}), 换新会话重试"
+            )
             for fname in failed_names:
                 if fname in load_state(account).get("sent", []):
                     log(f"【{fname}】已在 state.json, 补扫跳过")
@@ -336,9 +365,7 @@ def process_account(
             close_session(shared_browser, None)
             memory_report("session-closed")
 
-        log(
-            f"==== 账号 {name} 完成: 发送 {ok_count} 个 / 失败 {fail_count} 个 ===="
-        )
+        log(f"==== 账号 {name} 完成: 发送 {ok_count} 个 / 失败 {fail_count} 个 ====")
     return 0
 
 
@@ -346,9 +373,17 @@ def run() -> None:
     parser = argparse.ArgumentParser(description="抖音网页版自动续火花(多账号)")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true", help="演练定位链路, 不真正发送")
-    mode.add_argument("--verify-send", action="store_true", help="发送链路门禁: 窗口内对全部待续好友逐一真实发送并确认(自愈验证用)")
-    parser.add_argument("--no-jitter", action="store_true", help="跳过随机抖动(自动化验证用)")
-    parser.add_argument("--force", action="store_true", help="忽略发送窗口与今日幂等限制")
+    mode.add_argument(
+        "--verify-send",
+        action="store_true",
+        help="发送链路门禁: 窗口内对全部待续好友逐一真实发送并确认(自愈验证用)",
+    )
+    parser.add_argument(
+        "--no-jitter", action="store_true", help="跳过随机抖动(自动化验证用)"
+    )
+    parser.add_argument(
+        "--force", action="store_true", help="忽略发送窗口与今日幂等限制"
+    )
     args = parser.parse_args()
 
     cfg = load_config()
@@ -380,17 +415,32 @@ def run() -> None:
             log(f"[jitter] 随机延迟 {jitter_sec // 60}分{jitter_sec % 60}秒")
             time.sleep(jitter_sec)
         else:
-            log(f"[jitter] 随机提前 {-jitter_sec // 60}分{-jitter_sec % 60}秒(窗口内仍允许发送)")
+            log(
+                f"[jitter] 随机提前 {-jitter_sec // 60}分{-jitter_sec % 60}秒(窗口内仍允许发送)"
+            )
 
     # 逐账号处理
     for idx, account in enumerate(accounts):
-        if account.get("password") or account.get("account") or has_login_state(account):
+        if (
+            account.get("password")
+            or account.get("account")
+            or has_login_state(account)
+        ):
             rc = process_account(
-                None, account, cfg, now, start, end,
-                args.force, args.dry_run, args.verify_send,
+                None,
+                account,
+                cfg,
+                now,
+                start,
+                end,
+                args.force,
+                args.dry_run,
+                args.verify_send,
             )
             # verify-send 为一次性门禁: 只对第一个账号执行后即退出
             if args.verify_send or rc != 0:
                 sys.exit(rc)
         else:
-            log(f"【账号 {account.get('name', idx)} 未配置 account/password 且无登录态, 跳过】")
+            log(
+                f"【账号 {account.get('name', idx)} 未配置 account/password 且无登录态, 跳过】"
+            )

@@ -67,10 +67,12 @@ class TestBlockResources(unittest.TestCase):
 class TestMemoryReport(unittest.TestCase):
     @patch("builtins.open")
     def test_reports_memory(self, mock_open):
-        mock_open.return_value.__enter__.return_value = iter([
-            "MemTotal: 15747000 kB\n",
-            "MemAvailable: 13509000 kB\n",
-        ])
+        mock_open.return_value.__enter__.return_value = iter(
+            [
+                "MemTotal: 15747000 kB\n",
+                "MemAvailable: 13509000 kB\n",
+            ]
+        )
 
         with patch("src.session.log") as mock_log:
             memory_report("test-tag")
@@ -166,20 +168,29 @@ class TestEnsureLogin(unittest.TestCase):
 
         _ensure_login(browser, page, cfg, account)
 
-        mock_auto_login.assert_called_once_with(browser, page, "13800138000", "secret", unittest.mock.ANY)
+        mock_auto_login.assert_called_once_with(
+            browser, page, "13800138000", "secret", unittest.mock.ANY
+        )
 
     @patch("src.session.auto_login")
     def test_auto_login_with_storage_path(self, mock_auto_login):
         browser = MagicMock()
         page = MagicMock()
         cfg = {"auto_login": True}
-        account = {"name": "13800000002", "account": "13800000002", "password": "<REDACTED_PASSWORD>",
-                   "storage_file": "storage_13800000002.json", "state_file": "state_13800000002.json"}
+        account = {
+            "name": "13800000002",
+            "account": "13800000002",
+            "password": "<REDACTED_PASSWORD>",
+            "storage_file": "storage_13800000002.json",
+            "state_file": "state_13800000002.json",
+        }
         mock_auto_login.return_value = True
 
         _ensure_login(browser, page, cfg, account)
 
-        mock_auto_login.assert_called_once_with(browser, page, "13800000002", "<REDACTED_PASSWORD>", unittest.mock.ANY)
+        mock_auto_login.assert_called_once_with(
+            browser, page, "13800000002", "<REDACTED_PASSWORD>", unittest.mock.ANY
+        )
         call_arg = str(mock_auto_login.call_args[0][4])
         self.assertIn("storage_13800000002", call_arg)
 
@@ -212,7 +223,9 @@ class TestEnsureLogin(unittest.TestCase):
         mock_dump.return_value = ""
 
         # 写一个伪造的 .env 临时文件, 验证它真的不会被读
-        with patch("src.config.load_env", return_value=("envacc", "envpwd")) as mock_load_env:
+        with patch(
+            "src.config.load_env", return_value=("envacc", "envpwd")
+        ) as mock_load_env:
             with self.assertRaises(SystemExit) as cm:
                 _ensure_login(browser, page, cfg, account)
             self.assertEqual(cm.exception.code, 2)
@@ -257,9 +270,11 @@ class TestLaunchBrowser(unittest.TestCase):
 
     def test_cfg_headed_with_display(self):
         import os
+
         p = MagicMock()
-        with patch("src.session.memory_report"), patch.dict(
-            "src.session.os.environ", {"DISPLAY": ":0"}, clear=True
+        with (
+            patch("src.session.memory_report"),
+            patch.dict("src.session.os.environ", {"DISPLAY": ":0"}, clear=True),
         ):
             launch_browser(p, {"headless": False, "display": ":99"})
             self.assertEqual(os.environ["DISPLAY"], ":99")
@@ -293,9 +308,11 @@ class TestLaunchBrowser(unittest.TestCase):
 
     def test_headed_without_display_keeps_env(self):
         import os
+
         p = MagicMock()
-        with patch("src.session.memory_report"), patch.dict(
-            "src.session.os.environ", {"DISPLAY": ":0"}, clear=True
+        with (
+            patch("src.session.memory_report"),
+            patch.dict("src.session.os.environ", {"DISPLAY": ":0"}, clear=True),
         ):
             launch_browser(p, {"headless": False})
             self.assertEqual(os.environ["DISPLAY"], ":0")
