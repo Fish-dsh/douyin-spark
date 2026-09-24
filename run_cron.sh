@@ -4,6 +4,9 @@ cd /opt/douyin-spark 2>>/tmp/run_cron.err || {
     exit 1
 }
 mkdir -p runtime
+# cron 默认 PATH 只有 /usr/bin:/bin, 找不到 /usr/local/bin 下的 pi 与 node(v22):
+# 自愈 AI 通过 _PI_CMD="pi" 调用, PATH 缺失会直接 FileNotFoundError。
+export PATH="/usr/local/bin:$PATH"
 # 有头 chromium 跑在 Xvfb 虚拟显示上(规避抖音 headless 拦截, 2026-09-24)
 # Xvfb 由 xvfb.service 常驻 :99; 可用 SPARK_DISPLAY 覆盖
 export DISPLAY="${SPARK_DISPLAY:-:99}"

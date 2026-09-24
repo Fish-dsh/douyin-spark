@@ -1,4 +1,4 @@
-"""自愈模块: 关键步骤异常时调用 pi(轻量 agent) + opencode zen 免费模型修复代码.
+"""自愈模块: 关键步骤异常时调用 pi(轻量 agent) + deepseek 模型修复代码.
 
 替换原 opencode maintainer 方案(opencode 过重)。pi 以无头模式在项目目录内修复:
 
@@ -32,19 +32,32 @@ _COOLDOWN_FILE = _PROJECT_DIR / "runtime" / ".heal_cooldown"
 _BACKUP_DIR = _PROJECT_DIR / "runtime" / "heal_backups"
 _PROMPT_FILE = _PROJECT_DIR / ".pi" / "maintainer.md"
 
-# 视觉诊断: 用 mimo(多模态) 判断截图里页面结构/选择器失效根因
-_VISION_API_URL = "https://opencode.ai/zen/v1/chat/completions"
-_VISION_API_KEY = "public"
-_VISION_MODEL = "mimo-v2.5-free"
+# 视觉诊断: 用多模态模型判断截图里页面结构/选择器失效根因。
+# 注: 原先走 OpenCode Zen 免费模型(mimo-v2.5-free + "public" key), 但 2026-09 起 Zen 免费层
+# 只允许 OpenCode 本体调用 → 一律 403 FreeTierError, 故改用 deepseek(支持图像输入)。
+_VISION_PROVIDER = "deepseek"
+_VISION_API_URL = "https://api.deepseek.com/chat/completions"
+_VISION_MODEL = "deepseek-flash"
+_PI_AUTH_FILE = Path.home() / ".pi" / "agent" / "auth.json"
 
 
-def _zen_headers() -> dict:
-    """opencode UA 头: zen 免费模型按 User-Agent 放行, 否则 429 FreeUsageLimitError。"""
+def _api_key(provider: str) -> str:
+    """取 provider 的 API key: 环境变量优先, 其次 pi 的 auth.json(凭据不入仓库)。"""
+    env_key = os.environ.get(f"{provider.upper()}_API_KEY", "").strip()
+    if env_key:
+        return env_key
+    try:
+        data = json.loads(_PI_AUTH_FILE.read_text(encoding="utf-8"))
+        return str((data.get(provider) or {}).get("key") or "").strip()
+    except Exception:
+        return ""
+
+
+def _vision_headers() -> dict:
+    """视觉诊断请求头; key 缺失时由调用方提前跳过。"""
     return {
         "Content-Type": "application/json",
-        "Authorization": f"Bearer {_VISION_API_KEY}",
-        "User-Agent": "opencode/1.15.5",
-        "x-opencode-client": "opencode/1.15.5",
+        "Authorization": f"Bearer {_api_key(_VISION_PROVIDER)}",
     }
 
 
@@ -52,8 +65,11 @@ _VISION_TIMEOUT_SEC = 90
 _VISION_MAX_IMAGE_BYTES = 6 * 1024 * 1024
 
 _PI_CMD = "pi"
-_PI_PROVIDER = "opencode-fix"
-_PI_MODEL = "big-pickle"
+# provider/model: 原先用 opencode-fix/big-pickle(pi-opencode-native 插件 + Zen 免费层),
+# 2026-09 起 Zen 免费层 403 且板子(cron 用户 orangepi)并未装该插件 → 改用 pi 内置 deepseek。
+# 前置条件: 各机 ~/.pi/agent/auth.json 内有 deepseek 的 api_key(或 DEEPSEEK_API_KEY 环境变量)。
+_PI_PROVIDER = "deepseek"
+_PI_MODEL = "deepseek-flash"
 _PI_THINKING = "high"
 _PI_TOOLS = "read,write,edit,bash,grep,find,ls"
 _PI_TIMEOUT_SEC = 600
@@ -166,8 +182,14 @@ _VISION_PROMPT = (
 
 
 def _vision_diagnose(screenshot_path: str) -> str:
-    """调用 mimo 多模态模型分析截图, 返回文本诊断; 失败/超时返回空串(降级)。"""
+    """调用多模态模型分析截图, 返回文本诊断; 失败/超时/无 key 返回空串(降级)。"""
     if not screenshot_path:
+        return ""
+    if not _api_key(_VISION_PROVIDER):
+        log(
+            f"[heal] 视觉诊断: 未找到 {_VISION_PROVIDER} 的 API key"
+            f" (环境变量 {_VISION_PROVIDER.upper()}_API_KEY 或 {_PI_AUTH_FILE}), 跳过"
+        )
         return ""
     path = Path(screenshot_path)
     if not path.is_file():
@@ -202,7 +224,7 @@ def _vision_diagnose(screenshot_path: str) -> str:
     req = urllib.request.Request(
         _VISION_API_URL,
         data=json.dumps(payload).encode("utf-8"),
-        headers=_zen_headers(),
+        headers=_vision_headers(),
         method="POST",
     )
     try:
@@ -216,9 +238,9 @@ def _vision_diagnose(screenshot_path: str) -> str:
         content = msg.get("content") or ""
         text = content.strip()
         if not text:
-            text = (msg.get("reasoning") or "").strip()
+            text = (msg.get("reasoning") or msg.get("reasoning_content") or "").strip()
         if not text:
-            log("[heal] 视觉诊断: mimo 返回空内容, 跳过")
+            log("[heal] 视觉诊断: 模型返回空内容, 跳过")
             return ""
         if len(text) > 2000:
             text = text[:2000] + "\n...(诊断截断)"
