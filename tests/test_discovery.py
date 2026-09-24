@@ -5,6 +5,7 @@ from __future__ import annotations
 import unittest
 from unittest.mock import MagicMock, patch
 
+import spark_status
 from spark_status import SparkDiscoveryError
 from src.discovery import HealRetryFailed, discover_pending_friends
 
@@ -212,6 +213,52 @@ class TestDiscoverPendingFriends(unittest.TestCase):
         )
 
         self.assertEqual(pending, ["需续好友"])
+
+
+class TestDiscoveryWarnOnce(unittest.TestCase):
+    """会话19 遗留①: 「无火花标记」告警只在整轮发现结束后判定一次。
+
+    _run_discover 每个滚动 pass 都会调用; 中间 pass 火花图标尚未渲染时不应告警。
+    """
+
+    def _run(self, page, discover_items):
+        with (
+            patch("spark_status._wait_for_streaks"),
+            patch(
+                "spark_status._run_discover", return_value=discover_items
+            ) as mock_run,
+            patch("spark_status.log") as mock_log,
+        ):
+            result = spark_status.discover_friends_with_spark(page)
+        warns = [
+            call for call in mock_log.call_args_list if "无任何火花标记" in str(call)
+        ]
+        return result, warns, mock_run
+
+    def test_warn_emitted_once_for_whole_discovery(self):
+        page = MagicMock()
+        page.evaluate.return_value = 1  # 列表始终可滚动 → 跑多个 pass
+
+        result, warns, mock_run = self._run(page, [])
+
+        self.assertEqual(result, [])
+        self.assertGreater(mock_run.call_count, 1, "应经过多个扫描 pass")
+        self.assertEqual(len(warns), 1)
+
+    def test_no_warn_when_friends_found(self):
+        page = MagicMock()
+        page.evaluate.return_value = 0
+        item = {
+            "name": "甲",
+            "hasStreak": True,
+            "iconSrc": "gray_x.png",
+            "method": "class",
+        }
+
+        result, warns, _ = self._run(page, [item])
+
+        self.assertEqual(len(result), 1)
+        self.assertEqual(warns, [])
 
 
 class TestHealRetryFailed(unittest.TestCase):
