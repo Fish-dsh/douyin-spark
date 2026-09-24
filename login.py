@@ -557,10 +557,40 @@ def auto_login(
     return False
 
 
+def manual_login(
+    page: Page, storage_path: str | Path | None = None, timeout: float = 900.0,
+) -> bool:
+    """人工交互登录: 打开聊天页后由用户在浏览器窗口内自行完成登录.
+
+    用于密码提交被反爬拦截、只能走短信验证码等人工步骤的账号。
+    轮询 is_logged_in(), 检测到已登录即保存登录态到 storage_path。
+    超时返回 False。
+    """
+    _open_chat(page)
+    page.wait_for_timeout(2000)
+    if is_logged_in(page):
+        _log("[manual] 已有有效登录态, 无需登录")
+        save_state(page.context, storage_path)
+        return True
+
+    _log(f"[manual] 请在浏览器窗口内完成登录(如短信验证码), 最多等待 {timeout / 60:.0f} 分钟")
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if is_logged_in(page):
+            _dismiss_save_login_prompt(page)
+            save_state(page.context, storage_path)
+            _log("[manual] 登录成功, 登录态已保存")
+            return True
+        page.wait_for_timeout(3000)
+    _log("[manual] 等待登录超时")
+    return False
+
+
 def main() -> None:
     """CLI 入口.
 
     python login.py --password [--storage file]  用 .env 中的账号密码登录(自动重登入口)
+    python login.py --manual [--storage file]    有头浏览器人工登录(短信验证码等), 成功后存登录态
     """
     args = sys.argv[1:]
     storage_path = None
@@ -571,6 +601,29 @@ def main() -> None:
             args = [a for i, a in enumerate(args) if i not in (idx, idx + 1)]
 
     headless = "--headless" in args
+
+    if "--manual" in args:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(
+                headless=False,
+                args=[
+                    "--lang=zh-CN",
+                    "--disable-blink-features=AutomationControlled",
+                    "--no-sandbox",
+                    "--disable-dev-shm-usage",
+                    # WSLg 下不加此参数窗口进程存活但界面渲染空白(任务栏有图标无窗口)
+                    "--disable-gpu",
+                ],
+            )
+            context = restore_state(browser, storage_path)
+            page = context.new_page()
+            try:
+                if not manual_login(page, storage_path):
+                    sys.exit(1)
+            finally:
+                context.close()
+                browser.close()
+        return
 
     if "--password" in args:
         account, password = load_env()
@@ -599,7 +652,7 @@ def main() -> None:
                 browser.close()
         return
 
-    _log("[cli] 未指定登录方式, 请使用 --password(账号密码登录)")
+    _log("[cli] 未指定登录方式, 请使用 --password(账号密码登录) 或 --manual(有头人工登录)")
     sys.exit(2)
 
 

@@ -196,6 +196,43 @@ class TestEnsureLogin(unittest.TestCase):
             _ensure_login(browser, page, cfg, account)
         self.assertEqual(cm.exception.code, 2)
 
+    @patch("src.session.auto_login")
+    @patch("src.debug.dump_page")
+    def test_no_credentials_skips_dotenv_fallback(self, mock_dump, mock_auto_login):
+        """account dict 缺凭据时, 严禁从 .env 兜底(2026-09-24 修复)。
+
+        即使 .env 里存在 DOUYIN_ACCOUNT/DOUYIN_PASSWORD, 也必须直接 sys.exit(2)
+        —— 避免「.env 凭据写入另一账号的 storage 文件」事故。
+        """
+        browser = MagicMock()
+        page = MagicMock()
+        cfg = {"auto_login": True}
+        account = {"name": "main"}  # 无 account/password
+        mock_dump.return_value = ""
+
+        # 写一个伪造的 .env 临时文件, 验证它真的不会被读
+        with patch("src.config.load_env", return_value=("envacc", "envpwd")) as mock_load_env:
+            with self.assertRaises(SystemExit) as cm:
+                _ensure_login(browser, page, cfg, account)
+            self.assertEqual(cm.exception.code, 2)
+            mock_load_env.assert_not_called()  # ← 关键: 不读 .env
+            mock_auto_login.assert_not_called()  # ← 关键: 不登录
+
+    @patch("src.session.auto_login")
+    @patch("src.debug.dump_page")
+    def test_partial_credentials_still_exits(self, mock_dump, mock_auto_login):
+        """仅 account 或仅 password 都不算完整凭据, 必须 fail loudly。"""
+        browser = MagicMock()
+        page = MagicMock()
+        cfg = {"auto_login": True}
+        mock_dump.return_value = ""
+
+        for partial in ({"name": "a", "account": "x"}, {"name": "a", "password": "y"}):
+            with self.assertRaises(SystemExit) as cm:
+                _ensure_login(browser, page, cfg, partial)
+            self.assertEqual(cm.exception.code, 2)
+        mock_auto_login.assert_not_called()
+
 
 class TestLaunchArgs(unittest.TestCase):
     def test_launch_args_contains_key_flags(self):
