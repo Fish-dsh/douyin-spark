@@ -266,12 +266,9 @@ def _run_discover(page) -> list[dict]:
     if methods_used:
         log(f"[spark] 检测策略: {', '.join(methods_used)}")
 
-    if methods_used and not seen:
-        log(
-            "[spark][warn] 检测到会话列表但无任何火花标记(hasStreak/isPinned 全 False), "
-            "疑似选择器退化或确无火花, 请人工留意"
-        )
-
+    # 注意: 不要在此处告警「无火花标记」。本函数每个滚动 pass 都会被调用, 中间 pass
+    # 火花图标尚未渲染时会误报(会话19 遗留①)。改由调用方在汇总后判定, 见
+    # discover_friends_with_spark。
     return list(seen.values())
 
 
@@ -328,6 +325,14 @@ def discover_friends_with_spark(page) -> list[dict]:
         log(
             f"[spark] 发现: {item['name']} {item.get('streakNum', 0)}天 "
             f"status={status} pinned={is_pinned} icon={icon} method={item.get('method', '?')}"
+        )
+
+    # 只有「滚完所有 pass 仍未发现任何火花好友」才算异常信号; 单个 pass 无火花是正常的
+    # (图标懒加载)。会话列表完全不存在时 _run_discover 已抛 SparkDiscoveryError。
+    if not result:
+        log(
+            "[spark][warn] 检测到会话列表但无任何火花标记(hasStreak/isPinned 全 False), "
+            "疑似选择器退化或确无火花, 请人工留意"
         )
 
     log(f"[spark] 共发现 {len(result)} 个有火花的好友")
