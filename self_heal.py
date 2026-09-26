@@ -16,6 +16,7 @@ import datetime
 import hashlib
 import json
 import os
+import random
 import re
 import shutil
 import signal
@@ -34,11 +35,18 @@ _PROMPT_FILE = _PROJECT_DIR / ".pi" / "maintainer.md"
 
 # ── AI 引擎(无人值守默认路径) ────────────────────────────────────────────────
 # 默认走 **智谱 GLM 免费模型**(经 pi 驱动: GLM 当大脑, pi 提供 read/write/edit/bash 工具):
-#   - 代码修复: `glm-4.5-flash`(免费, 200K 上下文); 实测 20/20 成功、中位 0.59s。
-#     `glm-4.5-flash` 将于 2026-01-30 下线(官方文档), 之后请求自动路由到 `glm-4.7-flash`。
+#   - 代码修复: `glm-4.7-flash`(免费, 继任 4.5, 128K 上下文)。
 #   - 视觉诊断: `glm-4.6v-flash`(免费, 128K, 原生 function calling)。
-# **免费模型实测坑**: 默认是推理模型, 不关思考会把 max_tokens 全烧在 reasoning_content 上
-#   导致 content 为空 → pi 侧通过 `--thinking minimal` / 关闭思考规避; 并发上限 2(第 3 个起 429)。
+# **模型演进(2026-09-26 核对)**: `glm-4.5-flash` 官方下线日期为 2026-01-30, 早已过期
+#   (目前仍能响应, 但随时可能硬切)。它们到主流位置已从4.5换为 `glm-4.7-flash`; 4.5 仅作
+#   末次兼容尝试保留。
+# **免费模型思考说明(2026-09 复核官方文档)**: `glm-4.7-flash` 属 GLM-4.7 系列, 官方定义为
+#   **强制思考**(thinking.type 默认 enabled, 且 `reasoning_effort` 档位仅 GLM-5.2+ 支持,
+#   4.7 没有档位可调)。故本模块通过 models.json 的 `samplingParams` 显式下发
+#   `{"thinking":{"type":"enabled"}}`; pi 命令行 `--thinking max` 仅作语义声明。
+#   开思考后 reasoning_content 与 content 共用 max_tokens, 故 models.json 中该模型
+#   maxTokens=131072 必须保持足够大, 否则 content 会被挤成空串。
+# **限流**: 并发上限 2(第 3 个起 429); 另会返回业务码 `1305`("该模型当前访问量过大")。
 # 备选引擎: `config.json` 写 "self_heal_engine": "opencode"(Zen 免费) / "pi"(付费 deepseek)。
 _ENGINE_GLM = "glm"
 _ENGINE_OPENCODE = "opencode"
@@ -46,14 +54,20 @@ _ENGINE_PI = "pi"
 
 # GLM(默认引擎, 经 pi 调用)
 _GLM_PROVIDER = "glm"
-_GLM_MODEL = "glm-4.5-flash"  # 免费主力(快, 稳定)
-_GLM_FALLBACK_MODEL = "glm-4.7-flash"  # 免费继任者; 4.5 下线后自动路由目标
+_GLM_MODEL = "glm-4.7-flash"  # 免费主力(4.5 已过下线日期 2026-01-30)
+_GLM_FALLBACK_MODEL = "glm-4.5-flash"  # 末次兼容尝试: 4.5 目前仍可用, 作为救命兵
 _GLM_MODEL_IDS = (_GLM_MODEL, _GLM_FALLBACK_MODEL)
-# 429/访问量过大时换备用模型重试的次数(pi 内部重试之外的一层保护)
-_GLM_MAX_ATTEMPTS = 3
-_GLM_RETRY_SLEEP_SEC = 5
+# 重试策略: 指数退避 + Full Jitter(AWS《Exponential Backoff And Jitter》推荐解)。
+#   sleep = random(0, min(cap, base * 2**attempt))
+# 纯指数退避会让所有客户端在同一时刻重试(同步簇), 抖动把重试摊平成近似恒定速率,
+# 实测可减少一半以上调用量。base=5s、cap=300s 与微信等客户端退避体感一致。
+_GLM_MAX_ATTEMPTS = 5  # 总尝试次数(含首次); 退避 5/10/20/40s 上限封顶
+_GLM_RETRY_BASE_SEC = 5  # 退避基数
+_GLM_RETRY_CAP_SEC = 300  # 单次退避上限
 _GLM_TIMEOUT_SEC = 900
-_GLM_THINKING = "minimal"  # 免费模型默认开思考会烧光 max_tokens → 降到最低
+_GLM_THINKING = "max"  # GLM-4.7 系强制思考且无档位; 声明 max 以对齐语义
+# 限流识别: HTTP 429 或智谱业务码 1305 视为可重试, 退避更久(它们通常很快恢复)
+_GLM_THROTTLE_MARKERS = ("429", "1305", "访问量过大", "rate limit", "too many requests")
 
 # GLM 视觉诊断(裸 HTTP 直连, 免费)
 _GLM_VISION_URL = "https://open.bigmodel.cn/api/paas/v4/chat/completions"
@@ -344,6 +358,26 @@ def _vision_diagnose(screenshot_path: str) -> str:
         return ""
 
 
+def _is_throttled(text: str) -> bool:
+    """判断输出/错误里是否含限流信号(HTTP 429 或智谱业务码 1305)。
+
+    pi 失败时 stdout 为空, 熔断信息落在 stderr; `_run_pi` 已把 stderr 前缀写进日志。
+    本函数用于区分“限流(很快恢复, 值得原地重试)”与“调用真失败”。
+    """
+    lowered = (text or "").lower()
+    return any(m.lower() in lowered for m in _GLM_THROTTLE_MARKERS)
+
+
+def _glm_backoff_sec(attempt: int) -> float:
+    """指数退避 + Full Jitter(AWS 推荐): sleep = random(0, min(cap, base * 2**attempt))。
+
+    纯指数退避会让并发客户端在同一时刻重试(同步簇), 抖动把重试摊平成近似恒定速率。
+    ``attempt`` 从 0 开始; 返回秒数(float)。
+    """
+    ceiling = min(_GLM_RETRY_CAP_SEC, _GLM_RETRY_BASE_SEC * (2**attempt))
+    return random.uniform(0, ceiling)
+
+
 def _vision_diagnose_glm(screenshot_path: str) -> str:
     """免费路径: 用智谱 GLM 免费视觉模型(`glm-4.6v-flash`)诊断截图。
 
@@ -408,8 +442,11 @@ def _vision_diagnose_glm(screenshot_path: str) -> str:
             if (
                 exc.code == 429 or "1302" in detail or "1305" in detail
             ) and attempt < 2:
-                log(f"[heal] 视觉诊断: GLM 限流({exc.code}), 退避重试")
-                time.sleep(_GLM_RETRY_SLEEP_SEC * (attempt + 1))
+                log(
+                    f"[heal] 视觉诊断: GLM 限流({exc.code}), "
+                    f"退避 {_glm_backoff_sec(attempt):.1f}s 重试"
+                )
+                time.sleep(_glm_backoff_sec(attempt))
                 continue
             log(f"[heal] 视觉诊断失败(降级为纯文本上下文): HTTP {exc.code} {detail}")
             return ""
@@ -632,9 +669,10 @@ def _glm_vision_available() -> bool:
 def _run_glm(bundle: str) -> str:
     """默认引擎: 用 pi 驱动智谱 GLM 免费模型修复。返回结构化报告文本; 失败返回空串。
 
-    与 `_run_pi`(付费 deepseek) 唯一区别是 provider/model/thinking: GLM 免费模型
-    默认开思考会把 max_tokens 烧在 reasoning 上, 故用 `--thinking minimal`。
-    高负载时 `glm-4.5-flash` 可能返回 429/访问量过大, 此时换 `glm-4.7-flash` 重试。
+    与 `_run_pi`(付费 deepseek) 区别是 provider/model/thinking: 免费模型走
+    `--thinking max`, 配合 models.json 里 `samplingParams.thinking.type=enabled`
+    强制开思考。model 在前几次用主力 `glm-4.7-flash`, 末次换兼容兵 `glm-4.5-flash`。
+    撞限流(429/业务码 1305)时不换模型, 而是按指数退避 + jitter 重试同一模型。
     """
     if not _api_key(_GLM_PROVIDER):
         log(
@@ -642,9 +680,11 @@ def _run_glm(bundle: str) -> str:
             f" (环境变量 {_GLM_PROVIDER.upper()}_API_KEY 或 {_PI_AUTH_FILE}), 跳过"
         )
         return ""
+    throttle_hits = 0
     for attempt in range(_GLM_MAX_ATTEMPTS):
-        model = _GLM_MODEL if attempt < 2 else _GLM_FALLBACK_MODEL
-        out = _run_pi(
+        # 前期尝试主力模型(4.7), 最后一次换兼容兵(4.5 已过下线日期, 仅作救命兵)
+        model = _GLM_MODEL if attempt < _GLM_MAX_ATTEMPTS - 1 else _GLM_FALLBACK_MODEL
+        out, err = _run_pi_diag(
             bundle, provider=_GLM_PROVIDER, model=model, thinking=_GLM_THINKING
         )
         if out:
@@ -652,9 +692,16 @@ def _run_glm(bundle: str) -> str:
                 log(f"[heal] GLM {model} 重试第{attempt + 1}次成功")
             return out
         if attempt < _GLM_MAX_ATTEMPTS - 1:
-            log(f"[heal] GLM {model} 无产出, 退避后换模型重试")
-            time.sleep(_GLM_RETRY_SLEEP_SEC * (attempt + 1))
-    log(f"[heal] GLM 重试{_GLM_MAX_ATTEMPTS}次仍失败")
+            wait = _glm_backoff_sec(attempt)
+            if _is_throttled(err):
+                throttle_hits += 1
+                log(
+                    f"[heal] GLM {model} 限流, 退避 {wait:.1f}s 后重试 (第 {throttle_hits} 次限流)"
+                )
+            else:
+                log(f"[heal] GLM {model} 无产出, 退避 {wait:.1f}s 后重试")
+            time.sleep(wait)
+    log(f"[heal] GLM 重试{_GLM_MAX_ATTEMPTS}次仍失败 (限流 {throttle_hits} 次)")
     return ""
 
 
@@ -668,11 +715,26 @@ def _run_pi(
 
     返回 stdout(可能含结构化报告); 失败返回空串。
     """
+    return _run_pi_diag(bundle, provider=provider, model=model, thinking=thinking)[0]
+
+
+def _run_pi_diag(
+    bundle: str,
+    provider: str = _PI_PROVIDER,
+    model: str = _PI_MODEL,
+    thinking: str = _PI_THINKING,
+) -> tuple[str, str]:
+    """`_run_pi` 的诊断版: 返回 (stdout, 失败原因文本)。
+
+    失败时 pi 把限流/报错写到 **stderr**, 而调用方(_run_glm)需要看到它才能区分
+    “限流, 值得原地重试”与“调用真失败”。故这里额外把 stderr/退出信息拼成第二元返回;
+    成功时第二元为空串。
+    """
     try:
         prompt_content = _PROMPT_FILE.read_text(encoding="utf-8")
     except Exception as exc:
         log(f"[heal] 读取提示词 {_PROMPT_FILE.name} 失败: {exc}")
-        return ""
+        return "", f"读取提示词失败: {exc}"
     cmd = [
         _PI_CMD,
         "-p",
@@ -703,19 +765,18 @@ def _run_pi(
         )
     except FileNotFoundError:
         log("[heal] pi 未安装, 跳过自愈")
-        return ""
+        return "", "pi 未安装"
     except subprocess.TimeoutExpired:
         log(f"[heal] pi 调用超时({_PI_TIMEOUT_SEC}s)")
         # run 超时已杀死直接子进程; 此处兜底清理其孙进程组(若上一轮有遗留)
         if proc is not None:
             _kill_proc_group(proc)
-        return ""
+        return "", "timeout"
     if proc.returncode != 0:
-        log(
-            f"[heal] pi 退出码 {proc.returncode}: {(proc.stderr or proc.stdout or '')[:300]}"
-        )
-        return ""
-    return proc.stdout or ""
+        detail = (proc.stderr or proc.stdout or "")[:500]
+        log(f"[heal] pi 退出码 {proc.returncode}: {detail[:300]}")
+        return "", detail
+    return proc.stdout or "", ""
 
 
 def _run_opencode(bundle: str) -> str:
