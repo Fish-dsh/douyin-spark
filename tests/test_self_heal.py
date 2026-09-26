@@ -525,14 +525,41 @@ class TestSelfHealGate(unittest.TestCase):
 
 
 class TestEngineSelection(unittest.TestCase):
-    """引擎选择: 默认 opencode(Zen 免费, 官方 CLI); 显式 pi 才走付费 deepseek。"""
+    """引擎选择: 默认 glm(智谱免费, 经 pi 驱动); 显式 opencode(Zen 免费)/pi(付费 deepseek)。"""
 
-    def test_engine_defaults_to_opencode(self):
+    def test_engine_defaults_to_glm(self):
         with (
             tempfile.TemporaryDirectory() as tmpd,
             patch.object(self_heal, "_PROJECT_DIR", Path(tmpd)),
         ):
-            self.assertEqual(self_heal._engine(), self_heal._ENGINE_OPENCODE)
+            self.assertEqual(self_heal._engine(), self_heal._ENGINE_GLM)
+
+    def test_engine_opencode_by_config(self):
+        with tempfile.TemporaryDirectory() as tmpd:
+            proj = Path(tmpd)
+            (proj / "config.json").write_text(
+                '{"self_heal_engine": "opencode"}', encoding="utf-8"
+            )
+            with patch.object(self_heal, "_PROJECT_DIR", proj):
+                self.assertEqual(self_heal._engine(), self_heal._ENGINE_OPENCODE)
+
+    def test_engine_glm_by_config(self):
+        with tempfile.TemporaryDirectory() as tmpd:
+            proj = Path(tmpd)
+            (proj / "config.json").write_text(
+                '{"self_heal_engine": "glm"}', encoding="utf-8"
+            )
+            with patch.object(self_heal, "_PROJECT_DIR", proj):
+                self.assertEqual(self_heal._engine(), self_heal._ENGINE_GLM)
+
+    def test_engine_unknown_value_falls_back_to_glm(self):
+        with tempfile.TemporaryDirectory() as tmpd:
+            proj = Path(tmpd)
+            (proj / "config.json").write_text(
+                '{"self_heal_engine": "nonsense"}', encoding="utf-8"
+            )
+            with patch.object(self_heal, "_PROJECT_DIR", proj):
+                self.assertEqual(self_heal._engine(), self_heal._ENGINE_GLM)
 
     def test_engine_pi_by_config(self):
         with tempfile.TemporaryDirectory() as tmpd:
@@ -543,14 +570,63 @@ class TestEngineSelection(unittest.TestCase):
             with patch.object(self_heal, "_PROJECT_DIR", proj):
                 self.assertEqual(self_heal._engine(), self_heal._ENGINE_PI)
 
-    def test_run_agent_uses_opencode_by_default(self):
+    def test_run_agent_uses_glm_by_default(self):
         with (
+            patch.object(self_heal, "_run_glm", return_value="glm") as glm,
             patch.object(self_heal, "_run_opencode", return_value="oc") as oc,
             patch.object(self_heal, "_run_pi", return_value="pi") as pi,
         ):
-            self.assertEqual(self_heal._run_agent("bundle"), "oc")
-            oc.assert_called_once_with("bundle")
+            self.assertEqual(self_heal._run_agent("bundle"), "glm")
+            glm.assert_called_once_with("bundle")
+            oc.assert_not_called()
             pi.assert_not_called()
+
+    def test_vision_uses_glm_by_default(self):
+        with (
+            patch.object(self_heal, "_vision_diagnose_glm", return_value="d") as glm,
+            patch.object(self_heal, "_vision_diagnose_opencode") as oc,
+        ):
+            self.assertEqual(self_heal._vision_diagnose("/tmp/x.png"), "d")
+            glm.assert_called_once_with("/tmp/x.png")
+            oc.assert_not_called()
+
+    def test_glm_agent_passes_provider_model_thinking_to_pi(self):
+        """_run_glm 必须把 GLM 的 provider/model/thinking 传给 _run_pi。"""
+        with (
+            patch.object(self_heal, "_api_key", return_value="k"),
+            patch.object(self_heal, "_run_pi", return_value="ok") as pi,
+        ):
+            self.assertEqual(self_heal._run_glm("bundle"), "ok")
+        _args, kwargs = pi.call_args
+        self.assertEqual(kwargs["provider"], self_heal._GLM_PROVIDER)
+        self.assertEqual(kwargs["model"], self_heal._GLM_MODEL)
+        self.assertEqual(kwargs["thinking"], self_heal._GLM_THINKING)
+
+    def test_glm_agent_without_key_skips(self):
+        """无 key 时不调用任何引擎。"""
+        with (
+            patch.object(self_heal, "_api_key", return_value=""),
+            patch.object(self_heal, "_run_pi") as pi,
+        ):
+            self.assertEqual(self_heal._run_glm("bundle"), "")
+            pi.assert_not_called()
+
+    def test_glm_agent_falls_back_to_second_model(self):
+        """主力模型无产出时, 最后一次尝试必须换成备用模型。"""
+        seen = []
+
+        def fake_pi(bundle, provider, model, thinking):
+            seen.append(model)
+            return ""
+
+        with (
+            patch.object(self_heal, "_api_key", return_value="k"),
+            patch.object(self_heal, "_run_pi", side_effect=fake_pi),
+            patch.object(self_heal.time, "sleep"),
+        ):
+            self.assertEqual(self_heal._run_glm("bundle"), "")
+        self.assertEqual(len(seen), self_heal._GLM_MAX_ATTEMPTS)
+        self.assertEqual(seen[-1], self_heal._GLM_FALLBACK_MODEL)
 
     def test_run_agent_uses_pi_when_configured(self):
         with (
@@ -562,16 +638,15 @@ class TestEngineSelection(unittest.TestCase):
             pi.assert_called_once_with("bundle")
             oc.assert_not_called()
 
-    def test_vision_uses_opencode_by_default(self):
+    def test_vision_uses_opencode_when_configured(self):
         with (
+            patch.object(self_heal, "_engine", return_value=self_heal._ENGINE_OPENCODE),
             patch.object(
                 self_heal, "_vision_diagnose_opencode", return_value="d"
             ) as oc,
-            patch.object(self_heal, "_api_key") as api_key,
         ):
             self.assertEqual(self_heal._vision_diagnose("/tmp/x.png"), "d")
             oc.assert_called_once_with("/tmp/x.png")
-            api_key.assert_not_called()
 
     def test_run_opencode_missing_binary_skips_without_paid_fallback(self):
         """opencode 不可用时只跳过: 不能静默回落到付费 deepseek。"""

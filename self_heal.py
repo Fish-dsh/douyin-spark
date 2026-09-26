@@ -33,14 +33,32 @@ _BACKUP_DIR = _PROJECT_DIR / "runtime" / "heal_backups"
 _PROMPT_FILE = _PROJECT_DIR / ".pi" / "maintainer.md"
 
 # ── AI 引擎(无人值守默认路径) ────────────────────────────────────────────────
-# 默认走 **OpenCode 官方 CLI 的 Zen 免费模型**: `opencode run` 匿名调用, 0 成本、无需 key,
-# 可读写文件/执行命令(`--auto`), 与原先 pi+opencode-fix 插件的能力等价。
-# 2026-09-23 起 Zen 收回了第三方直连(pi 插件 / 裸 HTTP 一律
-# 403 FreeTierError: "OpenCode's free tier can only be used from within OpenCode"),
-# 但官方客户端本体仍能免费调用其私有派发端点 → 故改为 shell 出官方 CLI。
-# 付费备选: `config.json` 写 "self_heal_engine": "pi" 才改用 pi + deepseek(见 _PI_*)。
+# 默认走 **智谱 GLM 免费模型**(经 pi 驱动: GLM 当大脑, pi 提供 read/write/edit/bash 工具):
+#   - 代码修复: `glm-4.5-flash`(免费, 200K 上下文); 实测 20/20 成功、中位 0.59s。
+#     `glm-4.5-flash` 将于 2026-01-30 下线(官方文档), 之后请求自动路由到 `glm-4.7-flash`。
+#   - 视觉诊断: `glm-4.6v-flash`(免费, 128K, 原生 function calling)。
+# **免费模型实测坑**: 默认是推理模型, 不关思考会把 max_tokens 全烧在 reasoning_content 上
+#   导致 content 为空 → pi 侧通过 `--thinking minimal` / 关闭思考规避; 并发上限 2(第 3 个起 429)。
+# 备选引擎: `config.json` 写 "self_heal_engine": "opencode"(Zen 免费) / "pi"(付费 deepseek)。
+_ENGINE_GLM = "glm"
 _ENGINE_OPENCODE = "opencode"
 _ENGINE_PI = "pi"
+
+# GLM(默认引擎, 经 pi 调用)
+_GLM_PROVIDER = "glm"
+_GLM_MODEL = "glm-4.5-flash"  # 免费主力(快, 稳定)
+_GLM_FALLBACK_MODEL = "glm-4.7-flash"  # 免费继任者; 4.5 下线后自动路由目标
+_GLM_MODEL_IDS = (_GLM_MODEL, _GLM_FALLBACK_MODEL)
+# 429/访问量过大时换备用模型重试的次数(pi 内部重试之外的一层保护)
+_GLM_MAX_ATTEMPTS = 3
+_GLM_RETRY_SLEEP_SEC = 5
+_GLM_TIMEOUT_SEC = 900
+_GLM_THINKING = "minimal"  # 免费模型默认开思考会烧光 max_tokens → 降到最低
+
+# GLM 视觉诊断(裸 HTTP 直连, 免费)
+_GLM_VISION_URL = "https://open.bigmodel.cn/api/paas/v4/chat/completions"
+_GLM_VISION_MODEL = "glm-4.6v-flash"
+
 _OPENCODE_CMD = "opencode"
 _OPENCODE_MODEL = "opencode/big-pickle"  # Zen 免费模型(与原自愈同款)
 _OPENCODE_VISION_MODEL = "opencode/mimo-v2.6-flash-free"  # Zen 免费, 支持图像输入
@@ -53,9 +71,16 @@ _VISION_MODEL = "deepseek-flash"
 _PI_AUTH_FILE = Path.home() / ".pi" / "agent" / "auth.json"
 
 
+# provider 名 → 其常规环境变量名(未列出则按 `<PROVIDER>_API_KEY` 推导)
+_API_KEY_ENV = {
+    "glm": "ZHIPU_API_KEY",  # 智谱/GLM 的惯例变量名, 与 .pi/models.json 的 $ZHIPU_API_KEY 一致
+}
+
+
 def _api_key(provider: str) -> str:
     """取 provider 的 API key: 环境变量优先, 其次 pi 的 auth.json(凭据不入仓库)。"""
-    env_key = os.environ.get(f"{provider.upper()}_API_KEY", "").strip()
+    env_name = _API_KEY_ENV.get(provider, f"{provider.upper()}_API_KEY")
+    env_key = os.environ.get(env_name, "").strip()
     if env_key:
         return env_key
     try:
@@ -123,9 +148,11 @@ def _config() -> dict:
 
 
 def _engine(cfg: dict | None = None) -> str:
-    """AI 引擎: 默认 opencode(Zen 免费, 0 成本); 仅显式配置才用付费 pi/deepseek。"""
+    """AI 引擎: 默认 glm(智谱免费, 0 成本); 仅显式配置才用 opencode(Zen 免费)或 pi(deepseek 付费)。"""
     eng = str((cfg or _config()).get("self_heal_engine") or "").strip().lower()
-    return _ENGINE_PI if eng == _ENGINE_PI else _ENGINE_OPENCODE
+    if eng in (_ENGINE_PI, _ENGINE_OPENCODE):
+        return eng
+    return _ENGINE_GLM
 
 
 def _self_heal_enabled() -> bool:
@@ -133,7 +160,7 @@ def _self_heal_enabled() -> bool:
 
     - `SPARK_SELF_HEAL=1` / `=0` 强制开 / 关(便于人工排障);
     - `config.json` 的 `self_heal` 若显式给值, 以它为准;
-    - 都没配时: 引擎是 opencode(Zen 免费) → 启用; 是 pi(deepseek 付费) → 不启用。
+    - 都没配时: 引擎是 glm/opencode(均免费) → 启用; 是 pi(deepseek 付费) → 不启用。
     关闭时只把错误写进日志、等人工处理, 不产生任何 API 费用。
     """
     env = os.environ.get("SPARK_SELF_HEAL", "")
@@ -144,7 +171,7 @@ def _self_heal_enabled() -> bool:
     cfg = _config()
     if "self_heal" in cfg:
         return bool(cfg["self_heal"])
-    return _engine(cfg) == _ENGINE_OPENCODE
+    return _engine(cfg) != _ENGINE_PI
 
 
 def _error_signature(error_type: str, error_msg: str) -> str:
@@ -246,8 +273,11 @@ def _vision_diagnose(screenshot_path: str) -> str:
     """调用多模态模型分析截图, 返回文本诊断; 失败/超时/无 key 返回空串(降级)。"""
     if not screenshot_path:
         return ""
-    if _engine() == _ENGINE_OPENCODE:
+    eng = _engine()
+    if eng == _ENGINE_OPENCODE:
         return _vision_diagnose_opencode(screenshot_path)
+    if eng == _ENGINE_GLM:
+        return _vision_diagnose_glm(screenshot_path)
     if not _api_key(_VISION_PROVIDER):
         log(
             f"[heal] 视觉诊断: 未找到 {_VISION_PROVIDER} 的 API key"
@@ -312,6 +342,96 @@ def _vision_diagnose(screenshot_path: str) -> str:
     except Exception as exc:
         log(f"[heal] 视觉诊断失败(降级为纯文本上下文): {exc}")
         return ""
+
+
+def _vision_diagnose_glm(screenshot_path: str) -> str:
+    """免费路径: 用智谱 GLM 免费视觉模型(`glm-4.6v-flash`)诊断截图。
+
+    失败返回空串(降级为纯文本上下文)。遇限流(429/1302/1305)退避重试。
+    """
+    if not _api_key(_GLM_PROVIDER):
+        log(
+            f"[heal] 视觉诊断: 未找到 {_GLM_PROVIDER} 的 API key"
+            f" (环境变量 {_GLM_PROVIDER.upper()}_API_KEY 或 {_PI_AUTH_FILE}), 跳过"
+        )
+        return ""
+    path = Path(screenshot_path)
+    if not path.is_file():
+        log(f"[heal] 视觉诊断: 截图不存在 {screenshot_path}, 跳过")
+        return ""
+    try:
+        size = path.stat().st_size
+        if size > _VISION_MAX_IMAGE_BYTES:
+            log(f"[heal] 视觉诊断: 截图过大 {size} 字节, 跳过")
+            return ""
+        img_b64 = base64.b64encode(path.read_bytes()).decode("utf-8")
+    except Exception as exc:
+        log(f"[heal] 视觉诊断: 读取截图失败: {exc}")
+        return ""
+
+    payload = {
+        "model": _GLM_VISION_MODEL,
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": _VISION_PROMPT},
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": f"data:image/png;base64,{img_b64}"},
+                    },
+                ],
+            }
+        ],
+        "max_tokens": 1500,
+        "thinking": {"type": "disabled"},
+    }
+    for attempt in range(3):
+        req = urllib.request.Request(
+            _GLM_VISION_URL,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {_api_key(_GLM_PROVIDER)}",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=_VISION_TIMEOUT_SEC) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            detail = ""
+            try:
+                detail = exc.read().decode("utf-8")[:200]
+            except Exception:
+                pass
+            if (
+                exc.code == 429 or "1302" in detail or "1305" in detail
+            ) and attempt < 2:
+                log(f"[heal] 视觉诊断: GLM 限流({exc.code}), 退避重试")
+                time.sleep(_GLM_RETRY_SLEEP_SEC * (attempt + 1))
+                continue
+            log(f"[heal] 视觉诊断失败(降级为纯文本上下文): HTTP {exc.code} {detail}")
+            return ""
+        except Exception as exc:
+            log(f"[heal] 视觉诊断失败(降级为纯文本上下文): {exc}")
+            return ""
+        break
+    choices = body.get("choices") or []
+    if not choices:
+        log("[heal] 视觉诊断: 响应无 choices, 跳过")
+        return ""
+    msg = choices[0].get("message") or {}
+    text = (msg.get("content") or "").strip()
+    if not text:
+        text = (msg.get("reasoning") or msg.get("reasoning_content") or "").strip()
+    if not text:
+        log("[heal] 视觉诊断: 模型返回空内容, 跳过")
+        return ""
+    if len(text) > 2000:
+        text = text[:2000] + "\n...(诊断截断)"
+    log(f"[heal] 视觉诊断完成 ({len(text)} 字符)")
+    return text
 
 
 def _vision_diagnose_opencode(screenshot_path: str) -> str:
@@ -504,8 +624,50 @@ def _kill_proc_group(proc) -> None:
         pass
 
 
-def _run_pi(bundle: str) -> str:
-    """无头调用 pi 修复。返回 stdout(可能含结构化报告); 失败返回空串。"""
+def _glm_vision_available() -> bool:
+    """GLM 视觉诊断是否可用(有 key 且模型已配)。"""
+    return bool(_api_key(_GLM_PROVIDER))
+
+
+def _run_glm(bundle: str) -> str:
+    """默认引擎: 用 pi 驱动智谱 GLM 免费模型修复。返回结构化报告文本; 失败返回空串。
+
+    与 `_run_pi`(付费 deepseek) 唯一区别是 provider/model/thinking: GLM 免费模型
+    默认开思考会把 max_tokens 烧在 reasoning 上, 故用 `--thinking minimal`。
+    高负载时 `glm-4.5-flash` 可能返回 429/访问量过大, 此时换 `glm-4.7-flash` 重试。
+    """
+    if not _api_key(_GLM_PROVIDER):
+        log(
+            f"[heal] GLM: 未找到 {_GLM_PROVIDER} 的 API key"
+            f" (环境变量 {_GLM_PROVIDER.upper()}_API_KEY 或 {_PI_AUTH_FILE}), 跳过"
+        )
+        return ""
+    for attempt in range(_GLM_MAX_ATTEMPTS):
+        model = _GLM_MODEL if attempt < 2 else _GLM_FALLBACK_MODEL
+        out = _run_pi(
+            bundle, provider=_GLM_PROVIDER, model=model, thinking=_GLM_THINKING
+        )
+        if out:
+            if attempt:
+                log(f"[heal] GLM {model} 重试第{attempt + 1}次成功")
+            return out
+        if attempt < _GLM_MAX_ATTEMPTS - 1:
+            log(f"[heal] GLM {model} 无产出, 退避后换模型重试")
+            time.sleep(_GLM_RETRY_SLEEP_SEC * (attempt + 1))
+    log(f"[heal] GLM 重试{_GLM_MAX_ATTEMPTS}次仍失败")
+    return ""
+
+
+def _run_pi(
+    bundle: str,
+    provider: str = _PI_PROVIDER,
+    model: str = _PI_MODEL,
+    thinking: str = _PI_THINKING,
+) -> str:
+    """无头调用 pi 修复。provider/model/thinking 可覆盖(供 GLM 免费引擎复用)。
+
+    返回 stdout(可能含结构化报告); 失败返回空串。
+    """
     try:
         prompt_content = _PROMPT_FILE.read_text(encoding="utf-8")
     except Exception as exc:
@@ -516,11 +678,11 @@ def _run_pi(bundle: str) -> str:
         "-p",
         "-a",
         "--provider",
-        _PI_PROVIDER,
+        provider,
         "--model",
-        _PI_MODEL,
+        model,
         "--thinking",
-        _PI_THINKING,
+        thinking,
         "--tools",
         _PI_TOOLS,
         "--append-system-prompt",
@@ -608,11 +770,21 @@ def _run_opencode(bundle: str) -> str:
     return _strip_ansi(proc.stdout or "")
 
 
+def _run_pi_engine(bundle: str) -> str:
+    """
+    占位文案由下方替换
+    """
+    return _run_pi(bundle)
+
+
 def _run_agent(bundle: str) -> str:
-    """按配置选 AI 引擎: 默认 opencode(免费 Zen), 仅显式 pi 才走付费 deepseek。"""
-    if _engine() == _ENGINE_PI:
+    """按配置选 AI 引擎: 默认 glm(智谱免费), 可选 opencode(Zen 免费)/pi(deepseek 付费)。"""
+    eng = _engine()
+    if eng == _ENGINE_PI:
         return _run_pi(bundle)
-    return _run_opencode(bundle)
+    if eng == _ENGINE_OPENCODE:
+        return _run_opencode(bundle)
+    return _run_glm(bundle)
 
 
 def _parse_report(text: str) -> dict:
