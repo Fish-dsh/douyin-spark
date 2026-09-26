@@ -138,7 +138,7 @@ def open_session(
     if cfg.get("block_resources", True):
         block_resources(page)
     page.goto(CHAT_URL, wait_until="commit", timeout=60000)
-    page.wait_for_timeout(1500)
+    page.wait_for_timeout(800)
     if not is_logged_in(page):
         _ensure_login(browser, page, cfg, account)
     from .finder import wait_chat_list

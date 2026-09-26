@@ -49,7 +49,7 @@ def process_friend(page, account: dict, name: str, dry_run: bool) -> tuple[str, 
 
     try:
         page.goto(CHAT_URL, wait_until="domcontentloaded", timeout=30000)
-        page.wait_for_timeout(1200)
+        page.wait_for_timeout(500)
         if not wait_chat_ui(page):
             log("[warn] 聊天区域未完全就绪, 继续尝试")
         from login import is_logged_in
@@ -70,7 +70,7 @@ def process_friend(page, account: dict, name: str, dry_run: bool) -> tuple[str, 
         log(f"[重试] 首次定位『{name}』失败, 重新加载页面重试")
         try:
             page.reload(wait_until="domcontentloaded", timeout=20000)
-            page.wait_for_timeout(2000)
+            page.wait_for_timeout(1000)
             if not wait_chat_ui(page):
                 log("[重试] 聊天区域未就绪")
             clicked = click_friend(page, name)
@@ -79,7 +79,6 @@ def process_friend(page, account: dict, name: str, dry_run: bool) -> tuple[str, 
     if clicked is None:
         log(f"[失败] 未能定位到好友『{name}』, 跳过该好友")
         return "fail", False
-    page.wait_for_timeout(2000)
 
     if dry_run:
         log(f"[dry-run] 『{name}』定位链路 OK, 未真正发送 (如需发送请去掉 --dry-run)")

@@ -52,7 +52,7 @@ def wait_chat_ui(page: Page) -> bool:
         return False
 
 
-def wait_chat_list(page: Page, tries: int = 24, interval_ms: int = 5000) -> bool:
+def wait_chat_list(page: Page, tries: int = 12, interval_ms: int = 3000) -> bool:
     """轮询等待左侧会话列表「真正渲染出内容」。
 
     旧判定 querySelectorAll('[class*=conversation]').length>0 会命中空骨架容器,
