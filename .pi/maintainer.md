@@ -54,6 +54,9 @@
 ## 结论
 已修复 / 需要更多信息 / 无法修复（原因）
 
+# 表达约定
+- 列建议/选项/步骤时一律用阿拉伯数字编号（1. 2. 3. …），不要用字母（A. B. C.）。
+
 # 环境约定
 - 项目目录：/opt/douyin-spark（板子）或 douyin-spark（本机）
 - Python 环境：.venv/bin/python（依赖 rustwright，非 playwright）

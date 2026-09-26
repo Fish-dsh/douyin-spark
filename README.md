@@ -21,7 +21,7 @@ douyin-spark/
 ├── spark.py               # 主程序：窗口校验、自动发现、表情/文字发送、幂等（--verify-send 发送链路门禁）
 ├── spark_status.py        # 火花检测（3策略：CSS class / 文字特征 / 图标扫描）
 ├── login.py               # 密码登录、登录态存取、自动重登
-├── self_heal.py           # 自愈：opencode CLI + Zen 免费模型修代码（自愈前后自动 git commit）
+├── self_heal.py           # 自愈：pi + GLM 免费模型修代码（自愈前后自动 git commit）
 ├── health_check.py        # 健康检查：state 日期+当日日志收尾校验，失败执行 notify_cmd、退出码 1
 ├── logutil.py             # 日志（控制台 + 持久文件句柄，轮转友好）
 ├── run_cron.sh            # cron 入口包装脚本（承载 shell 逻辑，规避 cron 对 % 的解析）
@@ -50,10 +50,13 @@ douyin-spark/
 ```bash
 cd douyin-spark
 
-# 0. 安装自愈 AI 引擎（默认免费：opencode 官方 CLI，走 Zen 免费模型；需要 Node.js 18+）
-npm install -g --ignore-scripts opencode-ai
-#    可选付费备选：npm install -g --ignore-scripts @earendil-works/pi-coding-agent
-#    （仅当 config.json 显式 "self_heal_engine": "pi" 时才用，需 deepseek key）
+# 0. 安装自愈 AI 引擎（默认免费：pi + 智谱 GLM 免费模型）
+npm install -g --ignore-scripts @earendil-works/pi-coding-agent
+#    然后在 ~/.pi/agent/models.json 配 glm provider，并在 ~/.pi/agent/auth.json 写 glm 的 api_key
+#    （或设环境变量 ZHIPU_API_KEY）；详见 AGENTS.md「核心模块」的 self_heal.py 条。
+#    可选备选引擎（config.json 的 self_heal_engine）：
+#      "opencode" = opencode 官方 CLI + Zen 免费模型（npm install -g --ignore-scripts opencode-ai）
+#      "pi"       = 付费 deepseek（需 deepseek key）
 
 # 1. 创建虚拟环境并安装依赖
 python3 -m venv .venv
