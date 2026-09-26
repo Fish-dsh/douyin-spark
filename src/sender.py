@@ -134,7 +134,7 @@ def send_message(page: Page, text: str):
 def confirm_send(page: Page, text: str):
     """发送后确认; 返回 (是否确认成功, 描述)。"""
     try:
-        page.wait_for_timeout(2000)
+        page.wait_for_timeout(500)
         empty = bool(page.evaluate(_JS_BOX_EMPTY))
         last = str(page.evaluate(_JS_LAST_MSG) or "")
         if empty and last and text in last:
@@ -169,7 +169,7 @@ def _scroll_conversation_list(page: Page) -> None:
         pass
 
 
-def click_friend(page: Page, name: str, rounds: int = 6, round_wait_ms: int = 4000):
+def click_friend(page: Page, name: str, rounds: int = 4, round_wait_ms: int = 2500):
     """按昵称定位并点击好友; 返回点击到的 locator, 失败返回 None。
 
     三策略: locator("text=") 精确文本 / xpath contains(text()) 模糊文本 /
@@ -292,7 +292,7 @@ def send_sticker(page: Page, sticker_name: str) -> tuple:
         # 2) 面板关闭 -> 抖音已自动发送并收起面板, 视为成功
         # 注意: 表情发送成功后不要再走文字兜底, 避免重复发送。
         for _ in range(6):
-            page.wait_for_timeout(1000)
+            page.wait_for_timeout(500)
             last = str(page.evaluate(_JS_LAST_MSG) or "")
             if sticker_name in last:
                 return True, f"表情已发送: {sticker_name} (最新消息匹配 {last[:30]!r})"

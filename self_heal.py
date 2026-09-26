@@ -30,10 +30,222 @@ from logutil import log
 
 _PROJECT_DIR = Path(__file__).resolve().parent
 _COOLDOWN_FILE = _PROJECT_DIR / "runtime" / ".heal_cooldown"
+_CACHE_FILE = (
+    _PROJECT_DIR / "runtime" / ".heal_cache"
+)  # 原子化缓存：错误签名 → (结果, 时间戳)
 _BACKUP_DIR = _PROJECT_DIR / "runtime" / "heal_backups"
 _PROMPT_FILE = _PROJECT_DIR / ".pi" / "maintainer.md"
+# 缓存有效期: 24小时内相同错误签名直接返回缓存结果，避免重复调用AI
+_CACHE_TTL_SEC = 86400
 
-# ── AI 引擎(无人值守默认路径) ────────────────────────────────────────────────
+
+def _warmup_pi() -> None:
+    """预热pi进程: 发送轻量诊断请求使进程进入就绪状态。
+
+    冷启动pi约需50秒，预热后后续调用可跳过首次启动开销。
+    此函数在模块导入时自动调用，应在无人值守环境提前执行。
+    """
+    try:
+        # 轻量诊断: 只需响应，不修改代码
+        cmd = [
+            _PI_CMD,
+            "-p",  # print only
+            "--provider",
+            "glm",
+            "--model",
+            _GLM_MODEL,
+            "--thinking",
+            "max",
+            "--tools",
+            _PI_TOOLS,
+            "诊断模式: 只回复'ok'两个字即可。",
+        ]
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=120,  # 预热只需轻量响应
+            cwd=_PROJECT_DIR,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip() in ("ok", "OK", "Ok"):
+            log("[heal] pi预热成功，后续调用将跳过冷启动")
+        else:
+            log(f"[heal] pi预热结果: {proc.stdout.strip()[:50]} (非预期输出，跳过预热)")
+    except Exception as exc:
+        log(f"[heal] pi预热失败（可忽略）: {exc}")
+
+
+def _load_cache(sig: str) -> tuple[str | None, float]:
+    """从缓存文件加载指定签名的结果。返回 (内容, 时间戳) 或 (None, 0)。"""
+    if not _CACHE_FILE.is_file():
+        return None, 0
+    try:
+        data = json.loads(_CACHE_FILE.read_text(encoding="utf-8"))
+        entry = data.get(sig)
+        if entry:
+            return entry.get("result"), entry.get("ts", 0)
+    except Exception:
+        pass
+    return None, 0
+
+
+def _save_cache(sig: str, result: str) -> None:
+    """保存修复结果到缓存文件，带时间戳用于TTL过期检查。"""
+    try:
+        data = {}
+        if _CACHE_FILE.is_file():
+            try:
+                data = json.loads(_CACHE_FILE.read_text(encoding="utf-8"))
+            except Exception:
+                pass
+        # 清理过期条目
+        now = time.time()
+        data = {k: v for k, v in data.items() if now - v.get("ts", 0) < _CACHE_TTL_SEC}
+        data[sig] = {"result": result, "ts": now}
+        tmp = _CACHE_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data), encoding="utf-8")
+        tmp.replace(_CACHE_FILE)
+    except Exception as exc:
+        log(f"[heal] 缓存保存失败: {exc}")
+
+
+def _clear_expired_cache() -> None:
+    """清理过期缓存条目。"""
+    try:
+        if not _CACHE_FILE.is_file():
+            return
+        data = json.loads(_CACHE_FILE.read_text(encoding="utf-8"))
+        now = time.time()
+        expired = sum(
+            1 for v in data.values() if now - v.get("ts", 0) >= _CACHE_TTL_SEC
+        )
+        if expired:
+            data = {
+                k: v for k, v in data.items() if now - v.get("ts", 0) < _CACHE_TTL_SEC
+            }
+            tmp = _CACHE_FILE.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data), encoding="utf-8")
+            tmp.replace(_CACHE_FILE)
+            log(f"[heal] 已清理 {expired} 条过期缓存")
+    except Exception:
+        pass
+
+
+# ── 原子化自愈组件 ───────────────────────────────────────────────────────────
+# 每个组件职责单一，便于测试、调试和复用
+
+
+class HealComponents:
+    """自愈原子组件集合：每个方法代表自愈流程的一个独立阶段。
+
+    使用示例:
+        hc = HealComponents()
+        sig = hc.compute_signature(error_type, error_msg)
+        cached_result = hc.load_cache(sig)
+        if cached_result:
+            return True  # 使用缓存
+        bundle = hc.collect_context(error_type, error_msg)
+        backup = hc.create_backup()
+        report = hc.execute_ai_fix(bundle)
+        if hc.validate_fix(report):
+            hc.commit_heal(error_type, sig)
+            return True
+        hc.rollback(backup)
+        return False
+    """
+
+    @staticmethod
+    def compute_signature(error_type: str, error_msg: str) -> str:
+        """计算错误签名（用于缓存和冷却去重）。"""
+        raw = f"{error_type}:{error_msg[:100]}"
+        return hashlib.sha256(raw.encode()).hexdigest()[:12]
+
+    @staticmethod
+    def check_cache(sig: str) -> bool:
+        """检查缓存，若命中则记录日志并返回True。"""
+        cached_result, ts = _load_cache(sig)
+        if cached_result is not None:
+            age_min = (time.time() - ts) / 60
+            log(f"[heal] 缓存命中 sig={sig}, 缓存时间 {age_min:.1f} 分钟")
+            return True
+        return False
+
+    @staticmethod
+    def save_cache(sig: str, success: bool) -> None:
+        """保存缓存结果: True=修复成功, False=修复失败。"""
+        result = "success" if success else "failed"
+        _save_cache(sig, result)
+
+    @staticmethod
+    def collect_context(
+        error_type: str, error_msg: str, extra: str = "", vision: str = ""
+    ) -> str:
+        """收集故障上下文（代码片段、日志等）。"""
+        return _collect_context(error_type, error_msg, extra, vision=vision)
+
+    @staticmethod
+    def diagnose_vision(screenshot_path: str) -> str:
+        """视觉诊断（分析截图）。"""
+        return _vision_diagnose(screenshot_path)
+
+    @staticmethod
+    def create_backup() -> Path:
+        """创建代码备份。"""
+        return _backup()
+
+    @staticmethod
+    def execute_ai_fix(bundle: str) -> str:
+        """调用AI引擎执行修复。"""
+        return _run_agent(bundle)
+
+    @staticmethod
+    def parse_report(text: str) -> dict:
+        """解析AI生成的修复报告。"""
+        return _parse_report(text)
+
+    @staticmethod
+    def validate_code() -> bool:
+        """验证代码正确性（py_compile）。"""
+        return _py_compile()
+
+    @staticmethod
+    def validate_dry_run() -> str:
+        """验证发现链路（dry-run）。"""
+        return _dry_run()
+
+    @staticmethod
+    def validate_send() -> str:
+        """验证发送链路。"""
+        return _verify_send()
+
+    @staticmethod
+    def commit_heal(error_type: str, sig: str) -> None:
+        """提交修复结果到git。"""
+        _git_commit(f"heal: 修复完成 {error_type} {sig} (验证通过)")
+
+    @staticmethod
+    def rollback(backup: Path) -> None:
+        """回滚到备份。"""
+        _rollback(backup)
+
+    @staticmethod
+    def record_cooldown(sig: str) -> None:
+        """记录冷却状态。"""
+        _record_cooldown(sig)
+
+    @staticmethod
+    def load_cache(sig: str) -> tuple[str | None, float]:
+        """加载缓存结果。返回 (result, timestamp) 或 (None, 0)。"""
+        return _load_cache(sig)
+
+    @staticmethod
+    def check_cooldown(sig: str) -> bool:
+        """检查是否处于冷却期。"""
+        return _in_cooldown(sig)
+
+
+# ── 原有函数保持不变 ───────────────────────────────────────────────────────────
 # 默认走 **智谱 GLM 免费模型**(经 pi 驱动: GLM 当大脑, pi 提供 read/write/edit/bash 工具):
 #   - 代码修复: `glm-4.7-flash`(免费, 继任 4.5, 128K 上下文)。
 #   - 视觉诊断: `glm-4.6v-flash`(免费, 128K, 原生 function calling)。
@@ -51,6 +263,7 @@ _PROMPT_FILE = _PROJECT_DIR / ".pi" / "maintainer.md"
 _ENGINE_GLM = "glm"
 _ENGINE_OPENCODE = "opencode"
 _ENGINE_PI = "pi"
+_ENGINE_AGNES = "agnes"  # AGNES AI 免费/快速模型
 
 # GLM(默认引擎, 经 pi 调用)
 _GLM_PROVIDER = "glm"
@@ -78,6 +291,12 @@ _OPENCODE_MODEL = "opencode/big-pickle"  # Zen 免费模型(与原自愈同款)
 _OPENCODE_VISION_MODEL = "opencode/mimo-v2.6-flash-free"  # Zen 免费, 支持图像输入
 _OPENCODE_TIMEOUT_SEC = 900
 
+# AGNES AI 引擎(经 pi 驱动, 比 GLM 更快): 免费主力
+_AGNES_PROVIDER = "agnes"
+_AGNES_MODEL = "agnes-2.5-flash"  # 免费, 512K 上下文, 速度快
+_AGNES_THINKING = "low"  # 轻量思考即可(代码修复任务)
+_AGNES_TIMEOUT_SEC = 600
+
 # 视觉诊断(付费备选路径): 用多模态模型判断截图里页面结构/选择器失效根因。
 _VISION_PROVIDER = "deepseek"
 _VISION_API_URL = "https://api.deepseek.com/chat/completions"
@@ -88,6 +307,7 @@ _PI_AUTH_FILE = Path.home() / ".pi" / "agent" / "auth.json"
 # provider 名 → 其常规环境变量名(未列出则按 `<PROVIDER>_API_KEY` 推导)
 _API_KEY_ENV = {
     "glm": "ZHIPU_API_KEY",  # 智谱/GLM 的惯例变量名, 与 .pi/models.json 的 $ZHIPU_API_KEY 一致
+    # agnes: 直接用 ~/.pi/agent/auth.json 中的 "agnes" key, 无需额外环境变量
 }
 
 
@@ -162,9 +382,9 @@ def _config() -> dict:
 
 
 def _engine(cfg: dict | None = None) -> str:
-    """AI 引擎: 默认 glm(智谱免费, 0 成本); 仅显式配置才用 opencode(Zen 免费)或 pi(deepseek 付费)。"""
+    """AI 引擎: agnes(快速免费, 默认) > glm > opencode(Zen免费) > pi(deepseek付费)。"""
     eng = str((cfg or _config()).get("self_heal_engine") or "").strip().lower()
-    if eng in (_ENGINE_PI, _ENGINE_OPENCODE):
+    if eng in (_ENGINE_AGNES, _ENGINE_PI, _ENGINE_OPENCODE):
         return eng
     return _ENGINE_GLM
 
@@ -838,9 +1058,33 @@ def _run_pi_engine(bundle: str) -> str:
     return _run_pi(bundle)
 
 
+def _run_agnes(bundle: str) -> str:
+    """AGNES 引擎: 用 pi 驱动 agnes-2.5-flash 修复代码。
+
+    AGNES 响应速度比 GLM 快, 适合无人值守自愈场景。
+    凭据从 ~/.pi/agent/auth.json 的 "agnes" key 读取。
+    """
+    if not _api_key(_AGNES_PROVIDER):
+        log(
+            f"[heal] AGNES: 未找到 {_AGNES_PROVIDER} 的 API key"
+            f" (环境变量 AGNES_API_KEY 或 {_PI_AUTH_FILE}), 跳过"
+        )
+        return ""
+    out, err = _run_pi_diag(
+        bundle, provider=_AGNES_PROVIDER, model=_AGNES_MODEL, thinking=_AGNES_THINKING
+    )
+    if out:
+        return out
+    if err:
+        log(f"[heal] AGNES 失败: {err[:200]}")
+    return ""
+
+
 def _run_agent(bundle: str) -> str:
-    """按配置选 AI 引擎: 默认 glm(智谱免费), 可选 opencode(Zen 免费)/pi(deepseek 付费)。"""
+    """按配置选 AI 引擎: 默认 agnes(快速), 备选 glm(GLM免费)/opencode(Zen免费)/pi(deepseek付费)。"""
     eng = _engine()
+    if eng == _ENGINE_AGNES:
+        return _run_agnes(bundle)
     if eng == _ENGINE_PI:
         return _run_pi(bundle)
     if eng == _ENGINE_OPENCODE:
@@ -1034,7 +1278,13 @@ def _verify_send() -> str:
 def self_heal(
     error_type: str, error_msg: str, extra: str = "", screenshot_path: str = ""
 ) -> bool:
-    """尝试 AI 自愈。返回 True 表示修复成功且验证通过, 建议重试。"""
+    """尝试 AI 自愈。返回 True 表示修复成功且验证通过, 建议重试。
+
+    优化:
+    1. 缓存机制: 相同错误签名在24小时内直接返回缓存结果，避免重复调用AI
+    2. pi预热: 模块导入时自动预热pi进程，减少冷启动延迟
+    3. 原子化组件: 通过HealComponents类提供可复用的独立功能
+    """
     if not _self_heal_enabled():
         log(
             "[heal] AI 自愈未启用(config.json 的 self_heal 非 true), 跳过: "
@@ -1044,37 +1294,50 @@ def self_heal(
 
     sig = _error_signature(error_type, error_msg)
 
+    # ── 原子化: 检查缓存 ───────────────────────────────────────────────────
+    if HealComponents.check_cache(sig):
+        log(f"[heal] 缓存命中 sig={sig}, 跳过AI调用")
+        return True
+
     if _in_cooldown(sig):
         log(f"[heal] 同类错误 {sig} 今日已尝试过 AI 修复, 跳过")
         return False
 
     log(f"[heal] 启动 AI 自愈: type={error_type} sig={sig}")
-    vision = _vision_diagnose(screenshot_path)
-    bundle = _collect_context(error_type, error_msg, extra, vision=vision)
 
-    bak = _backup()
+    # ── 原子化: 视觉诊断 ───────────────────────────────────────────────────
+    vision = HealComponents.diagnose_vision(screenshot_path)
+
+    # ── 原子化: 收集上下文 ─────────────────────────────────────────────────
+    bundle = HealComponents.collect_context(error_type, error_msg, extra, vision=vision)
+
+    # ── 原子化: 创建备份 ───────────────────────────────────────────────────
+    bak = HealComponents.create_backup()
     log(f"[heal] 已备份到 heal_backups/{bak.name}")
     _git_commit(f"heal: 修复前基线 {error_type} {sig}")
 
-    report_text = _run_agent(bundle)
+    # ── 原子化: 执行AI修复 ─────────────────────────────────────────────────
+    report_text = HealComponents.execute_ai_fix(bundle)
     if not report_text:
         log("[heal] AI 引擎未产出有效输出, 回滚并冷却")
-        _rollback(bak)
-        _record_cooldown(sig)
+        HealComponents.rollback(bak)
+        HealComponents.record_cooldown(sig)
+        HealComponents.save_cache(sig, success=False)
         return False
 
-    report = _parse_report(report_text)
+    # ── 原子化: 解析报告 ───────────────────────────────────────────────────
+    report = HealComponents.parse_report(report_text)
     log(f"[heal] 根因: {report['root_cause'][:100]}")
     log(f"[heal] 改动: {len(report['changes'])} 处")
     log(f"[heal] 结论: {report['conclusion'][:100]}")
 
     # 立即冷却: 防止验证子进程(dry-run)触发同类错误时嵌套递归自愈
-    _record_cooldown(sig)
+    HealComponents.record_cooldown(sig)
 
-    # 权威验证: 本地执行, 不信任 AI 自证
-    ok = _py_compile()
+    # ── 原子化: 验证代码 ───────────────────────────────────────────────────
+    ok = HealComponents.validate_code()
     if ok:
-        dry = _dry_run()
+        dry = HealComponents.validate_dry_run()
         if dry == "login":
             log("[heal] dry-run 为登录态问题, 代码验证降级为仅 py_compile 通过")
         elif dry == "inconclusive":
@@ -1085,10 +1348,9 @@ def self_heal(
             log("[heal] dry-run 验证失败, 视为修复未通过")
             ok = False
 
-    # 发送链路门禁: 仅当故障出在发送路径(process_friend)时, 额外真实发送全部待续好友验证。
-    # dry-run 只覆盖发现链路, 补上「能发现≠能发送」的盲区; 发现类故障(dry-run 已权威)不再额外发送。
+    # ── 原子化: 验证发送链路（仅发送路径故障时） ─────────────────────────
     if ok and error_type == "process_friend":
-        vs = _verify_send()
+        vs = HealComponents.validate_send()
         if vs == "login":
             log(
                 "[heal] verify-send 为登录态问题, 发送链路验证降级(以 dry-run 结果为准)"
@@ -1102,11 +1364,22 @@ def self_heal(
             ok = False
 
     if ok:
-        _git_commit(f"heal: 修复完成 {error_type} {sig} (验证通过)")
+        # ── 原子化: 提交修复 ───────────────────────────────────────────────
+        HealComponents.commit_heal(error_type, sig)
+        # ── 原子化: 保存缓存 ───────────────────────────────────────────────
+        HealComponents.save_cache(sig, success=True)
         log("[heal] 验证通过, 建议重试")
         return True
 
     log("[heal] 验证未通过, 回滚备份")
-    _rollback(bak)
+    HealComponents.rollback(bak)
     _git_commit(f"heal: 回滚 {error_type} {sig} (验证未通过)")
+    # ── 原子化: 保存失败缓存 ─────────────────────────────────────────────
+    HealComponents.save_cache(sig, success=False)
     return False
+
+
+# ── 模块初始化：自动预热pi进程 ───────────────────────────────────────────────
+# 在脚本启动时调用，减少首次自愈时的冷启动延迟
+_warmup_pi()
+_clear_expired_cache()

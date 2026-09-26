@@ -591,10 +591,10 @@ class TestEngineSelection(unittest.TestCase):
             oc.assert_not_called()
 
     def test_glm_agent_passes_provider_model_thinking_to_pi(self):
-        """_run_glm 必须把 GLM 的 provider/model/thinking 传给 _run_pi。"""
+        """_run_glm 必须把 GLM 的 provider/model/thinking 传给 _run_pi_diag。"""
         with (
             patch.object(self_heal, "_api_key", return_value="k"),
-            patch.object(self_heal, "_run_pi", return_value="ok") as pi,
+            patch.object(self_heal, "_run_pi_diag", return_value=("ok", "")) as pi,
         ):
             self.assertEqual(self_heal._run_glm("bundle"), "ok")
         _args, kwargs = pi.call_args
@@ -606,7 +606,7 @@ class TestEngineSelection(unittest.TestCase):
         """无 key 时不调用任何引擎。"""
         with (
             patch.object(self_heal, "_api_key", return_value=""),
-            patch.object(self_heal, "_run_pi") as pi,
+            patch.object(self_heal, "_run_pi_diag") as pi,
         ):
             self.assertEqual(self_heal._run_glm("bundle"), "")
             pi.assert_not_called()
@@ -617,11 +617,11 @@ class TestEngineSelection(unittest.TestCase):
 
         def fake_pi(bundle, provider, model, thinking):
             seen.append(model)
-            return ""
+            return "", ""
 
         with (
             patch.object(self_heal, "_api_key", return_value="k"),
-            patch.object(self_heal, "_run_pi", side_effect=fake_pi),
+            patch.object(self_heal, "_run_pi_diag", side_effect=fake_pi),
             patch.object(self_heal.time, "sleep"),
         ):
             self.assertEqual(self_heal._run_glm("bundle"), "")
