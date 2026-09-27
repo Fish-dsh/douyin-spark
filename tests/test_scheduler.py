@@ -8,7 +8,12 @@ from pathlib import Path
 from unittest.mock import ANY, MagicMock, call, patch
 
 from src.config import in_window
-from src.scheduler import _HEALABLE_ERRORS, process_friend, run
+from src.scheduler import (
+    _HEALABLE_ERRORS,
+    _heal_after_send_failure,
+    process_friend,
+    run,
+)
 
 
 class TestInWindow(unittest.TestCase):
@@ -563,3 +568,22 @@ class TestHasLoginState(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestHealAfterSendFailure(unittest.TestCase):
+    """发送静默失败(不抛异常)时的自愈兜底 —— except 分支覆盖不到的盲区。"""
+
+    def test_triggers_heal_when_not_yet_healed(self):
+        with patch("src.scheduler.self_heal", return_value=True) as heal:
+            self.assertTrue(_heal_after_send_failure("好友A", False))
+            heal.assert_called_once()
+            self.assertEqual(heal.call_args[0][0], "process_friend")
+
+    def test_skips_heal_when_already_healed(self):
+        with patch("src.scheduler.self_heal") as heal:
+            self.assertTrue(_heal_after_send_failure("好友A", True))
+            heal.assert_not_called()
+
+    def test_returns_false_when_heal_fails(self):
+        with patch("src.scheduler.self_heal", return_value=False):
+            self.assertFalse(_heal_after_send_failure("好友A", False))
