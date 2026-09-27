@@ -660,6 +660,32 @@ class TestEngineSelection(unittest.TestCase):
             pi.assert_called_once_with("bundle")
             oc.assert_not_called()
 
+    def test_run_agent_falls_back_when_primary_fails(self):
+        """主引擎无产出时应依次尝试其余引擎, 直到某个成功(单点模型不可用不影响自愈)。"""
+        with (
+            patch.object(self_heal, "_engine", return_value=self_heal._ENGINE_PI),
+            patch.object(self_heal, "_run_pi", return_value="") as pi,
+            patch.object(self_heal, "_run_glm", return_value="glm") as glm,
+            patch.object(self_heal, "_run_agnes_parallel", return_value=""),
+            patch.object(self_heal, "_run_agnes", return_value=""),
+            patch.object(self_heal, "_run_opencode", return_value=""),
+        ):
+            self.assertEqual(self_heal._run_agent("bundle"), "glm")
+            pi.assert_called_once_with("bundle")
+            glm.assert_called_once_with("bundle")
+
+    def test_run_agent_gives_up_when_all_engines_fail(self):
+        """全部引擎都无产出时返回空串, 交由外层回滚(不误报成功)。"""
+        with (
+            patch.object(self_heal, "_engine", return_value=self_heal._ENGINE_PI),
+            patch.object(self_heal, "_run_pi", return_value=""),
+            patch.object(self_heal, "_run_glm", return_value=""),
+            patch.object(self_heal, "_run_agnes_parallel", return_value=""),
+            patch.object(self_heal, "_run_agnes", return_value=""),
+            patch.object(self_heal, "_run_opencode", return_value=""),
+        ):
+            self.assertEqual(self_heal._run_agent("bundle"), "")
+
     def test_vision_uses_opencode_when_configured(self):
         with (
             patch.object(self_heal, "_engine", return_value=self_heal._ENGINE_OPENCODE),
