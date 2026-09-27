@@ -37,17 +37,35 @@ from .session import (
 _HEALABLE_ERRORS = (TimeoutError, OSError, ConnectionError, BrokenPipeError)
 
 
-def _heal_after_send_failure(fname: str, ai_healed: bool) -> bool:
+def _heal_after_send_failure(fname: str, ai_healed: bool, page=None) -> bool:
     """发送/确认链路失败(返回 fail 而非抛异常)时补一次 AI 自愈。
 
     这是 except 分支自愈的盲区: 抖音改版若导致"点了没发出去""发到错的地方"等
     静默失败, 不会抛异常, 于是永远不会触发自愈, 只会静默地没续上火花。
     自愈内部有同日冷却(同错误签名每自然日 1 次), 不会重复烧 API。
+
+    page: 仍在使用的页面对象(必须在关闭前传入)。调用方要保证此处在关页之前,
+    否则拿不到截图 —— 而截图是"页面改版"场景下视觉诊断的关键输入。
     """
     if ai_healed:
         return True
+    shot = ""
+    if page is not None:
+        try:
+            from .debug import dump_page
+
+            shot = dump_page(page)
+        except Exception as exc:
+            log(f"【{fname}】发送失败后截图失败(继续无截图自愈): {exc}")
     log(f"【{fname}】发送未确认(非异常路径), 触发 AI 自愈")
-    return bool(self_heal("process_friend", f"发送未确认: {fname}", f"friend={fname}"))
+    return bool(
+        self_heal(
+            "process_friend",
+            f"发送未确认: {fname}",
+            f"friend={fname}",
+            screenshot_path=shot,
+        )
+    )
 
 
 
@@ -270,6 +288,13 @@ def process_account(
                     status, sent = process_friend(fpage, account, fname, dry_run)
                     save_session_state(fctx, account, tag=" (发送后)")
                     log(f"【{fname}】会话已关闭, 登录态已刷新保存")
+                    # 发送静默失败(非异常)是 except 自愈的盲区; 此时页面仍在, 可截图
+                    if status == "fail" and not sent and _heal_after_send_failure(
+                        fname, ai_healed, fpage
+                    ):
+                        ai_healed = True
+                        log(f"【{fname}】发送失败后 AI 自愈完成, 重启浏览器重试")
+                        continue
                 except KeyboardInterrupt:
                     raise
                 except Exception as exc:
@@ -340,8 +365,6 @@ def process_account(
                 fail_count += 1
                 failed_names.append(fname)
                 log(f"【{fname}】处理失败(不中断其他好友)")
-                # 发送静默失败(非异常)是 except 自愈的盲区, 这里补一次
-                ai_healed = _heal_after_send_failure(fname, ai_healed)
 
         # ---- 阶段3: 失败补扫 ----
         retry_ok = retry_fail = 0
