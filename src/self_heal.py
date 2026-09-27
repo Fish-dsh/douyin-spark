@@ -341,7 +341,7 @@ _PI_CMD = "pi"
 # 前置条件: 各机 ~/.pi/agent/auth.json 内有 deepseek 的 api_key(或 DEEPSEEK_API_KEY 环境变量)。
 _PI_PROVIDER = "deepseek"
 _PI_MODEL = "deepseek-flash"
-_PI_THINKING = "max"
+_PI_THINKING = "high"  # 平衡成本: DeepSeek 官方默认档(effort.default_level=high); max 会把 token 大量烧在思考上
 _PI_TOOLS = "read,write,edit,bash,grep,find,ls"
 _PI_TIMEOUT_SEC = 600
 _DRY_RUN_TIMEOUT_SEC = 600
