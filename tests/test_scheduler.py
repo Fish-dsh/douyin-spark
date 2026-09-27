@@ -587,3 +587,22 @@ class TestHealAfterSendFailure(unittest.TestCase):
     def test_returns_false_when_heal_fails(self):
         with patch("src.scheduler.self_heal", return_value=False):
             self.assertFalse(_heal_after_send_failure("好友A", False))
+
+
+class TestHealAfterSendFailurePassesScreenshot(unittest.TestCase):
+    """自愈必须在关页前拿到截图 —— 否则页面改版场景失去视觉诊断线索。"""
+
+    def test_screenshot_passed_when_page_alive(self):
+        page = MagicMock()
+        with (
+            patch("src.debug.dump_page", return_value="/tmp/shot.png") as dump,
+            patch("src.scheduler.self_heal", return_value=True) as heal,
+        ):
+            self.assertTrue(_heal_after_send_failure("好友A", False, page))
+            dump.assert_called_once_with(page)
+            self.assertEqual(heal.call_args.kwargs.get("screenshot_path"), "/tmp/shot.png")
+
+    def test_no_screenshot_when_page_missing(self):
+        with patch("src.scheduler.self_heal", return_value=True) as heal:
+            self.assertTrue(_heal_after_send_failure("好友A", False, None))
+            self.assertEqual(heal.call_args.kwargs.get("screenshot_path"), "")
