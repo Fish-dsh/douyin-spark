@@ -650,15 +650,40 @@ class TestEngineSelection(unittest.TestCase):
         self.assertEqual(len(seen), self_heal._GLM_MAX_ATTEMPTS)
         self.assertEqual(seen[-1], self_heal._GLM_FALLBACK_MODEL)
 
-    def test_run_agent_uses_pi_when_configured(self):
+    def test_free_engine_used_and_paid_not_called(self):
+        """免费引擎能修就不用付费引擎。"""
         with (
-            patch.object(self_heal, "_engine", return_value=self_heal._ENGINE_PI),
-            patch.object(self_heal, "_run_opencode", return_value="oc") as oc,
+            patch.object(self_heal, "_engine", return_value=self_heal._ENGINE_GLM),
+            patch.object(self_heal, "_run_glm", return_value="glm") as glm,
+            patch.object(self_heal, "_run_pi", return_value="pi") as pi,
+        ):
+            self.assertEqual(self_heal._run_agent("bundle"), "glm")
+            glm.assert_called_once_with("bundle")
+            pi.assert_not_called()
+
+    def test_paid_engine_used_only_after_all_free_fail(self):
+        """免费全部修不了, 才求助付费 DeepSeek。"""
+        with (
+            patch.object(self_heal, "_engine", return_value=self_heal._ENGINE_GLM),
+            patch.object(self_heal, "_run_glm", return_value=""),
+            patch.object(self_heal, "_run_agnes_parallel", return_value=""),
+            patch.object(self_heal, "_run_agnes", return_value=""),
+            patch.object(self_heal, "_run_opencode", return_value=""),
             patch.object(self_heal, "_run_pi", return_value="pi") as pi,
         ):
             self.assertEqual(self_heal._run_agent("bundle"), "pi")
             pi.assert_called_once_with("bundle")
-            oc.assert_not_called()
+
+    def test_pi_config_is_demoted_to_last_resort(self):
+        """即使 config 写 pi, 也不作主引擎 —— 免费引擎先试。"""
+        with (
+            patch.object(self_heal, "_engine", return_value=self_heal._ENGINE_PI),
+            patch.object(self_heal, "_run_glm", return_value="glm") as glm,
+            patch.object(self_heal, "_run_pi", return_value="pi") as pi,
+        ):
+            self.assertEqual(self_heal._run_agent("bundle"), "glm")
+            glm.assert_called_once_with("bundle")
+            pi.assert_not_called()
 
     def test_run_agent_falls_back_when_primary_fails(self):
         """主引擎无产出时应依次尝试其余引擎, 直到某个成功(单点模型不可用不影响自愈)。"""
@@ -671,8 +696,8 @@ class TestEngineSelection(unittest.TestCase):
             patch.object(self_heal, "_run_opencode", return_value=""),
         ):
             self.assertEqual(self_heal._run_agent("bundle"), "glm")
-            pi.assert_called_once_with("bundle")
             glm.assert_called_once_with("bundle")
+            pi.assert_not_called()  # 免费引擎成功 -> 不求助付费
 
     def test_run_agent_gives_up_when_all_engines_fail(self):
         """全部引擎都无产出时返回空串, 交由外层回滚(不误报成功)。"""

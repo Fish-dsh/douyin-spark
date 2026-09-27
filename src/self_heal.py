@@ -266,6 +266,10 @@ _ENGINE_OPENCODE = "opencode"
 _ENGINE_PI = "pi"
 _ENGINE_AGNES = "agnes"  # AGNES AI 免费/快速模型
 
+# 引擎分档: 免费优先, 付费押尾(_run_agent 的 fallback 链据此排序)
+_FREE_ENGINES = (_ENGINE_GLM, _ENGINE_AGNES, _ENGINE_OPENCODE)
+_PAID_ENGINES = (_ENGINE_PI,)
+
 # GLM(默认引擎, 经 pi 调用)
 _GLM_PROVIDER = "glm"
 _GLM_MODEL = "glm-4.7-flash"  # 免费主力(4.5 已过下线日期 2026-01-30)
@@ -1169,16 +1173,21 @@ def _run_agnes_parallel(bundle: str, max_workers: int = 2) -> str:
 
 
 def _run_agent(bundle: str) -> str:
-    """按 config.json 的 self_heal_engine 选主引擎; 主引擎无产出时按 fallback 链依次兜底。
+    """免费引擎优先, 付费(deepseek)只作最后求助。
 
-    fallback 链 = 主引擎优先, 其余引擎按"稳 -> 快 -> 省"排序逐个尝试,
-    **全部引擎都无产出才返回空串**(交由外层回滚)。这样单点模型不可用
-    (限流 / 余额耗尽 / 端点故障)时, 自愈仍有其他引擎可完成本轮修复。
+    fallback 链 = 免费三兄弟(glm/agnes/opencode, 主引擎排第一) + 付费引擎押尾。
+    **免费全都修不了才求助 DeepSeek; 全部引擎都无产出才返回空串**(交由外层回滚)。
+    这样既控住 API 成本, 又保住单点模型不可用(限流/余额/端点故障)时的兜底能力。
     """
     primary = _engine()
-    chain = [primary] + [
-        e for e in (_ENGINE_PI, _ENGINE_GLM, _ENGINE_AGNES, _ENGINE_OPENCODE) if e != primary
-    ]
+    if primary == _ENGINE_PI:
+        # 付费(deepseek)不作主引擎: 免费能修就不花钱, 修不了才求助
+        primary = _ENGINE_GLM
+    chain = (
+        [primary]
+        + [e for e in _FREE_ENGINES if e != primary]
+        + [*_PAID_ENGINES]
+    )
     for idx, eng in enumerate(chain):
         if idx:
             log(f"[heal] 引擎 {chain[idx - 1]} 无产出, 回落到 {eng}")
