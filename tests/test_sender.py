@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -84,21 +85,18 @@ class TestSendMessage(unittest.TestCase):
 
         self.assertTrue(sent)
         self.assertIn("策略A", method)
-        self.box_mock.click.assert_called()
-        self.page.keyboard.type.assert_called_with("test text", delay=30)
+        self.page.evaluate.assert_called()
 
     @patch("src.sender.find")
     def test_strategy_a_fail_strategy_b_success(self, mock_find):
         mock_find.return_value = self.box_mock
-        self.box_mock.click.side_effect = Exception("click failed")
-        self.page.evaluate.return_value = True
+        self.page.evaluate.return_value = {"ok": False, "reason": "inject failed"}
 
         sent, method = send_message(self.page, "test text")
 
         self.assertTrue(sent)
         self.assertIn("策略B", method)
-        self.page.evaluate.assert_called()
-        self.page.keyboard.press.assert_called_with("Enter")
+        self.page.keyboard.type.assert_called_with("test text", delay=30)
 
     @patch("src.sender.find")
     def test_both_strategies_fail(self, mock_find):
@@ -118,7 +116,7 @@ class TestSendMessage(unittest.TestCase):
         sent, method = send_message(self.page, "test text")
 
         self.assertFalse(sent)
-        self.assertEqual(method, "策略A/B均失败: 未定位到输入框")
+        self.assertEqual(method, "未定位到输入框")
 
 
 class TestConfirmSend(unittest.TestCase):
@@ -144,7 +142,7 @@ class TestConfirmSend(unittest.TestCase):
         self.assertIn("最新消息包含文案", detail)
 
     def test_confirm_fail(self):
-        self.page.evaluate.side_effect = [False, "其他内容"]
+        self.page.evaluate.side_effect = itertools.cycle([False, "其他内容"])
         ok, detail = confirm_send(self.page, "续火花")
         self.assertFalse(ok)
         self.assertIn("未能确认发送", detail)

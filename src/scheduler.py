@@ -10,9 +10,10 @@ from datetime import datetime
 
 from rustwright.sync_api import sync_playwright
 
-from logutil import log
-from self_heal import self_heal
+from .logutil import log
+from .self_heal import self_heal
 
+from . import streak_history
 from .config import (
     CHAT_URL,
     SEND_STICKER,
@@ -46,6 +47,7 @@ def process_friend(page, account: dict, name: str, dry_run: bool) -> tuple[str, 
     """处理单个好友; 返回 (状态, 是否已发送)。状态: ok / fail / logged_out"""
     acc_name = account.get("name", "?") if isinstance(account, dict) else "?"
     log(f"======== 处理好友: {name} (账号 {acc_name}) ========")
+    log(f"[debug] process_friend 开始: {name}")
 
     try:
         page.goto(CHAT_URL, wait_until="domcontentloaded", timeout=30000)
@@ -93,10 +95,12 @@ def process_friend(page, account: dict, name: str, dry_run: bool) -> tuple[str, 
     log(f"[失败] 『{name}』表情发送失败, 以文字兜底『{SEND_STICKER}』")
 
     log(f"[发送] 文案: {SEND_STICKER}")
+    log(f"[debug] 调用 send_message, text={SEND_STICKER}")
     sent, method = send_message(page, SEND_STICKER)
-    log(f"[发送] 生效策略: {method}")
+    log(f"[发送] 生效策略: {method}, sent={sent}")
     okc, detail = confirm_send(page, SEND_STICKER)
     log(f"[确认] {detail}")
+    log(f"[debug] confirm_send 返回 okc={okc}, detail={detail}")
     if sent and okc:
         return "ok", True
     log(f"[失败] 『{name}』发送未确认成功")
@@ -232,7 +236,9 @@ def process_account(
         reuse = cfg.get("browser_reuse", False)
         ok_count = fail_count = 0
         failed_names: list[str] = []
+        log(f"[debug] 开始发送阶段, pending={pending}, state.sent={state['sent']}")
         for fname in pending:
+            log(f"[debug] 处理好友: {fname}, 已发送={state['sent']}")
             if fname in load_state(account).get("sent", []):
                 log(f"【{fname}】已在 state.json(可能由 verify-send 门禁发送), 跳过")
                 ok_count += 1
@@ -365,6 +371,16 @@ def process_account(
             memory_report("session-closed")
 
         log(f"==== 账号 {name} 完成: 发送 {ok_count} 个 / 失败 {fail_count} 个 ====")
+
+        # 保存今日火花续期历史
+        streak_history.save_daily_record(
+            account=name, discovered=pending, sent=state["sent"], failed=failed_names
+        )
+        # 检测历史记录差异并自动触发 AI 自愈
+        streak_history.trigger_if_gap_detected(
+            account=name,
+            self_heal_fn=lambda et, em, extra="": self_heal(et, em, extra),
+        )
     return 0
 
 
