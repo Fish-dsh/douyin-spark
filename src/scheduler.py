@@ -37,6 +37,20 @@ from .session import (
 _HEALABLE_ERRORS = (TimeoutError, OSError, ConnectionError, BrokenPipeError)
 
 
+def _heal_after_send_failure(fname: str, ai_healed: bool) -> bool:
+    """发送/确认链路失败(返回 fail 而非抛异常)时补一次 AI 自愈。
+
+    这是 except 分支自愈的盲区: 抖音改版若导致"点了没发出去""发到错的地方"等
+    静默失败, 不会抛异常, 于是永远不会触发自愈, 只会静默地没续上火花。
+    自愈内部有同日冷却(同错误签名每自然日 1 次), 不会重复烧 API。
+    """
+    if ai_healed:
+        return True
+    log(f"【{fname}】发送未确认(非异常路径), 触发 AI 自愈")
+    return bool(self_heal("process_friend", f"发送未确认: {fname}", f"friend={fname}"))
+
+
+
 def _discard_shared_browser(browser, context) -> None:
     """复用模式丢弃故障共享浏览器: 先关 context 再关 browser, 避免 Target closed 噪音。"""
     close_session(None, context)
@@ -326,6 +340,8 @@ def process_account(
                 fail_count += 1
                 failed_names.append(fname)
                 log(f"【{fname}】处理失败(不中断其他好友)")
+                # 发送静默失败(非异常)是 except 自愈的盲区, 这里补一次
+                ai_healed = _heal_after_send_failure(fname, ai_healed)
 
         # ---- 阶段3: 失败补扫 ----
         retry_ok = retry_fail = 0
