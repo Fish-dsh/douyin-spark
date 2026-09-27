@@ -44,7 +44,7 @@ ruff check .                                        # lint（配置见 ruff.toml
 
 ## 核心模块
 
-- `spark.py`：精简入口，仅转调 `src/scheduler.run()`（`src/scheduler.py` 才是主流程）。两阶段（发现→发送）、窗口校验（`send_window` 23:30–00:30 跨天，只约束开始时刻）、±5min jitter、逐好友发送（默认每好友独立浏览器实例防 OOM；`browser_reuse:true` 时共享浏览器省冷启动，故障时丢弃重建）；**失败好友全部结束后换新会话补扫一轮**；`--verify-send` 对全部待续好友逐一真实发送，全过才门禁通过。`_HEALABLE_ERRORS` = 瞬时故障，先免费重启浏览器重试，再 AI 自愈。
+- `spark.py`：精简入口，仅转调 `src/scheduler.run()`（`src/scheduler.py` 才是主流程）。两阶段（发现→发送）、窗口校验（`send_window` 23:30–00:30 跨天，只约束开始时刻）、±5min jitter、逐好友发送（默认每好友独立浏览器实例防 OOM；`browser_reuse:true` 时共享浏览器省冷启动，故障时丢弃重建）；**失败好友全部结束后换新会话补扫一轮**；`--verify-send` 对全部待续好友逐一真实发送，全过才门禁通过。`_HEALABLE_ERRORS` = 瞬时故障，先免费重启浏览器重试，再 AI 自愈；**发送静默失败也会补一次自愈**（`_heal_after_send_failure`）——`confirm_send` 返回 fail 而非抛异常，落在 except 白名单之外的盲区，抖音改版若造成"点了没发出去"，此前 AI 永不介入；同日冷却限一次，不重复烧 API。
 - `spark_status.py`：`discover_friends_with_spark` 三策略降级（CSS class / 文字特征 / 图标扫描）。全部未命中抛 `SparkDiscoveryError` → 触发自愈。**抖音改版需改这里的选择器**。
 - `src/` 分包：`discovery.py`=发现编排（调 spark_status，置顶 `isPinned` 强制续、`active` 跳过、`need` 待发）；`sender.py`=点击/发送/确认（`click_friend` 三策略 + reload 重试）；`session.py`=会话生命周期+登录保障+内存控制（未登录 `sys.exit(2)`）；`config.py`=配置/state/窗口判定/.env；`finder.py`=选择器工具；`debug.py`=截图 dump（`runtime/heal_screenshots/`）。
 - `login.py`：登录态存取（`runtime/storage.json`）、`auto_login` 密码重登、失败退避写 `runtime/login_state.json`。
