@@ -1,0 +1,56 @@
+"""统一日志出口: 所有模块(login/spark/未来模块)共用这一个实现.
+
+把日志的双写逻辑(终端 + 追加写 spark.log)收敛到单一函数, 避免多个模块
+各自实现一份导致格式/文件路径漂移。用法:
+
+    from logutil import log
+    log("hello", prefix="login")   # 输出 [YYYY-MM-DD HH:MM:SS login] hello
+
+进程内总是追加同一切口, 保证 spark.log 时序完整、单一来源。
+"""
+
+from __future__ import annotations
+
+from datetime import datetime
+from pathlib import Path
+
+LOG_FILE = Path(__file__).resolve().parent / "runtime" / "spark.log"
+
+_log_fh = None
+
+
+def _get_fh():
+    global _log_fh
+    if _log_fh is None or _log_fh.closed:
+        try:
+            LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+            _log_fh = open(LOG_FILE, "a", encoding="utf-8")
+        except OSError:
+            _log_fh = None
+    return _log_fh
+
+
+def log(msg: str, prefix: str = "") -> None:
+    ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    tag = f" {prefix}" if prefix else ""
+    line = f"[{ts}{tag}] {msg}"
+    print(line, flush=True)
+    fh = _get_fh()
+    if fh is not None:
+        try:
+            fh.write(line + "\n")
+            fh.flush()
+        except OSError:
+            pass
+
+
+def close_log() -> None:
+    global _log_fh
+    if _log_fh and not _log_fh.closed:
+        _log_fh.close()
+    _log_fh = None
+
+
+import atexit
+
+atexit.register(close_log)

@@ -15,6 +15,26 @@ import logutil
 import self_heal
 
 
+# ── 测试隔离: 缓存文件指向临时目录, 避免命中真实项目 runtime/ 下的残留缓存 ──────
+# 若命中历史缓存, self_heal() 会在 check_cache 处直接 return True,
+# 令门禁/冷却类断言失去意义, 且结果随上次运行残留而漂移(跨运行不稳定)。
+_ORIG_CACHE_FILE = self_heal._CACHE_FILE
+_TMP_CACHE_DIR: tempfile.TemporaryDirectory | None = None
+
+
+def setUpModule() -> None:
+    global _TMP_CACHE_DIR
+    _TMP_CACHE_DIR = tempfile.TemporaryDirectory()
+    self_heal._CACHE_FILE = Path(_TMP_CACHE_DIR.name) / ".heal_cache.json"
+
+
+def tearDownModule() -> None:
+    self_heal._CACHE_FILE = _ORIG_CACHE_FILE
+    if _TMP_CACHE_DIR is not None:
+        _TMP_CACHE_DIR.cleanup()
+
+
+
 class TestRedact(unittest.TestCase):
     def test_phone(self):
         self.assertNotIn("13800138000", self_heal._redact("联系 13800138000 号"))
@@ -572,6 +592,7 @@ class TestEngineSelection(unittest.TestCase):
 
     def test_run_agent_uses_glm_by_default(self):
         with (
+            patch.object(self_heal, "_config", return_value={}),
             patch.object(self_heal, "_run_glm", return_value="glm") as glm,
             patch.object(self_heal, "_run_opencode", return_value="oc") as oc,
             patch.object(self_heal, "_run_pi", return_value="pi") as pi,
@@ -583,6 +604,7 @@ class TestEngineSelection(unittest.TestCase):
 
     def test_vision_uses_glm_by_default(self):
         with (
+            patch.object(self_heal, "_config", return_value={}),
             patch.object(self_heal, "_vision_diagnose_glm", return_value="d") as glm,
             patch.object(self_heal, "_vision_diagnose_opencode") as oc,
         ):

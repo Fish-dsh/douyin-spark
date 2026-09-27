@@ -24,6 +24,7 @@ import subprocess
 import sys
 import time
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 from logutil import log
@@ -340,7 +341,7 @@ _PI_CMD = "pi"
 # 前置条件: 各机 ~/.pi/agent/auth.json 内有 deepseek 的 api_key(或 DEEPSEEK_API_KEY 环境变量)。
 _PI_PROVIDER = "deepseek"
 _PI_MODEL = "deepseek-flash"
-_PI_THINKING = "high"
+_PI_THINKING = "max"
 _PI_TOOLS = "read,write,edit,bash,grep,find,ls"
 _PI_TIMEOUT_SEC = 600
 _DRY_RUN_TIMEOUT_SEC = 600
@@ -382,7 +383,7 @@ def _config() -> dict:
 
 
 def _engine(cfg: dict | None = None) -> str:
-    """AI 引擎: agnes(快速免费, 默认) > glm > opencode(Zen免费) > pi(deepseek付费)。"""
+    """AI 引擎: 取 config.json 的 self_heal_engine ∈ {pi, glm, agnes, opencode}; 无配置兜底 GLM(免费)。"""
     eng = str((cfg or _config()).get("self_heal_engine") or "").strip().lower()
     if eng in (_ENGINE_AGNES, _ENGINE_PI, _ENGINE_OPENCODE):
         return eng
@@ -1080,11 +1081,104 @@ def _run_agnes(bundle: str) -> str:
     return ""
 
 
+def _run_agnes_parallel(bundle: str, max_workers: int = 2) -> str:
+    """并行子代理: 用 ThreadPoolExecutor 跑多角色 AGNES 调用(并发上限 2), 合并结果后返回。
+
+    并发上限 2: AGNES 免费端点并发超 2 会 429/1302/1305, 故 max_workers=2 而非角色数。
+    角色:
+      - scout : 收集上下文、定位根因
+      - worker: 直接生成修复代码改动
+      - expert: 审查前两步方案, 给出最终决策
+
+    合并策略: 以 expert 结论为主, 取三者共有的 root_cause, 合并 changes 列表去重,
+    verified 取任一子代理为 True 即视为通过; 全部失败才返回空串。
+    """
+    roles = [
+        (
+            "scout",
+            "你扮演 scout 角色。请仔细阅读以下故障上下文, 精准定位根因, 列出需要修改的文件和函数名称即可, 不要输出完整代码。",
+        ),
+        (
+            "worker",
+            "你扮演 worker 角色。请仔细阅读以下故障上下文, 直接给出修复代码的改动建议。",
+        ),
+        (
+            "expert",
+            "你扮演 expert 角色。请先审阅其他代理的分析与改动建议, 再综合给出最终决策: 根因 + 完整改动列表 + 验证结论。",
+        ),
+    ]
+
+    def _run_one(role: str, bundle: str) -> tuple[str, str]:
+        prefixed = f"你是 {role} 角色。{bundle}"
+        out, _ = _run_pi_diag(
+            prefixed,
+            provider=_AGNES_PROVIDER,
+            model=_AGNES_MODEL,
+            thinking=_AGNES_THINKING,
+        )
+        return role, out
+
+    futures = {}
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        for role, prefix in roles:
+            futures[pool.submit(_run_one, role, bundle)] = role
+        results: dict[str, str] = {}
+        for fut in as_completed(futures):
+            role, out = fut.result()
+            if out:
+                results[role] = out
+
+    if not results:
+        return ""
+
+    # 合并报告
+    all_root_causes = []
+    all_changes: list[str] = []
+    any_verified = False
+    all_conclusions = []
+    for role, text in results.items():
+        rpt = _parse_report(text)
+        if rpt["root_cause"]:
+            all_root_causes.append(rpt["root_cause"])
+        all_changes.extend(rpt["changes"])
+        if rpt["verified"]:
+            any_verified = True
+        if rpt["conclusion"]:
+            all_conclusions.append(f"[{role}] {rpt['conclusion']}")
+
+    merged = {
+        "root_cause": "\n".join(set(all_root_causes)) if all_root_causes else "",
+        "changes": list(dict.fromkeys(all_changes)),  # 去重保留顺序
+        "verified": any_verified,
+        "conclusion": "\n".join(all_conclusions),
+    }
+    # 用 _parse_report 的格式输出, 方便自愈解析
+    lines = [
+        "## 根因",
+        merged["root_cause"],
+        "## 改动",
+    ]
+    for c in merged["changes"]:
+        lines.append(f"- {c}")
+    lines.append("## 验证")
+    if merged["verified"]:
+        lines.append("通过")
+    lines.append("## 结论")
+    lines.append(merged["conclusion"])
+    return "\n".join(lines)
+
+
 def _run_agent(bundle: str) -> str:
-    """按配置选 AI 引擎: 默认 agnes(快速), 备选 glm(GLM免费)/opencode(Zen免费)/pi(deepseek付费)。"""
+    """按 config.json 的 self_heal_engine 选 AI 引擎: pi(deepseek, 本部署默认) / glm / agnes / opencode。
+
+    agnes 引擎尝试并行子代理(并发上限 2, 避免费端点 429), 全部失败时回退串行单代理。
+    """
     eng = _engine()
     if eng == _ENGINE_AGNES:
-        return _run_agnes(bundle)
+        out = _run_agnes_parallel(bundle)
+        if out:
+            return out
+        return _run_agnes(bundle)  # 并行失败, 回退串行
     if eng == _ENGINE_PI:
         return _run_pi(bundle)
     if eng == _ENGINE_OPENCODE:

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from rustwright.sync_api import Page
 
-from logutil import log
+from .logutil import log
 
 from .debug import dump_page
 from .finder import find
@@ -58,28 +58,42 @@ _JS_LAST_MSG = """
 }
 """
 
-_JS_INJECT_AND_ENTER = """
+_JS_INJECT_AND_SEND = """
 ({text}) => {
   const box = document.querySelector('[contenteditable="true"]')
     || document.querySelector('textarea')
     || [...document.querySelectorAll('div')].find(e => e.isContentEditable);
-  if (!box) return false;
+  if (!box) return {ok: false, reason: 'no_box'};
   box.focus();
   try { box.click(); } catch (e) {}
+  // 全选清空
   const sel = window.getSelection();
   const range = document.createRange();
   range.selectNodeContents(box);
   sel.removeAllRanges();
   sel.addRange(range);
+  // 插入文字
   let inserted = false;
   try { inserted = document.execCommand('insertText', false, text); } catch (e) { inserted = false; }
-  if (!inserted || !(box.textContent || '').includes(text)) box.textContent = text;
+  if (!inserted || !(box.textContent || '').includes(text)) {
+    box.textContent = text;
+  }
+  // 触发 input 事件(抖音依赖此事件更新内部状态)
   box.dispatchEvent(new Event('input', { bubbles: true }));
   box.dispatchEvent(new Event('change', { bubbles: true }));
-  try {
-    box.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
-  } catch (e) {}
-  return true;
+  box.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
+  // 查找并点击发送按钮(比 keyboard.press('Enter') 更可靠)
+  const sendBtn = Array.from(document.querySelectorAll('button, span, div, svg'))
+    .find(e => {
+      const t = (e.textContent || '').trim();
+      return t === '发送' || t === 'send' || t === '发送 »';
+    });
+  let btnClicked = false;
+  if (sendBtn) {
+    try { sendBtn.click(); btnClicked = true; }
+    catch(e) {}
+  }
+  return { ok: true, btnClicked };
 }
 """
 
@@ -109,44 +123,84 @@ def try_send_button_or_enter(page: Page) -> bool:
 
 
 def send_message(page: Page, text: str):
-    """发送一条消息; 返回 (是否已尝试发送, 生效策略描述)。"""
+    """发送一条消息; 返回 (是否已尝试发送, 生效策略描述)。
+
+    优先使用 JS 注入 + 发送按钮点击(比 keyboard.type 更可靠, 尤其在表情按钮点击后焦点漂移的场景)。
+    """
+    # 先确保输入框可见可用
     box = find(page, INPUT_SELECTORS)
     if box is None:
-        return False, "策略A/B均失败: 未定位到输入框"
+        return False, "未定位到输入框"
+
+    # 策略A: JS 注入 + 发送按钮点击 (最可靠)
+    try:
+        result = page.evaluate(_JS_INJECT_AND_SEND, {"text": text})
+        if result.get("ok"):
+            if result.get("btnClicked"):
+                log("[发送] 策略A 生效: JS注入+发送按钮点击")
+            else:
+                log("[发送] 策略A 生效: JS注入+文本(input事件已触发)")
+                # JS 没找到发送按钮, 尝试 Playwright 的发送按钮查找
+                try_send_button_or_enter(page)
+            return True, "策略A 生效: JS注入+发送"
+        else:
+            log(f"[发送] 策略A JS注入失败: {result.get('reason', 'unknown')}")
+    except Exception as exc:
+        log(f"[发送] 策略A JS注入异常: {exc}")
+
+    # 策略B: 点击输入框 + keyboard.type (兜底)
     try:
         box.click(timeout=3000)
-        log("[发送] 策略A: 已点击输入框, 开始键盘输入")
+        page.wait_for_timeout(200)
+        log("[发送] 策略B: 已点击输入框, 开始键盘输入")
         page.keyboard.type(text, delay=30)
         try_send_button_or_enter(page)
-        return True, "策略A 生效: click + keyboard.type + 发送按钮/Enter"
-    except Exception as exc:
-        log(f"[发送] 策略A 失败: {exc}")
-    try:
-        ok = page.evaluate(_JS_INJECT_AND_ENTER, {"text": text})
-        log(f"[发送] 策略B 生效: JS 注入+input 事件 (exec={ok})")
-        press_enter(page)
-        return True, "策略B 生效: JS 注入文本 + Enter"
+        return True, "策略B 生效: click + keyboard.type + 发送按钮/Enter"
     except Exception as exc:
         log(f"[发送] 策略B 失败: {exc}")
+
     return False, "策略A/B均失败"
 
 
-def confirm_send(page: Page, text: str):
-    """发送后确认; 返回 (是否确认成功, 描述)。"""
-    try:
-        page.wait_for_timeout(500)
-        empty = bool(page.evaluate(_JS_BOX_EMPTY))
-        last = str(page.evaluate(_JS_LAST_MSG) or "")
-        if empty and last and text in last:
-            return True, f"确认成功: 输入框清空且最新消息匹配 (最新消息: {last[:30]!r})"
-        if empty:
-            return True, f"确认成功: 输入框已清空 (最新消息: {last[:30]!r})"
-        if last and text in last:
-            return True, f"确认成功: 最新消息包含文案 (最新消息: {last[:30]!r})"
-        preview = last[:30] if last else "(空)"
-        return False, f"未能确认发送 (输入框未清空, 最新消息: {preview!r})"
-    except Exception as exc:
-        return False, f"确认发送时出错: {exc}"
+def confirm_send(page: Page, text: str, retries: int = 5):
+    """发送后确认; 返回 (是否确认成功, 描述)。
+
+    重试多次以提高准确率: 有时消息刚发出, DOM 尚未更新。
+    首次检查前等待 1.5s，后续每次等待 1s。
+    """
+    # 首次检查前多等一会儿，给 DOM 更新时间
+    page.wait_for_timeout(1500)
+    for i in range(retries):
+        if i > 0:
+            page.wait_for_timeout(1000)
+        try:
+            empty = bool(page.evaluate(_JS_BOX_EMPTY))
+            last = str(page.evaluate(_JS_LAST_MSG) or "")
+            if empty and last and text in last:
+                return (
+                    True,
+                    f"确认成功: 输入框清空且最新消息匹配 (最新消息: {last[:30]!r})",
+                )
+            if empty:
+                return True, f"确认成功: 输入框已清空 (最新消息: {last[:30]!r})"
+            if last and text in last:
+                return True, f"确认成功: 最新消息包含文案 (最新消息: {last[:30]!r})"
+            if i < retries - 1:
+                log(
+                    f"[确认] 第{i + 1}次检查未确认, 等待后重试 (最新消息: {last[:30]!r})"
+                )
+            else:
+                preview = last[:30] if last else "(空)"
+                log(
+                    f"[确认] {retries}次检查均未确认 (输入框未清空, 最新消息: {preview!r})"
+                )
+                return False, f"未能确认发送 (输入框未清空, 最新消息: {preview!r})"
+        except Exception as exc:
+            if i < retries - 1:
+                log(f"[确认] 第{i + 1}次检查异常: {exc}, 重试")
+            else:
+                return False, f"确认发送时出错: {exc}"
+    return False, "确认发送超时"
 
 
 def xpath_text_literal(text: str) -> str:
