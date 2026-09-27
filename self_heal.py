@@ -1169,20 +1169,37 @@ def _run_agnes_parallel(bundle: str, max_workers: int = 2) -> str:
 
 
 def _run_agent(bundle: str) -> str:
-    """按 config.json 的 self_heal_engine 选 AI 引擎: pi(deepseek, 本部署默认) / glm / agnes / opencode。
+    """按 config.json 的 self_heal_engine 选主引擎; 主引擎无产出时按 fallback 链依次兜底。
 
-    agnes 引擎尝试并行子代理(并发上限 2, 避免费端点 429), 全部失败时回退串行单代理。
+    fallback 链 = 主引擎优先, 其余引擎按"稳 -> 快 -> 省"排序逐个尝试,
+    **全部引擎都无产出才返回空串**(交由外层回滚)。这样单点模型不可用
+    (限流 / 余额耗尽 / 端点故障)时, 自愈仍有其他引擎可完成本轮修复。
     """
-    eng = _engine()
-    if eng == _ENGINE_AGNES:
-        out = _run_agnes_parallel(bundle)
+    primary = _engine()
+    chain = [primary] + [
+        e for e in (_ENGINE_PI, _ENGINE_GLM, _ENGINE_AGNES, _ENGINE_OPENCODE) if e != primary
+    ]
+    for idx, eng in enumerate(chain):
+        if idx:
+            log(f"[heal] 引擎 {chain[idx - 1]} 无产出, 回落到 {eng}")
+        out = _run_engine(eng, bundle)
         if out:
+            if idx:
+                log(f"[heal] 引擎 {eng} 兜底成功")
             return out
-        return _run_agnes(bundle)  # 并行失败, 回退串行
+    log("[heal] 所有引擎均无产出, 放弃本轮自愈")
+    return ""
+
+
+def _run_engine(eng: str, bundle: str) -> str:
+    """按引擎名分发到对应实现; agnes 先试并行子代理, 无产出再回退串行单代理。"""
     if eng == _ENGINE_PI:
         return _run_pi(bundle)
     if eng == _ENGINE_OPENCODE:
         return _run_opencode(bundle)
+    if eng == _ENGINE_AGNES:
+        out = _run_agnes_parallel(bundle)
+        return out if out else _run_agnes(bundle)
     return _run_glm(bundle)
 
 
