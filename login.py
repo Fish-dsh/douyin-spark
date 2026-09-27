@@ -114,6 +114,19 @@ def _body_text(page: Page, limit: int = 400) -> str:
         return ""
 
 
+def _raw_text(page: Page, limit: int = 4000) -> str:
+    """取全量文本(textContent) —— 覆盖 innerText 拿不到的隐藏/未展开节点。
+
+    抖音登录页把"扫码登录/验证码登录"等文案放在未展开容器里, innerText 看不到,
+    导致 is_logged_in 退回"有 cookie 即已登录"的误判。
+    """
+    try:
+        text = page.evaluate("() => document.body.textContent") or ""
+        return " ".join(str(text).split())[:limit] if text else ""
+    except Exception:
+        return ""
+
+
 def _panel_text(page: Page, limit: int = 200) -> str:
     area = page.query_selector("#login-panel") or page.query_selector("#login")
     if not area:
@@ -156,6 +169,12 @@ def is_logged_in(page: Page) -> bool:
 
     snippet = _body_text(page, 600)
     text_hit = any(m in snippet for m in LOGIN_TEXT_MARKS)
+    if not text_hit:
+        # innerText 看不到隐藏/未展开的登录面板; 用 textContent 复核一次
+        raw_snippet = _raw_text(page)
+        if any(m in raw_snippet for m in LOGIN_TEXT_MARKS):
+            text_hit = True
+            _log("[detect] innerText 未含登录文案, 但 textContent 命中 -> 判为登录页")
 
     _log(
         f"[detect] url={url} | login_panel={panel_hit} | qrcode={qr_hit} "

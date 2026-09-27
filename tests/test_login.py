@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import login
+
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -69,3 +71,42 @@ class TestAutoLoginStoragePath(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestLoginPageNotMisjudgedAsLoggedIn(unittest.TestCase):
+    """登录页文案藏在隐藏节点里时, 不得因 cookie 存在而误判为已登录。"""
+
+    def _page(self, inner: str, content: str, cookies: list[dict] | None = None):
+        page = MagicMock()
+        page.url = "https://www.douyin.com/chat"
+
+        def _eval(script: str):
+            if "innerText" in script:
+                return inner
+            if "textContent" in script:
+                return content
+            return ""
+
+        page.evaluate.side_effect = _eval
+        page.context.cookies.return_value = cookies or [
+            {"name": "sessionid", "value": "x"},
+            {"name": "sessionid_ss", "value": "y"},
+            {"name": "uid_tt", "value": "z"},
+        ]
+        return page
+
+    def test_hidden_login_panel_makes_it_not_logged_in(self):
+        """innerText 看不到登录文案, 但 textContent 有 -> 判定未登录。"""
+        page = self._page(
+            inner="抖音聊天 登录后免费畅享高清视频",          # 可见文本里没有标记词
+            content="抖音聊天 扫码登录 验证码登录 登录即代表同意用户协议",  # 隐藏节点里有
+        )
+        with patch.object(login, "_any", return_value=False):
+            self.assertFalse(login.is_logged_in(page))
+
+    def test_real_logged_in_still_true(self):
+        """真正登录时(用户信息可见, 页面无登录文案)仍判定已登录。"""
+        page = self._page(inner="抖音 消息 好友列表", content="抖音 消息 好友列表")
+        # _any 依次被调用: LOGIN_PANEL / QR_CODE / USER_INFO -> 仅 user_info 命中
+        with patch.object(login, "_any", side_effect=[False, False, True]):
+            self.assertTrue(login.is_logged_in(page))
