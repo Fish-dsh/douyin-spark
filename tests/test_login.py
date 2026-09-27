@@ -110,3 +110,28 @@ class TestLoginPageNotMisjudgedAsLoggedIn(unittest.TestCase):
         # _any 依次被调用: LOGIN_PANEL / QR_CODE / USER_INFO -> 仅 user_info 命中
         with patch.object(login, "_any", side_effect=[False, False, True]):
             self.assertTrue(login.is_logged_in(page))
+
+
+class TestWaitForContentBeforeDetect(unittest.TestCase):
+    """骨架阶段不得判定 —— 必须先等页面出现实质内容。"""
+
+    def test_waits_until_content_then_detects_login_page(self):
+        page = MagicMock()
+        page.url = "https://www.douyin.com/chat"
+        texts = ["开启读屏标签 读屏标签已关闭", "登录后免费畅享高清视频 扫码登录 验证码登录 登录即代表同意用户协议"]
+        calls = {"n": 0}
+
+        def _eval(script: str):
+            if "innerText" in script:
+                i = min(calls["n"], len(texts) - 1)
+                calls["n"] += 1
+                return texts[i]
+            if "textContent" in script:
+                return texts[-1]
+            return ""
+
+        page.evaluate.side_effect = _eval
+        page.context.cookies.return_value = [{"name": "sessionid", "value": "x"}]
+        with patch.object(login, "_any", return_value=False):
+            self.assertFalse(login.is_logged_in(page))
+        self.assertGreaterEqual(calls["n"], 2, "应至少读取两次文本(等待内容)")

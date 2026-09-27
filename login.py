@@ -114,6 +114,25 @@ def _body_text(page: Page, limit: int = 400) -> str:
         return ""
 
 
+# 页面出现实质内容的文本量阈值(骨架阶段仅十几字符)
+_CONTENT_MIN_CHARS = 80
+_CONTENT_WAIT_ROUNDS = 24  # 24 * 500ms = 12s 上限
+
+
+def _wait_for_content(page: Page) -> None:
+    """等待页面渲染出实质内容; 超时即返回(不阻塞, 交由后续判定兜底)。"""
+    for _ in range(_CONTENT_WAIT_ROUNDS):
+        try:
+            if len(_body_text(page, 4000)) >= _CONTENT_MIN_CHARS:
+                return
+        except Exception:
+            return
+        try:
+            page.wait_for_timeout(500)
+        except Exception:
+            return
+
+
 def _raw_text(page: Page, limit: int = 4000) -> str:
     """取全量文本(textContent) —— 覆盖 innerText 拿不到的隐藏/未展开节点。
 
@@ -158,6 +177,10 @@ def is_logged_in(page: Page) -> bool:
     3. 出现用户头像等信息元素, 或 douyin 会话 cookie 存在 -> 已登录
     每轮输出 URL、选择器命中情况与文本片段, 便于调试。
     """
+    # 页面骨架阶段 innerText 只有导航文案("开启读屏标签"等), 此时判定必然误判;
+    # 等出现实质内容(或超时)再检测 —— 实测骨架到渲染完成相差约 37s。
+    _wait_for_content(page)
+
     url = page.url
     path = url.removeprefix("https://www.douyin.com").split("?", 1)[0].rstrip("/")
     path_logged = any(path.startswith(p) for p in LOGGED_URL_PREFIXES)
