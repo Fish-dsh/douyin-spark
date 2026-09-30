@@ -30,7 +30,10 @@ LAUNCH_ARGS = [
     "--renderer-process-limit=1",
 ]
 
-_BLOCKED_TYPES = {"media"}
+# 拦截 image/font: 发现/发送策略只用 DOM class/innerText, 不依赖图片与字体
+# 渲染(2026-09-30 实测板子内存峰值 ~1.2GB, available 仅剩 231MB, 贴近 415MB
+# 崩溃线; 图片资源是软渲染下的大头, 拦掉可显著降 RSS)
+_BLOCKED_TYPES = {"media", "image", "font"}
 
 # 无物理 GPU 的虚拟显示(Xvfb)下 headed 模式必需: 保留软件光栅器 + 固定
 # SwiftShader GL, 否则重型页面(抖音/chat)合成器挂死、body 仅留 a11y 标签、
