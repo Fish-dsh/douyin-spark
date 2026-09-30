@@ -42,7 +42,7 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-BASE_DIR = Path(__file__).resolve().parent
+BASE_DIR = Path(__file__).resolve().parent.parent
 STATE_FILE = BASE_DIR / "runtime" / "state.json"
 LOG_FILE = BASE_DIR / "runtime" / "spark.log"
 CONFIG_FILE = BASE_DIR / "config.json"
