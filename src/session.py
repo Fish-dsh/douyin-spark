@@ -74,14 +74,32 @@ def block_resources(page: Page) -> None:
     page.route("**/*", _route)
 
 
+def _read_meminfo() -> dict:
+    """读取 /proc/meminfo 为 {键: kB 值}; 读取失败抛异常。"""
+    with open("/proc/meminfo", encoding="utf-8") as f:
+        info = {}
+        for line in f:
+            k, _, v = line.partition(":")
+            info[k.strip()] = int(v.strip().split()[0])
+    return info
+
+
+def available_mb() -> float | None:
+    """当前可用内存(MB, 取 /proc/meminfo 的 MemAvailable); 读不到返回 None。
+
+    供调度器决定是否回收复用的浏览器实例(见 config.browser_recycle_mem_mb)。
+    """
+    try:
+        kb = _read_meminfo().get("MemAvailable")
+    except Exception:
+        return None
+    return kb / 1024 if kb else None
+
+
 def memory_report(tag: str) -> None:
     """记录当前内存使用（帮助定位内存问题）。"""
     try:
-        with open("/proc/meminfo", encoding="utf-8") as f:
-            info = {}
-            for line in f:
-                k, _, v = line.partition(":")
-                info[k.strip()] = int(v.strip().split()[0])
+        info = _read_meminfo()
         mem = info.get("MemTotal", 0) / 1024
         free = info.get("MemAvailable", 0) / 1024
         log(f"[mem:{tag}] {free:.0f}/{mem:.0f} MB available")

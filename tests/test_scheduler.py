@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import ANY, MagicMock, call, patch
 
 from src.config import in_window
+from src.discovery import RenderHangDetected
 from src.scheduler import (
     _HEALABLE_ERRORS,
     _heal_after_send_failure,
@@ -129,6 +130,20 @@ class TestProcessFriend(unittest.TestCase):
         self.assertEqual(status, "ok")
         self.assertFalse(sent)
 
+    @patch("src.scheduler.wait_chat_ui", return_value=True)
+    @patch("src.scheduler.wait_chat_list", return_value=False)
+    def test_process_friend_raises_on_render_hang(self, mock_wait_list, mock_wait_ui):
+        """列表超时且 body 全空 → 抛 RenderHangDetected, 绝不在残缺页面上继续点击。"""
+        with (
+            patch("src.login.is_logged_in", return_value=True),
+            patch("src.scheduler.page_render_state", return_value="blank"),
+            patch("src.scheduler.click_friend") as mock_click,
+            self.assertRaises(RenderHangDetected),
+        ):
+            process_friend(self.page, self.cfg, "好友J", False)
+
+        mock_click.assert_not_called()
+
 
 class TestHealableErrors(unittest.TestCase):
     def test_healable_errors_tuple(self):
@@ -220,6 +235,7 @@ class TestRunBrowserReuse(unittest.TestCase):
             with (
                 patch("sys.argv", ["spark.py", "--force"]),
                 patch("src.scheduler.load_config", return_value=self.cfg),
+                patch("src.scheduler.available_mb", return_value=2048),
                 patch(
                     "src.scheduler.load_state",
                     return_value={"date": "2026-08-13", "sent": []},
@@ -250,6 +266,84 @@ class TestRunBrowserReuse(unittest.TestCase):
             final_call = mock_close.call_args_list[-1]
             self.assertEqual(final_call.args[0], shared_browser_obj)
             self.assertIsNone(final_call.args[1])
+
+    @patch("src.scheduler.memory_report")
+    @patch("src.scheduler.save_session_state")
+    @patch("src.scheduler.process_friend", return_value=("ok", True))
+    def test_recycles_shared_browser_when_memory_low(
+        self, mock_process, mock_save, mock_mem
+    ):
+        """剩余内存低于阈值: 回收共享实例, 下个好友冷启动; 内存够则一直复用。"""
+        created = []
+
+        def fake_open(p, cfg, account, browser=None):
+            if browser is None:
+                nb = MagicMock()
+                created.append(nb)
+                return nb, MagicMock(), MagicMock()
+            return browser, MagicMock(), MagicMock()
+
+        with (
+            patch("src.scheduler.close_session") as mock_close,
+            patch("sys.argv", ["spark.py", "--force"]),
+            patch("src.scheduler.load_config", return_value=self.cfg),
+            patch("src.scheduler.available_mb", return_value=120),
+            patch(
+                "src.scheduler.load_state",
+                return_value={"date": "2026-08-13", "sent": []},
+            ),
+            patch("src.scheduler.write_state"),
+            patch("src.scheduler.open_session", side_effect=fake_open) as mock_open,
+            patch("src.scheduler.discover_pending_friends", return_value=["A", "B"]),
+        ):
+            run()
+
+        # 发现1 + 好友A冷启动1 + 回收后好友B冷启动1 = 3 次全新启动
+        self.assertEqual(len(created), 3)
+        # 好友B 不复用已回收的实例(否则就是"内存不够仍硬撑")
+        self.assertIsNone(mock_open.call_args_list[2].kwargs.get("browser"))
+        # 好友A 用的实例确实被关掉(browser, None), 不是仅关 context
+        self.assertIn(call(created[1], None), mock_close.call_args_list)
+
+    @patch("src.scheduler.memory_report")
+    @patch("src.scheduler.save_session_state")
+    def test_render_hang_retries_without_ai_heal(self, mock_save, mock_mem):
+        """发送阶段渲染挂死: 重开会话重试一次, 且不触发 AI 自愈(与发现阶段同口径)。"""
+        created = []
+
+        def fake_open(p, cfg, account, browser=None):
+            if browser is None:
+                nb = MagicMock()
+                created.append(nb)
+                return nb, MagicMock(), MagicMock()
+            return browser, MagicMock(), MagicMock()
+
+        with (
+            patch("src.scheduler.close_session"),
+            patch("src.scheduler.self_heal") as mock_heal,
+            patch("src.scheduler.free_page_memory"),
+            patch(
+                "src.scheduler.process_friend",
+                side_effect=[RenderHangDetected("body 全空"), ("ok", True)],
+            ),
+            patch("sys.argv", ["spark.py", "--force"]),
+            patch("src.scheduler.load_config", return_value=self.cfg),
+            patch("src.scheduler.available_mb", return_value=2048),
+            patch(
+                "src.scheduler.load_state",
+                return_value={"date": "2026-08-13", "sent": []},
+            ),
+            patch("src.scheduler.write_state"),
+            patch("src.scheduler.open_session", side_effect=fake_open) as mock_open,
+            patch("src.scheduler.discover_pending_friends", return_value=["A"]),
+        ):
+            run()
+
+        mock_heal.assert_not_called()
+        # 发现1 + 好友A首启1 + 挂死重试重建1 = 3 次全新启动
+        self.assertEqual(len(created), 3)
+        # 重试必须重开会话, 不能复用挂死的共享实例
+        self.assertIsNone(mock_open.call_args_list[2].kwargs.get("browser"))
 
     @patch("src.scheduler.memory_report")
     @patch("src.scheduler.save_session_state")
@@ -493,7 +587,7 @@ class TestRunVerifySend(unittest.TestCase):
 
 
 class TestRunDefaultBrowser(unittest.TestCase):
-    """reuse=False 默认路径: 每好友独立浏览器, 每次都全新启动。"""
+    """reuse=False 路径: 每好友独立浏览器, 每次都全新启动。"""
 
     def setUp(self):
         self.p = MagicMock()
@@ -502,6 +596,7 @@ class TestRunDefaultBrowser(unittest.TestCase):
         self.mock_playwright.return_value.__enter__.return_value = self.p
         self.cfg = {
             "send_window": {"start": "23:30", "end": "00:30"},
+            "browser_reuse": False,
             "accounts": [{"name": "main", "account": "a", "password": "b"}],
         }
         self.addCleanup(self.patcher_playwright.stop)
