@@ -29,7 +29,7 @@ from pathlib import Path
 
 from logutil import log
 
-_PROJECT_DIR = Path(__file__).resolve().parent
+_PROJECT_DIR = Path(__file__).resolve().parent.parent
 _COOLDOWN_FILE = _PROJECT_DIR / "runtime" / ".heal_cooldown"
 _CACHE_FILE = (
     _PROJECT_DIR / "runtime" / ".heal_cache"
