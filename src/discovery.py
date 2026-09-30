@@ -16,10 +16,20 @@ from spark_status import (
 
 from .config import CHAT_URL
 from .debug import dump_page
+from .finder import page_render_state
 
 
 class HealRetryFailed(Exception):
     """自愈成功但本进程内重试发现仍失败; 调用方应冷启动重跑(退出码 3)。"""
+
+
+class RenderHangDetected(Exception):
+    """页面 body 全空(渲染挂死): 瞬时环境问题, 应重开会话而非触发 AI 自愈。
+
+    2026-09-30 事故: headless 渲染挂死 → 发现策略全未命中 → 抛 SparkDiscoveryError
+    → 误触发 AI 自愈(GLM 429 重试 35 分钟, 根因错判)。本异常用于在三态判别中
+    把「渲染挂死」从「选择器失效」里剥离出来。
+    """
 
 
 def discover_pending_friends(
@@ -36,7 +46,13 @@ def discover_pending_friends(
     try:
         discovered = discover_friends_with_spark(page)
     except SparkDiscoveryError as exc:
-        log(f"[heal] 火花发现策略全失效, 触发 AI 自愈: {exc}")
+        # 三态判别: body 全空 = 渲染挂死(瞬时, 重开会话即可, 不烧 AI);
+        # body 有内容但策略全未命中 = 疑似选择器失效(才走 AI 自愈)。
+        if page_render_state(page) == "blank":
+            raise RenderHangDetected(
+                f"发现策略全未命中且页面 body 全空(渲染挂死, 非选择器问题): {exc}"
+            ) from exc
+        log(f"[heal] 火花发现策略全失效(页面有内容, 疑似选择器失效), 触发 AI 自愈: {exc}")
         shot = dump_page(page)
         if self_heal(
             "discover", str(exc), extra="好友发现返回空", screenshot_path=shot

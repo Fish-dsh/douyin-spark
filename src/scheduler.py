@@ -10,9 +10,6 @@ from datetime import datetime
 
 from rustwright.sync_api import sync_playwright
 
-from .logutil import log
-from .self_heal import self_heal
-
 from . import streak_history
 from .config import (
     CHAT_URL,
@@ -23,8 +20,10 @@ from .config import (
     load_state,
     write_state,
 )
-from .discovery import HealRetryFailed, discover_pending_friends
-from .finder import wait_chat_list, wait_chat_ui
+from .discovery import HealRetryFailed, RenderHangDetected, discover_pending_friends
+from .finder import page_render_state, wait_chat_list, wait_chat_ui
+from .logutil import log
+from .self_heal import self_heal
 from .sender import click_friend, confirm_send, send_message, send_sticker
 from .session import (
     close_session,
@@ -161,6 +160,91 @@ def has_login_state(account: dict) -> bool:
         return False
 
 
+def _discover_with_hang_retry(
+    p2, cfg: dict, account: dict, state: dict, today: str, force: bool, dry_run: bool
+) -> tuple[list[str], int]:
+    """发现阶段(含渲染挂死重开重试)。
+
+    渲染挂死(body 全空)是瞬时环境问题: 重开会话重试 1-2 次, 不触发 AI 自愈
+    (2026-09-30 事故: 渲染挂死被误判为选择器失效, 白烧 35 分钟 API)。
+
+    返回 (pending, 退出码): 退出码 0 = 发现成功(pending 可为空);
+    1 = 渲染挂死重开仍空白/一般异常; 3 = 自愈后重试仍失败(需冷启动重跑)。
+    KeyboardInterrupt 不在此捕获, 交由调用方统一处理(与原行为一致)。
+    """
+    _HANG_RETRIES = 2
+    hang_retries = 0
+    browser = context = page = None
+    while True:
+        try:
+            browser, context, page = open_session(p2, cfg, account)
+            if not wait_chat_list(page) and page_render_state(page) == "blank":
+                raise RenderHangDetected("会话列表超时且页面 body 全空(渲染挂死)")
+            log("[wait] 聊天列表已就绪")
+            pending = discover_pending_friends(page, cfg, state, today, force, dry_run)
+            if pending:
+                save_session_state(context, account, tag=" (发现阶段)")
+            close_session(browser, context)
+            memory_report("discovery-closed")
+            return pending, 0
+        except RenderHangDetected as exc:
+            hang_retries += 1
+            close_session(browser, context)
+            browser = context = page = None
+            memory_report("discovery-render-hang")
+            if hang_retries > _HANG_RETRIES:
+                log(
+                    f"[ERROR] 渲染挂死重开 {_HANG_RETRIES} 次仍空白, 放弃本账号"
+                    f"(瞬时环境问题, 不触发 AI 自愈): {exc}"
+                )
+                return [], 1
+            log(
+                f"[warn] 检测到渲染挂死, 重开会话重试 {hang_retries}/{_HANG_RETRIES}: {exc}"
+            )
+        except HealRetryFailed as exc:
+            log(f"自愈后重试仍失败, 返回码 3 交由 cron 脚本冷启动重跑: {exc}")
+            close_session(browser, context)
+            return [], 3
+        except Exception as exc:
+            log(f"发现阶段异常: {exc}")
+            from .debug import dump_page
+
+            dump_page(page)
+            close_session(browser, context)
+            return [], 1
+
+
+def _coverage_gate(account_name: str, pending: list[str], state: dict) -> int:
+    """P5 发现覆盖对照门禁。返回 0(继续正常流程) 或 3(自愈成功, 需冷启动重跑补发)。
+
+    近3天已续好友应再次出现在今日发现名单; 缺失 = 疑似列表漏检
+    (2026-09-29「抵不过你眉眼带笑」事故: 列表文本有火花但 class 策略漏检)。
+    护栏: ①当晚有其他好友正常发现(pending 非空, 由调用方保证)
+    ②per-account 24h 冷却 ③走现有自愈链路, 成功后 rc=3 冷启动重跑当晚补发。
+    """
+    if not pending:
+        return 0
+    missing = streak_history.check_recent_coverage(
+        account_name, list(pending) + list(state.get("sent", []))
+    )
+    if not missing:
+        return 0
+    if streak_history.coverage_heal_on_cooldown(account_name):
+        log("[streak-history] 覆盖缺失自愈 24h 冷却中, 仅告警不重触")
+        return 0
+    streak_history.record_coverage_heal(account_name)
+    log("[heal] 发现覆盖缺失, 触发 AI 自愈(现有发现自愈链路)")
+    if self_heal(
+        "discover",
+        f"发现覆盖缺失: {', '.join(missing)}",
+        extra="近3天已续好友未出现在今日发现列表, 疑似列表漏检",
+    ):
+        log("[heal] 覆盖缺失自愈完成, 返回码 3 冷启动重跑以补发")
+        return 3
+    log("[heal] 覆盖缺失自愈未通过, 继续按本次发现结果发送")
+    return 0
+
+
 def process_account(
     p,
     account: dict,
@@ -182,46 +266,33 @@ def process_account(
 
     log(f"==================== 账号: {name} ====================")
     with sync_playwright() as p2:
-        # ---- 阶段1: 发现会话 ----
-        browser = context = page = None
+        # ---- 阶段1: 发现会话(含渲染挂死重开重试) ----
         try:
-            browser, context, page = open_session(p2, cfg, account)
-            log("[wait] 聊天列表已就绪")
-
-            pending = discover_pending_friends(page, cfg, state, today, force, dry_run)
-
-            if not pending:
-                log(f"今日({today})没有需要续火花的好友, 账号 {name} 结束")
-                close_session(browser, context)
-                return 0
-
-            if not force and not in_window(now, start, end):
-                log(
-                    f"【窗口外】发现 {len(pending)} 个好友待续, 但当前不在发送窗口({start}-{end}), 跳过发送"
-                )
-                for fname in pending:
-                    log(f"  - {fname}")
-                close_session(browser, context)
-                return 0
-
-            save_session_state(context, account, tag=" (发现阶段)")
+            pending, rc = _discover_with_hang_retry(
+                p2, cfg, account, state, today, force, dry_run
+            )
         except KeyboardInterrupt:
             log("用户中断 (Ctrl+C)")
             sys.exit(130)
-        except HealRetryFailed as exc:
-            log(f"自愈后重试仍失败, 返回码 3 交由 cron 脚本冷启动重跑: {exc}")
-            close_session(browser, context)
-            return 3
-        except Exception as exc:
-            log(f"发现阶段异常: {exc}")
-            from .debug import dump_page
+        if rc != 0:
+            return rc
 
-            dump_page(page)
-            close_session(browser, context)
-            return 1
-        finally:
-            close_session(browser, context)
-            memory_report("discovery-closed")
+        if not pending:
+            log(f"今日({today})没有需要续火花的好友, 账号 {name} 结束")
+            return 0
+
+        if not force and not in_window(now, start, end):
+            log(
+                f"【窗口外】发现 {len(pending)} 个好友待续, 但当前不在发送窗口({start}-{end}), 跳过发送"
+            )
+            for fname in pending:
+                log(f"  - {fname}")
+            return 0
+
+        # ---- P5: 发现覆盖对照 ----
+        rc = _coverage_gate(name, pending, state)
+        if rc != 0:
+            return rc
 
         # ---- 发送链路门禁 (--verify-send) ----
         if verify_send:

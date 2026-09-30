@@ -131,11 +131,12 @@ class TestDiscoverPendingFriends(unittest.TestCase):
 
         self.assertEqual(pending, [])
 
+    @patch("src.discovery.page_render_state", return_value="content")
     @patch("src.discovery.discover_friends_with_spark")
     @patch("src.discovery.self_heal")
     @patch("src.discovery.dump_page")
     def test_heal_triggered_on_discovery_error(
-        self, mock_dump, mock_heal, mock_discover
+        self, mock_dump, mock_heal, mock_discover, mock_render_state
     ):
         mock_discover.side_effect = SparkDiscoveryError("三策略全未命中")
         mock_dump.return_value = "/tmp/shot.png"
@@ -163,10 +164,13 @@ class TestDiscoverPendingFriends(unittest.TestCase):
         self.assertEqual(pending, ["修复后好友"])
         mock_heal.assert_called_once()
 
+    @patch("src.discovery.page_render_state", return_value="content")
     @patch("src.discovery.discover_friends_with_spark")
     @patch("src.discovery.self_heal")
     @patch("src.discovery.dump_page")
-    def test_heal_fails_raises_original(self, mock_dump, mock_heal, mock_discover):
+    def test_heal_fails_raises_original(
+        self, mock_dump, mock_heal, mock_discover, mock_render_state
+    ):
         mock_discover.side_effect = SparkDiscoveryError("三策略全未命中")
         mock_dump.return_value = "/tmp/shot.png"
         mock_heal.return_value = False
@@ -176,11 +180,12 @@ class TestDiscoverPendingFriends(unittest.TestCase):
                 self.page, self.cfg, self.state, self.today, False, False
             )
 
+    @patch("src.discovery.page_render_state", return_value="content")
     @patch("src.discovery.discover_friends_with_spark")
     @patch("src.discovery.self_heal")
     @patch("src.discovery.dump_page")
     def test_heal_retry_failed_raises_healretryfailed(
-        self, mock_dump, mock_heal, mock_discover
+        self, mock_dump, mock_heal, mock_discover, mock_render_state
     ):
         mock_discover.side_effect = SparkDiscoveryError("三策略全未命中")
         mock_dump.return_value = "/tmp/shot.png"
@@ -269,3 +274,37 @@ class TestHealRetryFailed(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestRenderHangDetection(unittest.TestCase):
+    """P3: body 全空时发现失败应抛 RenderHangDetected(不触发 AI 自愈)。"""
+
+    def setUp(self):
+        self.page = MagicMock()
+        self.cfg = {}
+        self.state = {"date": "d", "sent": []}
+
+    @patch("src.discovery.page_render_state", return_value="blank")
+    @patch("src.discovery.discover_friends_with_spark")
+    def test_blank_raises_render_hang(self, mock_discover, _mstate):
+        from src.discovery import RenderHangDetected
+
+        mock_discover.side_effect = SparkDiscoveryError("全未命中")
+        with self.assertRaises(RenderHangDetected):
+            discover_pending_friends(
+                self.page, self.cfg, self.state, "d", False, False
+            )
+
+    @patch("src.discovery.page_render_state", return_value="content")
+    @patch("src.discovery.self_heal", return_value=False)
+    @patch("src.discovery.dump_page", return_value="")
+    @patch("src.discovery.discover_friends_with_spark")
+    def test_content_still_triggers_heal(
+        self, mock_discover, _mdump, mheal, _mstate
+    ):
+        mock_discover.side_effect = SparkDiscoveryError("全未命中")
+        with self.assertRaises(SparkDiscoveryError):
+            discover_pending_friends(
+                self.page, self.cfg, self.state, "d", False, False
+            )
+        mheal.assert_called_once()

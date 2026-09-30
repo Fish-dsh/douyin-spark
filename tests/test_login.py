@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-import login
-
 import unittest
 from unittest.mock import MagicMock, patch
 
+import login
 from login import PASSWORD_INPUT_SELECTORS, auto_login
 
 
