@@ -1,56 +1,10 @@
-"""统一日志出口: 所有模块(login/spark/未来模块)共用这一个实现.
+"""兼容垫片: 转发到根 logutil(单一实现, 与 src/self_heal.py 同法)。
 
-把日志的双写逻辑(终端 + 追加写 spark.log)收敛到单一函数, 避免多个模块
-各自实现一份导致格式/文件路径漂移。用法:
-
-    from logutil import log
-    log("hello", prefix="login")   # 输出 [YYYY-MM-DD HH:MM:SS login] hello
-
-进程内总是追加同一切口, 保证 spark.log 时序完整、单一来源。
+原为整份副本(2026-09-27 混入), 按自身位置解析 LOG_FILE → 日志分裂到
+src/runtime/spark.log; 而 scheduler 的收尾行「==== 账号 X 完成: ...」经
+`from .logutil import` 落进这份文件, health_check 只读根 runtime/spark.log
+→ 成功夜恒判「有记录但未见收尾」(2026-09-30 架构复查实证)。收敛为垫片,
+日志统一落根 runtime/spark.log, 勿再放整份副本。
 """
 
-from __future__ import annotations
-
-from datetime import datetime
-from pathlib import Path
-
-LOG_FILE = Path(__file__).resolve().parent / "runtime" / "spark.log"
-
-_log_fh = None
-
-
-def _get_fh():
-    global _log_fh
-    if _log_fh is None or _log_fh.closed:
-        try:
-            LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
-            _log_fh = open(LOG_FILE, "a", encoding="utf-8")
-        except OSError:
-            _log_fh = None
-    return _log_fh
-
-
-def log(msg: str, prefix: str = "") -> None:
-    ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    tag = f" {prefix}" if prefix else ""
-    line = f"[{ts}{tag}] {msg}"
-    print(line, flush=True)
-    fh = _get_fh()
-    if fh is not None:
-        try:
-            fh.write(line + "\n")
-            fh.flush()
-        except OSError:
-            pass
-
-
-def close_log() -> None:
-    global _log_fh
-    if _log_fh and not _log_fh.closed:
-        _log_fh.close()
-    _log_fh = None
-
-
-import atexit
-
-atexit.register(close_log)
+from logutil import LOG_FILE, log  # noqa: F401
