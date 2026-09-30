@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-import health_check
+from src import health_check
 
 
 class TestHealthCheck(unittest.TestCase):
@@ -149,7 +149,7 @@ class TestHealthCheck(unittest.TestCase):
     def test_main_exit_one_when_failed(self):
         with (
             patch("sys.argv", ["health_check.py", "--quiet"]),
-            patch("health_check.notify"),
+            patch("src.health_check.notify"),
         ):
             self.assertEqual(health_check.main(), 1)
 
@@ -158,7 +158,7 @@ class TestHealthCheck(unittest.TestCase):
         self._write_log()
         with (
             patch("sys.argv", ["health_check.py", "--quiet"]),
-            patch("health_check.notify"),
+            patch("src.health_check.notify"),
         ):
             self.assertEqual(health_check.main(), 1)
         self.assertTrue(health_check.FAIL_MARKER.is_file())
@@ -168,7 +168,7 @@ class TestHealthCheck(unittest.TestCase):
         self._write_log()
         with (
             patch("sys.argv", ["health_check.py", "--quiet"]),
-            patch("health_check.notify"),
+            patch("src.health_check.notify"),
         ):
             self.assertEqual(health_check.main(), 1)
         self.assertTrue(health_check.FAIL_MARKER.is_file())
@@ -185,7 +185,7 @@ class TestHealthCheck(unittest.TestCase):
             patch(
                 "sys.argv", ["health_check.py", "--quiet", "--notify-only-on-change"]
             ),
-            patch("health_check.notify") as mock_notify,
+            patch("src.health_check.notify") as mock_notify,
         ):
             self.assertEqual(health_check.main(), 1)
             self.assertEqual(mock_notify.call_count, 1)
@@ -245,16 +245,16 @@ class TestHeadedConfigCheck(unittest.TestCase):
 
 class TestXvfbCheck(unittest.TestCase):
     def test_skips_without_systemctl(self):
-        with patch("health_check.shutil.which", return_value=None):
+        with patch("src.health_check.shutil.which", return_value=None):
             ok, msg = health_check.check_xvfb_display()
         self.assertTrue(ok)
         self.assertIn("跳过", msg)
 
     def test_active_ok(self):
         with (
-            patch("health_check.shutil.which", return_value="/usr/bin/systemctl"),
+            patch("src.health_check.shutil.which", return_value="/usr/bin/systemctl"),
             patch(
-                "health_check.subprocess.run",
+                "src.health_check.subprocess.run",
                 return_value=MagicMock(returncode=0, stdout="active\n", stderr=""),
             ),
         ):
@@ -263,9 +263,9 @@ class TestXvfbCheck(unittest.TestCase):
 
     def test_inactive_fails(self):
         with (
-            patch("health_check.shutil.which", return_value="/usr/bin/systemctl"),
+            patch("src.health_check.shutil.which", return_value="/usr/bin/systemctl"),
             patch(
-                "health_check.subprocess.run",
+                "src.health_check.subprocess.run",
                 return_value=MagicMock(returncode=3, stdout="inactive\n", stderr=""),
             ),
         ):

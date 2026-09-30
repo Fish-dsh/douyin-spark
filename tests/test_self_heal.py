@@ -12,7 +12,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import logutil
-import self_heal
+from src import self_heal
 
 # ── 测试隔离: 缓存文件指向临时目录, 避免命中真实项目 runtime/ 下的残留缓存 ──────
 # 若命中历史缓存, self_heal() 会在 check_cache 处直接 return True,
@@ -251,14 +251,14 @@ class TestVerifySend(unittest.TestCase):
         proc.stderr = ""
         return proc
 
-    @patch("self_heal.subprocess.run")
+    @patch("src.self_heal.subprocess.run")
     def test_rc0_with_send_evidence_ok(self, mock_run):
         mock_run.return_value = self._fake_run(
             0, "[verify-send] 『A』发送成功并确认, 门禁通过"
         )
         self.assertEqual(self_heal._verify_send(), "ok")
 
-    @patch("self_heal.subprocess.run")
+    @patch("src.self_heal.subprocess.run")
     def test_rc0_without_evidence_noevidence(self, mock_run):
         """退出码 0 但日志无「发送成功」正向证据 → noevidence(须回滚)。"""
         mock_run.return_value = self._fake_run(
@@ -266,12 +266,12 @@ class TestVerifySend(unittest.TestCase):
         )
         self.assertEqual(self_heal._verify_send(), "noevidence")
 
-    @patch("self_heal.subprocess.run")
+    @patch("src.self_heal.subprocess.run")
     def test_rc2_login(self, mock_run):
         mock_run.return_value = self._fake_run(2, "【未登录】请运行 login.py")
         self.assertEqual(self_heal._verify_send(), "login")
 
-    @patch("self_heal.subprocess.run")
+    @patch("src.self_heal.subprocess.run")
     def test_oom_inconclusive(self, mock_run):
         mock_run.side_effect = [
             self._fake_run(1, "Chromium: out of memory"),
@@ -279,7 +279,7 @@ class TestVerifySend(unittest.TestCase):
         ]
         self.assertEqual(self_heal._verify_send(), "inconclusive")
 
-    @patch("self_heal.subprocess.run")
+    @patch("src.self_heal.subprocess.run")
     def test_fail_after_two_attempts(self, mock_run):
         mock_run.side_effect = [self._fake_run(1, "boom"), self._fake_run(1, "boom")]
         self.assertEqual(self_heal._verify_send(), "fail")
@@ -340,12 +340,12 @@ class TestDryRun(unittest.TestCase):
         proc.stderr = ""
         return proc
 
-    @patch("self_heal.subprocess.run")
+    @patch("src.self_heal.subprocess.run")
     def test_rc0_with_pending_ok(self, mock_run):
         mock_run.return_value = self._fake_run(0, "[auto] 待发送 3 个好友")
         self.assertEqual(self_heal._dry_run(), "ok")
 
-    @patch("self_heal.subprocess.run")
+    @patch("src.self_heal.subprocess.run")
     def test_rc0_no_pending_noevidence(self, mock_run):
         """旧门禁的最大盲区: 发现 0 人也会退出码 0, 必须判 noevidence 回滚。"""
         mock_run.return_value = self._fake_run(
@@ -353,7 +353,7 @@ class TestDryRun(unittest.TestCase):
         )
         self.assertEqual(self_heal._dry_run(), "noevidence")
 
-    @patch("self_heal.subprocess.run")
+    @patch("src.self_heal.subprocess.run")
     def test_rc2_login(self, mock_run):
         mock_run.return_value = self._fake_run(2, "【未登录】请运行 login.py")
         self.assertEqual(self_heal._dry_run(), "login")

@@ -5,9 +5,9 @@ from __future__ import annotations
 import unittest
 from unittest.mock import MagicMock, patch
 
-import spark_status
-from spark_status import SparkDiscoveryError
+from src import spark_status
 from src.discovery import HealRetryFailed, discover_pending_friends
+from src.spark_status import SparkDiscoveryError
 
 
 class TestDiscoverPendingFriends(unittest.TestCase):
@@ -228,11 +228,11 @@ class TestDiscoveryWarnOnce(unittest.TestCase):
 
     def _run(self, page, discover_items):
         with (
-            patch("spark_status._wait_for_streaks"),
+            patch("src.spark_status._wait_for_streaks"),
             patch(
-                "spark_status._run_discover", return_value=discover_items
+                "src.spark_status._run_discover", return_value=discover_items
             ) as mock_run,
-            patch("spark_status.log") as mock_log,
+            patch("src.spark_status.log") as mock_log,
         ):
             result = spark_status.discover_friends_with_spark(page)
         warns = [

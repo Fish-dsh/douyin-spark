@@ -108,7 +108,7 @@ def in_window(now: datetime, start: str, end: str) -> bool:
     try:
         s = datetime.strptime(start, "%H:%M").time()
         e = datetime.strptime(end, "%H:%M").time()
-    except Exception:
+    except ValueError:
         log(f"[warn] send_window 时间格式不正确: {start}-{end}，按整天处理")
         return True
     t = now.time()

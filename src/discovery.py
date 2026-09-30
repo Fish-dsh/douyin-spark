@@ -5,18 +5,18 @@ from __future__ import annotations
 from rustwright.sync_api import Page
 
 from logutil import log
-from self_heal import self_heal
-from spark_status import (
-    SparkDiscoveryError,
-    discover_friends_with_spark,
-)
-from spark_status import (
-    _wait_for_streaks as wait_for_streaks,
-)
 
 from .config import CHAT_URL
 from .debug import dump_page
 from .finder import page_render_state
+from .self_heal import self_heal
+from .spark_status import (
+    SparkDiscoveryError,
+    discover_friends_with_spark,
+)
+from .spark_status import (
+    _wait_for_streaks as wait_for_streaks,
+)
 
 
 class HealRetryFailed(Exception):
