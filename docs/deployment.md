@@ -8,7 +8,7 @@
 2. 把项目同步到板子（**本机 = 唯一正源，板子单向镜像**，完整流程见 `docs/board-sync-checklist.md` 第 1 节）：
    ```bash
    git bundle create /tmp/spark-mirror.bundle --all && scp /tmp/spark-mirror.bundle orangepi:/tmp/
-   ssh orangepi 'git -C /opt/douyin-spark fetch -q /tmp/spark-mirror.bundle "refs/heads/main:refs/remotes/localsrc/main" && git -C /opt/douyin-spark reset --hard refs/remotes/localsrc/main && chown -R orangepi:orangepi /opt/douyin-spark'
+   ssh orangepi 'git -C /opt/douyin-spark fetch -q /tmp/spark-mirror.bundle "refs/heads/main:refs/remotes/localsrc/main" && git -C /opt/douyin-spark merge --ff-only refs/remotes/localsrc/main && chown -R orangepi:orangepi /opt/douyin-spark'
    ```
 
 账号需重新登录时，见 `docs/operations.md`「登录管理」。

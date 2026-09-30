@@ -59,7 +59,7 @@ class TestProcessFriend(unittest.TestCase):
         mock_sticker.return_value = (True, "表情已发送")
         mock_confirm.return_value = (True, "确认成功")
 
-        with patch("login.is_logged_in", return_value=True):
+        with patch("src.login.is_logged_in", return_value=True):
             status, sent = process_friend(self.page, self.cfg, "好友J", False)
 
         self.assertEqual(status, "ok")
@@ -86,7 +86,7 @@ class TestProcessFriend(unittest.TestCase):
         mock_msg.return_value = (True, "策略A 生效")
         mock_confirm.return_value = (True, "确认成功")
 
-        with patch("login.is_logged_in", return_value=True):
+        with patch("src.login.is_logged_in", return_value=True):
             status, sent = process_friend(self.page, self.cfg, "好友J", False)
 
         self.assertEqual(status, "ok")
@@ -100,7 +100,7 @@ class TestProcessFriend(unittest.TestCase):
         mock_wait_ui.return_value = True
         mock_click.return_value = None
 
-        with patch("login.is_logged_in", return_value=True):
+        with patch("src.login.is_logged_in", return_value=True):
             status, sent = process_friend(self.page, self.cfg, "好友J", False)
 
         self.assertEqual(status, "fail")
@@ -111,7 +111,7 @@ class TestProcessFriend(unittest.TestCase):
     def test_process_friend_logged_out(self, mock_wait_list, mock_wait_ui):
         mock_wait_ui.return_value = True
 
-        with patch("login.is_logged_in", return_value=False):
+        with patch("src.login.is_logged_in", return_value=False):
             status, sent = process_friend(self.page, self.cfg, "好友J", False)
 
         self.assertEqual(status, "logged_out")
@@ -122,7 +122,7 @@ class TestProcessFriend(unittest.TestCase):
             patch("src.scheduler.wait_chat_ui", return_value=True),
             patch("src.scheduler.wait_chat_list"),
             patch("src.scheduler.click_friend", return_value=MagicMock()),
-            patch("login.is_logged_in", return_value=True),
+            patch("src.login.is_logged_in", return_value=True),
         ):
             status, sent = process_friend(self.page, self.cfg, "好友J", True)
 

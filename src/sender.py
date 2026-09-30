@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from rustwright.sync_api import Page
 
+from logutil import log
+
 from .debug import dump_page
 from .finder import find
-from .logutil import log
 
 INPUT_SELECTORS = [
     "[contenteditable='true']",

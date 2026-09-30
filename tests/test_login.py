@@ -5,8 +5,8 @@ from __future__ import annotations
 import unittest
 from unittest.mock import MagicMock, patch
 
-import login
-from login import PASSWORD_INPUT_SELECTORS, auto_login
+from src import login
+from src.login import PASSWORD_INPUT_SELECTORS, auto_login
 
 
 class TestPasswordInputSelectors(unittest.TestCase):
@@ -29,10 +29,10 @@ class TestPasswordInputSelectors(unittest.TestCase):
 class TestAutoLoginStoragePath(unittest.TestCase):
     """auto_login 应接受 storage_path 并传递给 save_state。"""
 
-    @patch("login._write_login_state")
-    @patch("login._read_login_state", return_value={})
-    @patch("login.password_login", return_value=True)
-    @patch("login.save_state")
+    @patch("src.login._write_login_state")
+    @patch("src.login._read_login_state", return_value={})
+    @patch("src.login.password_login", return_value=True)
+    @patch("src.login.save_state")
     def test_auto_login_passes_storage_path(
         self, mock_save, mock_pwd, mock_read, mock_write
     ):
@@ -48,10 +48,10 @@ class TestAutoLoginStoragePath(unittest.TestCase):
         self.assertEqual(len(call_args[0]), 2)
         self.assertEqual(call_args[0][1], storage_path)
 
-    @patch("login._write_login_state")
-    @patch("login._read_login_state", return_value={})
-    @patch("login.password_login", return_value=True)
-    @patch("login.save_state")
+    @patch("src.login._write_login_state")
+    @patch("src.login._read_login_state", return_value={})
+    @patch("src.login.password_login", return_value=True)
+    @patch("src.login.save_state")
     def test_auto_login_default_storage_path(
         self, mock_save, mock_pwd, mock_read, mock_write
     ):
