@@ -178,9 +178,17 @@ def _discover_with_hang_retry(
     while True:
         try:
             browser, context, page = open_session(p2, cfg, account)
-            if not wait_chat_list(page) and page_render_state(page) == "blank":
+            list_ok = wait_chat_list(page)
+            if not list_ok and page_render_state(page) == "blank":
                 raise RenderHangDetected("会话列表超时且页面 body 全空(渲染挂死)")
-            log("[wait] 聊天列表已就绪")
+            if list_ok:
+                log("[wait] 聊天列表已就绪")
+            else:
+                # 超时但页面有内容: 不谎报「已就绪」, 交由发现策略判定是否选择器失效
+                log(
+                    "[warn] 等待会话列表超时但页面有内容, 按疑似选择器失效继续发现"
+                    "(发现失败将走 AI 自愈)"
+                )
             pending = discover_pending_friends(page, cfg, state, today, force, dry_run)
             if pending:
                 save_session_state(context, account, tag=" (发现阶段)")
@@ -234,11 +242,17 @@ def _coverage_gate(account_name: str, pending: list[str], state: dict) -> int:
         return 0
     streak_history.record_coverage_heal(account_name)
     log("[heal] 发现覆盖缺失, 触发 AI 自愈(现有发现自愈链路)")
-    if self_heal(
-        "discover",
-        f"发现覆盖缺失: {', '.join(missing)}",
-        extra="近3天已续好友未出现在今日发现列表, 疑似列表漏检",
-    ):
+    try:
+        healed = self_heal(
+            "discover",
+            f"发现覆盖缺失: {', '.join(missing)}",
+            extra="近3天已续好友未出现在今日发现列表, 疑似列表漏检",
+        )
+    except Exception as exc:
+        # 自愈抛异常不得中断本账号发送: 与其他调用点保护惯例一致, 按本次发现结果继续
+        log(f"[heal] 覆盖缺失自愈异常, 按本次发现结果继续发送: {exc}")
+        return 0
+    if healed:
         log("[heal] 覆盖缺失自愈完成, 返回码 3 冷启动重跑以补发")
         return 3
     log("[heal] 覆盖缺失自愈未通过, 继续按本次发现结果发送")
