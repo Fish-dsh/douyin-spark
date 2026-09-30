@@ -349,6 +349,28 @@ _PI_THINKING = "high"  # 平衡成本: DeepSeek 官方默认档(effort.default_l
 _PI_TOOLS = "read,write,edit,bash,grep,find,ls"
 _PI_TIMEOUT_SEC = 600
 _DRY_RUN_TIMEOUT_SEC = 600
+
+# ── 自愈总预算(2026-09-30 事故: GLM 429 重试 35 分钟, 撞 dry-run 600s 超时) ──
+# 自愈全流程(视觉诊断→AI修复→py_compile→dry-run→verify-send)共享一个 deadline。
+# 超预算路径: **先回滚备份再标 inconclusive**(不能沿用「inconclusive 保留改动」语义,
+# 否则未经验证的 AI 改动会滞留工作区)。
+_HEAL_BUDGET_SEC = 480  # 约 8 分钟
+_budget_deadline: float | None = None  # monotonic 时间戳; None = 未启用预算
+
+
+def _budget_timeout(default_sec: int) -> int:
+    """子进程超时 = min(阶段默认超时, 剩余预算); 未启用预算时返回默认值。"""
+    if _budget_deadline is None:
+        return default_sec
+    remaining = int(_budget_deadline - time.monotonic())
+    return max(min(default_sec, remaining), 1)
+
+
+def _budget_exceeded() -> bool:
+    """总预算是否已耗尽(未启用预算时恒为 False)。"""
+    return _budget_deadline is not None and time.monotonic() >= _budget_deadline
+
+
 _BUNDLE_MAX = 60000
 
 # 敏感文件: 禁止读取其内容、禁止进入故障 bundle
@@ -925,6 +947,9 @@ def _run_glm(bundle: str) -> str:
                 )
             else:
                 log(f"[heal] GLM {model} 无产出, 退避 {wait:.1f}s 后重试")
+            if _budget_exceeded():
+                log(f"[heal] GLM: 自愈总预算耗尽, 停止重试 (限流 {throttle_hits} 次)")
+                return ""
             time.sleep(wait)
     log(f"[heal] GLM 重试{_GLM_MAX_ATTEMPTS}次仍失败 (限流 {throttle_hits} 次)")
     return ""
@@ -983,7 +1008,7 @@ def _run_pi_diag(
             cmd,
             capture_output=True,
             text=True,
-            timeout=_PI_TIMEOUT_SEC,
+            timeout=_budget_timeout(_PI_TIMEOUT_SEC),
             cwd=_PROJECT_DIR,
             start_new_session=True,
             check=False,
@@ -1032,7 +1057,7 @@ def _run_opencode(bundle: str) -> str:
             cmd,
             capture_output=True,
             text=True,
-            timeout=_OPENCODE_TIMEOUT_SEC,
+            timeout=_budget_timeout(_OPENCODE_TIMEOUT_SEC),
             cwd=_PROJECT_DIR,
             start_new_session=True,
             check=False,
@@ -1191,6 +1216,9 @@ def _run_agent(bundle: str) -> str:
     for idx, eng in enumerate(chain):
         if idx:
             log(f"[heal] 引擎 {chain[idx - 1]} 无产出, 回落到 {eng}")
+        if _budget_exceeded():
+            log(f"[heal] 自愈总预算耗尽, 跳过引擎 {eng} 及后续引擎")
+            return ""
         out = _run_engine(eng, bundle)
         if out:
             if idx:
@@ -1313,13 +1341,13 @@ def _dry_run() -> str:
                 cmd,
                 capture_output=True,
                 text=True,
-                timeout=_DRY_RUN_TIMEOUT_SEC,
+                timeout=_budget_timeout(_DRY_RUN_TIMEOUT_SEC),
                 cwd=_PROJECT_DIR,
                 start_new_session=True,
                 check=False,
             )
         except subprocess.TimeoutExpired:
-            log(f"[heal] dry-run 第{attempt}次超时({_DRY_RUN_TIMEOUT_SEC}s)")
+            log(f"[heal] dry-run 第{attempt}次超时({_budget_timeout(_DRY_RUN_TIMEOUT_SEC)}s)")
             if proc is not None:  # 上一轮子进程组兜底清理(本轮已由 run 超时杀死)
                 _kill_proc_group(proc)
             return "fail"
@@ -1361,13 +1389,13 @@ def _verify_send() -> str:
                 cmd,
                 capture_output=True,
                 text=True,
-                timeout=_DRY_RUN_TIMEOUT_SEC,
+                timeout=_budget_timeout(_DRY_RUN_TIMEOUT_SEC),
                 cwd=_PROJECT_DIR,
                 start_new_session=True,
                 check=False,
             )
         except subprocess.TimeoutExpired:
-            log(f"[heal] verify-send 第{attempt}次超时({_DRY_RUN_TIMEOUT_SEC}s)")
+            log(f"[heal] verify-send 第{attempt}次超时({_budget_timeout(_DRY_RUN_TIMEOUT_SEC)}s)")
             if proc is not None:  # 上一轮子进程组兜底清理(本轮已由 run 超时杀死)
                 _kill_proc_group(proc)
             return "fail"
@@ -1425,6 +1453,21 @@ def self_heal(
 
     log(f"[heal] 启动 AI 自愈: type={error_type} sig={sig}")
 
+    global _budget_deadline
+    _budget_deadline = time.monotonic() + _HEAL_BUDGET_SEC
+    try:
+        return _self_heal_impl(
+            error_type, error_msg, extra, screenshot_path, sig
+        )
+    finally:
+        _budget_deadline = None  # 防止预算泄漏到下一次调用
+
+
+def _self_heal_impl(
+    error_type: str, error_msg: str, extra: str, screenshot_path: str, sig: str
+) -> bool:
+    """self_heal 主体(预算 deadline 已由调用方设置)。"""
+
     # ── 原子化: 视觉诊断 ───────────────────────────────────────────────────
     vision = HealComponents.diagnose_vision(screenshot_path)
 
@@ -1447,6 +1490,21 @@ def self_heal(
 
     # ── 原子化: 解析报告 ───────────────────────────────────────────────────
     report = HealComponents.parse_report(report_text)
+
+    # ── 预算检查点: 超时 → 先回滚备份再标 inconclusive ────────────────────
+    # 不能沿用「inconclusive 保留改动」语义: 未经验证的 AI 改动滞留工作区,
+    # 下一次 cron 会带着未知改动跑发送, 风险不可控。
+    if _budget_exceeded():
+        log(
+            "[heal][inconclusive] 自愈总预算耗尽(AI 修复阶段超时), "
+            "先回滚备份再放弃本轮; 未验证改动不保留"
+        )
+        HealComponents.rollback(bak)
+        _git_commit(f"heal: 预算耗尽回滚 {error_type} {sig} (inconclusive)")
+        HealComponents.record_cooldown(sig)
+        HealComponents.save_cache(sig, success=False)
+        return False
+
     log(f"[heal] 根因: {report['root_cause'][:100]}")
     log(f"[heal] 改动: {len(report['changes'])} 处")
     log(f"[heal] 结论: {report['conclusion'][:100]}")
@@ -1455,6 +1513,16 @@ def self_heal(
     HealComponents.record_cooldown(sig)
 
     # ── 原子化: 验证代码 ───────────────────────────────────────────────────
+    # 预算检查点: 验证阶段(dry-run/verify-send)各占最多 600s, 超预算时同样先回滚
+    if _budget_exceeded():
+        log(
+            "[heal][inconclusive] 自愈总预算在验证前耗尽, "
+            "先回滚备份再放弃本轮; 未验证改动不保留"
+        )
+        HealComponents.rollback(bak)
+        _git_commit(f"heal: 预算耗尽回滚 {error_type} {sig} (inconclusive)")
+        return False
+
     ok = HealComponents.validate_code()
     if ok:
         dry = HealComponents.validate_dry_run()

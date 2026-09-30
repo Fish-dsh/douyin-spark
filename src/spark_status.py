@@ -357,7 +357,7 @@ def discover_friends_with_spark(page) -> list[dict]:
             # 智能滚动：检查是否还有更多内容
             scroll_check = page.evaluate(_JS_CHECK_SCROLLABLE)
             if not scroll_check.get("hasMore", False):
-                log(f"[spark] 已无更多内容可滚动")
+                log("[spark] 已无更多内容可滚动")
                 break
 
             # 动态调整延迟：前3次快速，后续放慢

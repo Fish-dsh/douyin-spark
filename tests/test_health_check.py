@@ -6,7 +6,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import health_check
 
@@ -204,3 +204,71 @@ class TestHealthCheck(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestHeadedConfigCheck(unittest.TestCase):
+    """P1: 有头模式配置断言(2026-09-30 事故: 板子 config.json 丢两键)。"""
+
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmpdir.name)
+        self.old_config = health_check.CONFIG_FILE
+        health_check.CONFIG_FILE = self.root / "config.json"
+
+    def tearDown(self):
+        health_check.CONFIG_FILE = self.old_config
+        self.tmpdir.cleanup()
+
+    def _cfg(self, cfg):
+        health_check.CONFIG_FILE.write_text(
+            json.dumps(cfg), encoding="utf-8"
+        )
+        return health_check.check_headed_config()
+
+    def test_missing_config_skips(self):
+        ok, _ = health_check.check_headed_config()
+        self.assertTrue(ok)
+
+    def test_correct_headed_config_ok(self):
+        ok, _ = self._cfg({"headless": False, "display": ":99"})
+        self.assertTrue(ok)
+
+    def test_missing_keys_fails(self):
+        ok, msg = self._cfg({"send_window": {}})
+        self.assertFalse(ok)
+        self.assertIn("headless", msg)
+
+    def test_headless_true_fails(self):
+        ok, _ = self._cfg({"headless": True, "display": ":99"})
+        self.assertFalse(ok)
+
+
+class TestXvfbCheck(unittest.TestCase):
+    def test_skips_without_systemctl(self):
+        with patch("health_check.shutil.which", return_value=None):
+            ok, msg = health_check.check_xvfb_display()
+        self.assertTrue(ok)
+        self.assertIn("跳过", msg)
+
+    def test_active_ok(self):
+        with (
+            patch("health_check.shutil.which", return_value="/usr/bin/systemctl"),
+            patch(
+                "health_check.subprocess.run",
+                return_value=MagicMock(returncode=0, stdout="active\n", stderr=""),
+            ),
+        ):
+            ok, _ = health_check.check_xvfb_display()
+        self.assertTrue(ok)
+
+    def test_inactive_fails(self):
+        with (
+            patch("health_check.shutil.which", return_value="/usr/bin/systemctl"),
+            patch(
+                "health_check.subprocess.run",
+                return_value=MagicMock(returncode=3, stdout="inactive\n", stderr=""),
+            ),
+        ):
+            ok, msg = health_check.check_xvfb_display()
+        self.assertFalse(ok)
+        self.assertIn("xvfb", msg)

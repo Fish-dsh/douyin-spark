@@ -36,6 +36,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from datetime import datetime
@@ -162,6 +163,58 @@ def notify(fail_summary: str) -> None:
         print(f"[health] notify_cmd 执行失败: {exc}", file=sys.stderr)
 
 
+def check_headed_config() -> tuple[bool, str]:
+    """有头模式配置断言(2026-09-30 事故根因: 板子 config.json 丢 headless/display
+    两键 → 实际跑 headless → 渲染挂死 → 全 skip 漏发 10 人)。"""
+    if not CONFIG_FILE.is_file():
+        return True, "config.json 不存在, 跳过有头模式配置检查"
+    try:
+        cfg = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return True, "config.json 解析失败, 跳过有头模式配置检查"
+    if not isinstance(cfg, dict):
+        return True, "config.json 非字典, 跳过有头模式配置检查"
+    headless = cfg.get("headless")
+    display = cfg.get("display")
+    if headless is False and display:
+        return True, f"有头模式配置正常 (display={display})"
+    return (
+        False,
+        (
+            f"config.json 有头模式配置缺失/错误: headless={headless!r}, display={display!r}; "
+            '应为 headless=false 且 display=":99" (headless 会被抖音拦截并渲染挂死)'
+        ),
+    )
+
+
+def check_xvfb_display() -> tuple[bool, str]:
+    """Xvfb 常驻服务检查; 有 config.json(板子语境)才检查, 无 systemd 环境跳过。"""
+    if not CONFIG_FILE.is_file():
+        return True, "config.json 不存在, 跳过 Xvfb 检查"
+    if shutil.which("systemctl") is None:
+        return True, "无 systemctl, 跳过 Xvfb 检查"
+    try:
+        proc = subprocess.run(
+            ["systemctl", "is-active", "xvfb"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except Exception as exc:
+        return True, f"systemctl 检查失败({exc}), 跳过 Xvfb 检查"
+    state = (proc.stdout or proc.stderr or "").strip()
+    if proc.returncode == 0 and state == "active":
+        return True, "xvfb.service active"
+    return (
+        False,
+        (
+            f"xvfb.service 状态={state or 'unknown'}, 有头模式将无虚拟显示可用 "
+            "(启动: systemctl start xvfb)"
+        ),
+    )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="抖音自动续火花健康检查")
     parser.add_argument("--quiet", action="store_true", help="健康时静默输出")
@@ -173,7 +226,12 @@ def main() -> int:
     args = parser.parse_args()
 
     failures = []
-    for fn in (check_state_date, check_log_has_today):
+    for fn in (
+        check_state_date,
+        check_log_has_today,
+        check_headed_config,
+        check_xvfb_display,
+    ):
         ok, msg = fn()
         if not ok:
             failures.append(msg)

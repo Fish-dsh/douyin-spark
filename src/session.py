@@ -8,9 +8,9 @@ import sys
 from rustwright.sync_api import Browser, BrowserContext, Page
 
 from login import auto_login, is_logged_in, save_state
-from .logutil import log
 
 from .config import CHAT_URL, get_account_storage_file
+from .logutil import log
 
 LAUNCH_ARGS = [
     "--disable-blink-features=AutomationControlled",

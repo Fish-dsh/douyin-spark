@@ -158,6 +158,7 @@ class TestRunArgumentParsing(unittest.TestCase):
             ),
             patch("src.scheduler.write_state"),
             patch("src.scheduler.open_session") as mock_open,
+            patch("src.scheduler.wait_chat_list", return_value=True),
             patch("src.scheduler.discover_pending_friends", return_value=[]),
             patch("src.scheduler.close_session"),
             patch("src.scheduler.memory_report"),
@@ -184,6 +185,9 @@ class TestRunBrowserReuse(unittest.TestCase):
             "accounts": [{"name": "main", "account": "a", "password": "b"}],
         }
         self.addCleanup(self.patcher_playwright.stop)
+        patcher_wait_list = patch("src.scheduler.wait_chat_list", return_value=True)
+        patcher_wait_list.start()
+        self.addCleanup(patcher_wait_list.stop)
 
     @patch("src.scheduler.memory_report")
     @patch("src.scheduler.save_session_state")
@@ -285,6 +289,9 @@ class TestRunVerifySend(unittest.TestCase):
             "accounts": [{"name": "main", "account": "a", "password": "b"}],
         }
         self.addCleanup(self.patcher_playwright.stop)
+        patcher_wait_list = patch("src.scheduler.wait_chat_list", return_value=True)
+        patcher_wait_list.start()
+        self.addCleanup(patcher_wait_list.stop)
 
     @patch("src.scheduler.in_window", return_value=True)
     @patch("src.scheduler.memory_report")
@@ -475,6 +482,9 @@ class TestRunDefaultBrowser(unittest.TestCase):
             "accounts": [{"name": "main", "account": "a", "password": "b"}],
         }
         self.addCleanup(self.patcher_playwright.stop)
+        patcher_wait_list = patch("src.scheduler.wait_chat_list", return_value=True)
+        patcher_wait_list.start()
+        self.addCleanup(patcher_wait_list.stop)
 
     @patch("src.scheduler.memory_report")
     @patch("src.scheduler.save_session_state")
@@ -606,3 +616,136 @@ class TestHealAfterSendFailurePassesScreenshot(unittest.TestCase):
         with patch("src.scheduler.self_heal", return_value=True) as heal:
             self.assertTrue(_heal_after_send_failure("好友A", False, None))
             self.assertEqual(heal.call_args.kwargs.get("screenshot_path"), "")
+
+
+class TestDiscoverWithHangRetry(unittest.TestCase):
+    """P3 三态判别: 渲染挂死(body 空)重开重试, 不触发 AI 自愈(2026-09-30 事故)。"""
+
+    def _call(self):
+        from src.scheduler import _discover_with_hang_retry
+
+        return _discover_with_hang_retry(
+            None, {}, {"name": "main"}, {"date": "d", "sent": []}, "d", False, False
+        )
+
+    def test_success_first_try(self):
+        with (
+            patch("src.scheduler.open_session", return_value=(1, 2, 3)) as mos,
+            patch("src.scheduler.wait_chat_list", return_value=True),
+            patch("src.scheduler.discover_pending_friends", return_value=["甲"]),
+            patch("src.scheduler.save_session_state") as msave,
+            patch("src.scheduler.close_session") as mclose,
+            patch("src.scheduler.memory_report"),
+        ):
+            pending, rc = self._call()
+        self.assertEqual((pending, rc), (["甲"], 0))
+        mos.assert_called_once()
+        msave.assert_called_once()
+        mclose.assert_called_once()
+
+    def test_render_hang_then_success(self):
+        with (
+            patch("src.scheduler.open_session", return_value=(1, 2, 3)) as mos,
+            patch(
+                "src.scheduler.wait_chat_list", side_effect=[False, True]
+            ),
+            patch(
+                "src.scheduler.page_render_state", side_effect=["blank", "content"]
+            ),
+            patch("src.scheduler.discover_pending_friends", return_value=["甲"]),
+            patch("src.scheduler.save_session_state"),
+            patch("src.scheduler.close_session"),
+            patch("src.scheduler.memory_report"),
+        ):
+            pending, rc = self._call()
+        self.assertEqual((pending, rc), (["甲"], 0))
+        self.assertEqual(mos.call_count, 2, "挂死一次后应重开会话")
+
+    def test_render_hang_exhausted_returns_1(self):
+        with (
+            patch("src.scheduler.open_session", return_value=(1, 2, 3)) as mos,
+            patch("src.scheduler.wait_chat_list", return_value=False),
+            patch("src.scheduler.page_render_state", return_value="blank"),
+            patch("src.scheduler.discover_pending_friends") as mdis,
+            patch("src.scheduler.close_session"),
+            patch("src.scheduler.memory_report"),
+        ):
+            pending, rc = self._call()
+        self.assertEqual((pending, rc), ([], 1))
+        self.assertEqual(mos.call_count, 3, "首次+2次重开")
+        mdis.assert_not_called()
+        self.assertEqual(mdis.call_count, 0)
+
+    def test_general_exception_returns_1(self):
+        with (
+            patch(
+                "src.scheduler.open_session", side_effect=RuntimeError("boom")
+            ),
+            patch("src.scheduler.close_session") as mclose,
+            patch("src.scheduler.memory_report"),
+        ):
+            pending, rc = self._call()
+        self.assertEqual((pending, rc), ([], 1))
+        mclose.assert_called_once()
+
+
+class TestCoverageCheckHook(unittest.TestCase):
+    """P5 发现覆盖对照: 缺失→自愈成功→rc=3 冷启动重跑; 冷却中仅告警。"""
+
+    def test_no_missing_no_heal(self):
+        with (
+            patch("src.scheduler.streak_history.check_recent_coverage", return_value=[]),
+            patch("src.scheduler.self_heal") as mheal,
+        ):
+            rc = self._invoke(["甲"])
+        self.assertEqual(rc, 0)
+        mheal.assert_not_called()
+
+    def test_missing_heal_success_returns_3(self):
+        with (
+            patch(
+                "src.scheduler.streak_history.check_recent_coverage",
+                return_value=["乙"],
+            ),
+            patch("src.scheduler.streak_history.coverage_heal_on_cooldown", return_value=False),
+            patch("src.scheduler.streak_history.record_coverage_heal") as mrec,
+            patch("src.scheduler.self_heal", return_value=True) as mheal,
+        ):
+            rc = self._invoke(["甲"])
+        self.assertEqual(rc, 3)
+        mrec.assert_called_once_with("main")
+        mheal.assert_called_once()
+
+    def test_missing_on_cooldown_warns_only(self):
+        with (
+            patch(
+                "src.scheduler.streak_history.check_recent_coverage",
+                return_value=["乙"],
+            ),
+            patch("src.scheduler.streak_history.coverage_heal_on_cooldown", return_value=True),
+            patch("src.scheduler.streak_history.record_coverage_heal") as mrec,
+            patch("src.scheduler.self_heal") as mheal,
+        ):
+            rc = self._invoke(["甲"])
+        self.assertEqual(rc, 0)
+        mrec.assert_not_called()
+        mheal.assert_not_called()
+
+    def test_heal_fail_continues(self):
+        with (
+            patch(
+                "src.scheduler.streak_history.check_recent_coverage",
+                return_value=["乙"],
+            ),
+            patch("src.scheduler.streak_history.coverage_heal_on_cooldown", return_value=False),
+            patch("src.scheduler.streak_history.record_coverage_heal"),
+            patch("src.scheduler.self_heal", return_value=False),
+        ):
+            rc = self._invoke(["甲"])
+        self.assertEqual(rc, 0)
+
+    def _invoke(self, pending):
+        """直接调用 _coverage_gate(P5 已抽成纯函数, 返回 0 或 3)。"""
+        from src.scheduler import _coverage_gate
+
+        return _coverage_gate("main", pending, {"date": "d", "sent": []})

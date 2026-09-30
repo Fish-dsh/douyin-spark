@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, patch
 from src.finder import (
     CHAT_UI_SELECTORS,
     find,
+    page_render_state,
     wait_chat_list,
     wait_chat_ui,
 )
@@ -158,3 +159,36 @@ class TestChatUISelectors(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestPageRenderState(unittest.TestCase):
+    """P3 三态判别: body 全空=渲染挂死, 有内容=可能选择器失效。"""
+
+    def setUp(self):
+        self.page = MagicMock()
+
+    def test_blank_when_body_empty(self):
+        self.page.evaluate.return_value = 0
+        self.assertEqual(page_render_state(self.page), "blank")
+
+    def test_content_when_body_has_text(self):
+        self.page.evaluate.return_value = 200
+        self.assertEqual(page_render_state(self.page), "content")
+
+    def test_threshold_is_50(self):
+        self.page.evaluate.return_value = 49
+        self.assertEqual(page_render_state(self.page), "blank")
+        self.page.evaluate.return_value = 50
+        self.assertEqual(page_render_state(self.page), "content")
+
+    def test_evaluate_exception_is_blank(self):
+        self.page.evaluate.side_effect = Exception("target closed")
+        self.assertEqual(page_render_state(self.page), "blank")
+
+    def test_wait_chat_list_defaults_cover_soft_render(self):
+        """默认 30×5s=150s, 须覆盖板子软渲染最慢 ~75s(2026-09-30 事故)。"""
+        import inspect
+
+        sig = inspect.signature(wait_chat_list)
+        self.assertEqual(sig.parameters["tries"].default, 30)
+        self.assertEqual(sig.parameters["interval_ms"].default, 5000)

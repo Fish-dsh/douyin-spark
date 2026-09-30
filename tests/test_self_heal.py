@@ -14,7 +14,6 @@ from unittest.mock import MagicMock, patch
 import logutil
 import self_heal
 
-
 # ── 测试隔离: 缓存文件指向临时目录, 避免命中真实项目 runtime/ 下的残留缓存 ──────
 # 若命中历史缓存, self_heal() 会在 check_cache 处直接 return True,
 # 令门禁/冷却类断言失去意义, 且结果随上次运行残留而漂移(跨运行不稳定)。
@@ -781,6 +780,9 @@ class TestRunCron(unittest.TestCase):
             "sleep 180", "sleep 0"
         )
         src = src.replace("/tmp/run_cron.err", str(proj / "run_cron.err"))
+        # 窗口检查(date +%H:%M)在白天跑测试时(如 13:xx 落在 00:20~23:30)会直接退出
+        # 不重试; 固定为 00:05(重试窗口内, 允许重试)。
+        src = src.replace("date +%H:%M", "echo 00:05")
         (proj / "run_cron.sh").write_text(src, encoding="utf-8")
         return proj
 

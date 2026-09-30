@@ -12,13 +12,92 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime
+import time
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 from .logutil import log
 
 HISTORY_FILE = Path("runtime/streak_history.json")
+
+
+def _local_now() -> datetime:
+    """机器本地时(与 spark.py/health_check.py 时间口径一致, 板子 Asia/Shanghai)。
+
+    刻意不带 tz: 全项目按「机器本地时」运行, 统一在此处理以通过 DTZ005。
+    """
+    return datetime.now().astimezone()
+
+
+# P5 覆盖对照: per-account 自愈冷却 24h
+_COVERAGE_COOLDOWN_SEC = 86400
+
+
+def _coverage_cooldown_file(account: str | None) -> Path:
+    return HISTORY_FILE.parent / f".coverage_heal_{account or 'default'}"
+
+
+def coverage_heal_on_cooldown(account: str | None) -> bool:
+    """覆盖缺失自愈是否处于 24h 冷却期(per-account)。"""
+    f = _coverage_cooldown_file(account)
+    if not f.is_file():
+        return False
+    try:
+        ts = float(f.read_text(encoding="utf-8").strip() or 0)
+    except Exception:
+        return False
+    return (time.time() - ts) < _COVERAGE_COOLDOWN_SEC
+
+
+def record_coverage_heal(account: str | None) -> None:
+    """记录覆盖缺失自愈触发时间, 开启 24h 冷却。"""
+    f = _coverage_cooldown_file(account)
+    try:
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(str(time.time()), encoding="utf-8")
+    except Exception as exc:
+        log(f"[streak-history] 写入覆盖自愈冷却标记失败: {exc}")
+
+
+def recent_renewed_friends(account: str | None, days: int = 3) -> list[str]:
+    """近 N 天(不含今日)「发现且成功续上」的好友名单。
+
+    只取 discovered ∩ sent: 成功续上的火花理应持续存在, 今日发现列表应再次
+    出现这些好友。只 discovered 未 sent 的(昨日已漏发)火花可能已自然断掉,
+    纳入会造成无法挽回的误报, 故排除。
+    """
+    history = load_history(account)
+    today = _local_now().strftime("%Y-%m-%d")
+    cutoff = (_local_now() - timedelta(days=days)).strftime("%Y-%m-%d")
+    names: list[str] = []
+    for d, rec in sorted(history.items()):
+        if d >= today or d < cutoff or not isinstance(rec, dict):
+            continue
+        sent = set(rec.get("sent", []) or [])
+        for n in rec.get("discovered", []) or []:
+            if n in sent and n not in names:
+                names.append(n)
+    return names
+
+
+def check_recent_coverage(account: str | None, today_seen: list[str]) -> list[str]:
+    """发现覆盖对照: 近3天已续好友应出现在今日发现(含已发送)名单中。
+
+    today_seen 应传入 今日 pending + 今日已发送(state.sent), 已发送过的好友
+    不算缺失。返回缺失好友列表(空 = 无缺失)。
+    """
+    expected = recent_renewed_friends(account)
+    if not expected:
+        return []
+    seen = set(today_seen)
+    missing = [n for n in expected if n not in seen]
+    if missing:
+        log(
+            f"[streak-history][warn] 发现覆盖缺失: 近3天已续好友 "
+            f"{missing} 未出现在今日发现列表(疑似列表漏检, 参考 2026-09-29 事故)"
+        )
+    return missing
 
 
 def _history_file(account: str | None = None) -> Path:
@@ -56,7 +135,7 @@ def save_daily_record(
         sent:       成功发送的好友列表
         failed:     发送失败的好友列表
     """
-    today = datetime.now().strftime("%Y-%m-%d")
+    today = _local_now().strftime("%Y-%m-%d")
     history = load_history(account)
 
     # 若今日已有记录则追加(避免重复写入)
@@ -65,20 +144,18 @@ def save_daily_record(
         existing["discovered"] = discovered
         existing["sent"] = sent
         existing["failed"] = failed
-        existing["updated_at"] = datetime.now().isoformat()
+        existing["updated_at"] = _local_now().isoformat()
     else:
         history[today] = {
             "date": today,
             "discovered": discovered,
             "sent": sent,
             "failed": failed,
-            "created_at": datetime.now().isoformat(),
+            "created_at": _local_now().isoformat(),
         }
 
     # 只保留最近 30 天
-    cutoff = (datetime.now() - __import__("datetime").timedelta(days=30)).strftime(
-        "%Y-%m-%d"
-    )
+    cutoff = (_local_now() - timedelta(days=30)).strftime("%Y-%m-%d")
     history = {k: v for k, v in history.items() if k >= cutoff}
 
     hf = _history_file(account)
@@ -113,10 +190,7 @@ def get_previous_record(account: str | None = None) -> dict[str, Any] | None:
     dates = sorted(history.keys(), reverse=True)
     # 跳过今天, 取昨天
     for d in dates[1:]:
-        yesterday = (
-            __import__("datetime").datetime.now()
-            - __import__("datetime").timedelta(days=1)
-        ).strftime("%Y-%m-%d")
+        yesterday = (_local_now() - timedelta(days=1)).strftime("%Y-%m-%d")
         if d == yesterday or d < dates[0]:
             return history.get(d)
     return None
@@ -192,10 +266,12 @@ def trigger_if_gap_detected(
             f"但昨日未发送 ({', '.join(missing)})"
         )
         try:
+            # 注意: self_heal 签名无 account 参数, 此处不可传 account=account
+            # (旧写法 TypeError 被 except 吞掉, 自愈从未真正触发)
             self_heal_fn(
                 "streak_gap",
-                f"今日发现{len(missing)}个待续好友未发送: {', '.join(missing)}",
-                account=account,
+                f"今日发现{len(missing)}个待续好友未发送(账号 {account}): "
+                f"{', '.join(missing)}",
             )
             return True
         except Exception as exc:
