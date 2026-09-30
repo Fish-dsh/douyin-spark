@@ -7,10 +7,10 @@ import sys
 
 from rustwright.sync_api import Browser, BrowserContext, Page
 
-from login import auto_login, is_logged_in, save_state
+from logutil import log
 
 from .config import CHAT_URL, get_account_storage_file
-from .logutil import log
+from .login import auto_login, is_logged_in, save_state
 
 LAUNCH_ARGS = [
     "--disable-blink-features=AutomationControlled",
@@ -131,7 +131,7 @@ def open_session(
     传入 browser 时复用该实例(多好友共享浏览器, 省冷启动), 否则新建。
     account: 包含 name, storage_file 等信息的账号配置
     """
-    from login import restore_state
+    from .login import restore_state
 
     if browser is None:
         browser = launch_browser(p, cfg)

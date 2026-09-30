@@ -17,7 +17,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from .logutil import log
+from logutil import log
 
 HISTORY_FILE = Path("runtime/streak_history.json")
 
@@ -255,9 +255,9 @@ def trigger_if_gap_detected(
 
     if self_heal_fn is None:
         try:
-            from .self_heal import self_heal as _self_heal
+            from self_heal import self_heal as _self_heal
         except ImportError:
-            from .self_heal import self_heal as _self_heal
+            from self_heal import self_heal as _self_heal
         self_heal_fn = _self_heal
 
     if self_heal_fn:

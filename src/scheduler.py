@@ -10,6 +10,9 @@ from datetime import datetime
 
 from rustwright.sync_api import sync_playwright
 
+from logutil import log
+from self_heal import self_heal
+
 from . import streak_history
 from .config import (
     CHAT_URL,
@@ -22,8 +25,6 @@ from .config import (
 )
 from .discovery import HealRetryFailed, RenderHangDetected, discover_pending_friends
 from .finder import page_render_state, wait_chat_list, wait_chat_ui
-from .logutil import log
-from .self_heal import self_heal
 from .sender import click_friend, confirm_send, send_message, send_sticker
 from .session import (
     close_session,
@@ -85,7 +86,7 @@ def process_friend(page, account: dict, name: str, dry_run: bool) -> tuple[str, 
         page.wait_for_timeout(500)
         if not wait_chat_ui(page):
             log("[warn] 聊天区域未完全就绪, 继续尝试")
-        from login import is_logged_in
+        from .login import is_logged_in
 
         if not is_logged_in(page):
             log("[登录] 会话已失效, 终止后续好友")

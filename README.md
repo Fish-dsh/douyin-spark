@@ -20,7 +20,7 @@
 douyin-spark/
 ├── spark.py               # 主程序：窗口校验、自动发现、表情/文字发送、幂等（--verify-send 发送链路门禁）
 ├── spark_status.py        # 火花检测（3策略：CSS class / 文字特征 / 图标扫描）
-├── login.py               # 密码登录、登录态存取、自动重登
+├── login.py               # CLI 壳（登录逻辑实现在 src/login.py）
 ├── self_heal.py           # 自愈：pi + GLM 免费模型修代码（自愈前后自动 git commit）
 ├── health_check.py        # 健康检查：state 日期+当日日志收尾校验，失败执行 notify_cmd、退出码 1
 ├── logutil.py             # 日志（控制台 + 持久文件句柄，轮转友好）
