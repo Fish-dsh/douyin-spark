@@ -36,7 +36,8 @@ douyin-spark/
 │   ├── debug.py           # 截图 dump（runtime/heal_screenshots/）
 │   ├── login.py           # 登录逻辑（登录态存取、auto_login 密码重登）
 │   ├── self_heal.py       # 自愈：pi + GLM 免费模型修代码（自愈前后自动 git commit）
-│   └── health_check.py    # 健康检查：state 日期+当日日志收尾校验
+│   ├── health_check.py    # 健康检查：state 日期+当日日志收尾校验
+│   └── streak_history.py  # 火花历史检测（覆盖门禁：近 3 天已续好友应再现今日发现名单）
 ├── logutil.py             # 日志（控制台 + 持久文件句柄，轮转友好）
 ├── tests/                 # unittest 全量测试（254 项，含自愈/调度/健康检查）
 ├── runtime/               # 运行时生成物（gitignored）：spark.log / storage.json / state.json / heal_*
