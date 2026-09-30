@@ -100,11 +100,11 @@ class TestHealthCheck(unittest.TestCase):
 
     def test_complete_mark_matches_production_line(self):
         """防漂移: 收尾标记/统计正则必须匹配生产日志行(多账号带账号名)。"""
-        prod_line = f"[{self._today()} 00:00:10] ==== 账号 13800000002 完成: 发送 10 个 / 失败 2 个 ===="
+        prod_line = f"[{self._today()} 00:00:10] ==== 账号 13800138000 完成: 发送 10 个 / 失败 2 个 ===="
         self.assertIn(health_check._COMPLETE_MARK, prod_line)
         self.assertIsNotNone(health_check._COMPLETE_RE.search(prod_line))
         self.assertEqual(
-            health_check._ACCOUNT_RE.search(prod_line).group(1), "13800000002"
+            health_check._ACCOUNT_RE.search(prod_line).group(1), "13800138000"
         )
 
     def test_log_multi_account_earlier_failure_detected(self):
@@ -112,14 +112,14 @@ class TestHealthCheck(unittest.TestCase):
         self._write_state()
         day = self._today()
         lines = [
-            f"[{day} 00:01:00] 【好友K】处理失败(不中断其他好友)",
+            f"[{day} 00:01:00] 【好友JA】处理失败(不中断其他好友)",
             f"[{day} 00:02:00] ==== 账号 main 完成: 发送 2 个 / 失败 1 个 ====",
-            f"[{day} 00:03:00] ==== 账号 13800000002 完成: 发送 10 个 / 失败 0 个 ====",
+            f"[{day} 00:03:00] ==== 账号 13800138000 完成: 发送 10 个 / 失败 0 个 ====",
         ]
         health_check.LOG_FILE.write_text("\n".join(lines) + "\n", encoding="utf-8")
         ok, msg = health_check.check_log_has_today()
         self.assertFalse(ok)
-        self.assertIn("好友K", msg)
+        self.assertIn("好友JA", msg)
 
     def test_log_cold_restart_uses_last_stats_per_account(self):
         """同一账号冷启动重跑: 取最后一次统计, 自愈重试成功后不误报。"""

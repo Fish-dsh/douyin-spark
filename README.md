@@ -18,18 +18,27 @@
 
 ```
 douyin-spark/
-├── spark.py               # 主程序：窗口校验、自动发现、表情/文字发送、幂等（--verify-send 发送链路门禁）
-├── spark_status.py        # 火花检测（3策略：CSS class / 文字特征 / 图标扫描）
+├── spark.py               # CLI 入口（转调 src/scheduler.run）
 ├── login.py               # CLI 壳（登录逻辑实现在 src/login.py）
-├── self_heal.py           # 自愈：pi + GLM 免费模型修代码（自愈前后自动 git commit）
-├── health_check.py        # 健康检查：state 日期+当日日志收尾校验，失败执行 notify_cmd、退出码 1
-├── logutil.py             # 日志（控制台 + 持久文件句柄，轮转友好）
 ├── run_cron.sh            # cron 入口包装脚本（承载 shell 逻辑，规避 cron 对 % 的解析）
 ├── ruff.toml              # ruff 配置（豁免 BLE001/S110/S112 并注释原因）
-├── tests/                 # unittest 全量测试（约 200 项，含自愈/调度/健康检查）
 ├── config.example.json    # 配置模板，复制为 config.json 后修改
 ├── requirements.txt       # 依赖：rustwright + ruff（版本已锁）
 ├── logrotate.conf         # logrotate 配置模板（部署时手动复制到 /etc/logrotate.d/）
+├── src/                   # 核心逻辑包
+│   ├── scheduler.py       # 主流程编排（窗口校验、逐账号处理、失败补扫）
+│   ├── spark_status.py    # 火花检测（3策略：CSS class / 文字特征 / 图标扫描）
+│   ├── sender.py          # 点击/发送/确认（click_friend 三策略 + reload 重试）
+│   ├── discovery.py       # 发现编排（置顶强制续、active 跳过、need 待发）
+│   ├── session.py         # 会话生命周期+登录保障+内存控制
+│   ├── finder.py          # 选择器工具（wait_chat_list 等）
+│   ├── config.py          # 配置/state/窗口判定/.env
+│   ├── debug.py           # 截图 dump（runtime/heal_screenshots/）
+│   ├── login.py           # 登录逻辑（登录态存取、auto_login 密码重登）
+│   ├── self_heal.py       # 自愈：pi + GLM 免费模型修代码（自愈前后自动 git commit）
+│   └── health_check.py    # 健康检查：state 日期+当日日志收尾校验
+├── logutil.py             # 日志（控制台 + 持久文件句柄，轮转友好）
+├── tests/                 # unittest 全量测试（254 项，含自愈/调度/健康检查）
 ├── runtime/               # 运行时生成物（gitignored）：spark.log / storage.json / state.json / heal_*
 ├── .pi/
 │   ├── maintainer.md      # pi 的无人值守修复 Agent 提示词
@@ -40,6 +49,7 @@ douyin-spark/
 │   ├── self-heal.md       # 自愈机制详解
 │   └── decisions/         # 架构决策记录（ADR）
 ├── README.md              # 本文档：快速开始 + 入口
+├── AGENTS.md              # AI agent 操作手册（命令、约定、坑）
 └── WORKLOG.md             # 项目工作日志（会话/事故/决策时间线）
 ```
 
@@ -86,6 +96,7 @@ chmod 600 .env                       # 权限收紧，保护账号密码
 
 | 文档 | 内容 |
 | ---- | ---- |
+| [AGENTS.md](AGENTS.md) | AI agent 操作手册（命令、约定、坑、破坏性操作前检查） |
 | [docs/deployment.md](docs/deployment.md) | 部署到 OrangePi、cron 配置、内存优化、ssh 免密直连操作约定 |
 | [docs/operations.md](docs/operations.md) | config.json 配置、登录管理、常见问题、日常维护 |
 | [docs/self-heal.md](docs/self-heal.md) | 自愈机制（运行时自愈 + AI 修复 + 视觉诊断 + 保底重跑） |
