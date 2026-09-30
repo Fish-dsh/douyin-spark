@@ -24,6 +24,12 @@ CHAT_URL = "https://www.douyin.com/chat"
 
 SEND_STICKER = "续火花"
 
+# 复用浏览器(多好友共享同一 chromium 实例, 省冷启动)与其回收阈值。
+# 复用实例内存会随好友数单调上涨, 故按剩余内存回收: MemAvailable 低于
+# browser_recycle_mem_mb 时关掉实例, 下个好友冷启动重建。
+DEFAULT_BROWSER_REUSE = True
+DEFAULT_BROWSER_RECYCLE_MB = 300
+
 
 def load_config() -> dict:
     if not CONFIG_FILE.is_file():
@@ -41,7 +47,9 @@ def load_config() -> dict:
     if "block_resources" not in cfg:
         cfg["block_resources"] = True
     if "browser_reuse" not in cfg:
-        cfg["browser_reuse"] = False
+        cfg["browser_reuse"] = DEFAULT_BROWSER_REUSE
+    if "browser_recycle_mem_mb" not in cfg:
+        cfg["browser_recycle_mem_mb"] = DEFAULT_BROWSER_RECYCLE_MB
     if "accounts" not in cfg:
         log("警告: config.json 缺少 accounts 字段，使用空列表")
         cfg["accounts"] = []

@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, patch
 from src.session import (
     LAUNCH_ARGS,
     _ensure_login,
+    available_mb,
     block_resources,
     close_session,
     free_page_memory,
@@ -91,6 +92,22 @@ class TestMemoryReport(unittest.TestCase):
             call_args = mock_log.call_args[0][0]
             self.assertIn("mem:test-tag", call_args)
             self.assertIn("读取内存信息失败", call_args)
+
+
+class TestAvailableMb(unittest.TestCase):
+    @patch("builtins.open")
+    def test_returns_memavailable_in_mb(self, mock_open):
+        mock_open.return_value.__enter__.return_value = iter(
+            [
+                "MemTotal: 15747000 kB\n",
+                "MemAvailable: 13509000 kB\n",
+            ]
+        )
+        self.assertAlmostEqual(available_mb(), 13509000 / 1024)
+
+    @patch("builtins.open", side_effect=OSError("no /proc/meminfo"))
+    def test_returns_none_when_unreadable(self, mock_open):
+        self.assertIsNone(available_mb())
 
 
 class TestFreePageMemory(unittest.TestCase):

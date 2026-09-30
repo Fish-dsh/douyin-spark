@@ -16,6 +16,8 @@ from self_heal import self_heal
 from . import streak_history
 from .config import (
     CHAT_URL,
+    DEFAULT_BROWSER_RECYCLE_MB,
+    DEFAULT_BROWSER_REUSE,
     SEND_STICKER,
     get_account_storage_file,
     in_window,
@@ -27,6 +29,7 @@ from .discovery import HealRetryFailed, RenderHangDetected, discover_pending_fri
 from .finder import page_render_state, wait_chat_list, wait_chat_ui
 from .sender import click_friend, confirm_send, send_message, send_sticker
 from .session import (
+    available_mb,
     close_session,
     free_page_memory,
     memory_report,
@@ -75,6 +78,28 @@ def _discard_shared_browser(browser, context) -> None:
     close_session(browser, None)
 
 
+def _recycle_if_low_memory(shared_browser, threshold_mb: float):
+    """复用模式下按剩余内存决定是否回收浏览器实例。
+
+    返回 (browser, recycled): MemAvailable 低于阈值时关掉实例并返回 None
+    (下个好友冷启动重建); 内存充足或读不到内存信息时原样保留, 继续复用。
+    读不到(`/proc/meminfo` 不可用, 如非 Linux)时保守保留, 不误杀复用。
+    """
+    avail = available_mb()
+    if avail is None:
+        log("[mem] 读取可用内存失败, 保持复用当前浏览器实例")
+        return shared_browser, False
+    if avail >= threshold_mb:
+        return shared_browser, False
+    log(
+        f"[mem] 可用内存 {avail:.0f}MB < 阈值 {threshold_mb:.0f}MB, "
+        "回收复用浏览器实例(下个好友冷启动重建)"
+    )
+    close_session(shared_browser, None)
+    memory_report("session-recycled")
+    return None, True
+
+
 def process_friend(page, account: dict, name: str, dry_run: bool) -> tuple[str, bool]:
     """处理单个好友; 返回 (状态, 是否已发送)。状态: ok / fail / logged_out"""
     acc_name = account.get("name", "?") if isinstance(account, dict) else "?"
@@ -91,13 +116,23 @@ def process_friend(page, account: dict, name: str, dry_run: bool) -> tuple[str, 
         if not is_logged_in(page):
             log("[登录] 会话已失效, 终止后续好友")
             return "logged_out", False
-        wait_chat_list(page)
+        list_ok = wait_chat_list(page)
     except Exception as exc:
         log(f"[错误] 打开聊天页失败: {exc}")
         from .debug import dump_page
 
         dump_page(page)
         return "fail", False
+
+    if not list_ok:
+        if page_render_state(page) == "blank":
+            # 渲染挂死(body 全空)是瞬时环境问题, 与发现阶段同策: 抛给调用方重开会话
+            # 重试, 绝不在这张残缺页面上硬撑 —— 硬撑必然「未找到表情按钮」→文字兜底
+            # →确认失败, 再白烧一轮 AI 自愈(2026-10-01 事故: 好友在 150s 空页上判失败)。
+            raise RenderHangDetected(
+                f"好友『{name}』会话列表超时且页面 body 全空(渲染挂死)"
+            )
+        log("[warn] 等待会话列表超时但页面有内容, 按疑似选择器失效继续")
 
     clicked = click_friend(page, name)
     if clicked is None:
@@ -351,7 +386,8 @@ def process_account(
 
         # ---- 阶段2: 发送会话 ----
         shared_browser = None
-        reuse = cfg.get("browser_reuse", False)
+        reuse = cfg.get("browser_reuse", DEFAULT_BROWSER_REUSE)
+        recycle_mb = cfg.get("browser_recycle_mem_mb", DEFAULT_BROWSER_RECYCLE_MB)
         ok_count = fail_count = 0
         failed_names: list[str] = []
         log(f"[debug] 开始发送阶段, pending={pending}, state.sent={state['sent']}")
@@ -385,11 +421,18 @@ def process_account(
                     raise
                 except Exception as exc:
                     log(f"【{fname}】处理异常: {exc}")
+                    # 渲染挂死与瞬时故障同属"重开会话即可解决", 但前者明确不烧 AI:
+                    # 发现阶段已确立该口径(_discover_with_hang_retry), 发送阶段对齐。
+                    is_hang = isinstance(exc, RenderHangDetected)
                     is_critical = isinstance(
                         exc, _HEALABLE_ERRORS
                     ) or "Target closed" in str(exc)
-                    if is_critical and not retried:
-                        log(f"【{fname}】瞬时故障, 先重启浏览器重试(不启动 AI)")
+                    if (is_critical or is_hang) and not retried:
+                        log(
+                            f"【{fname}】渲染挂死, 重开会话重试(不启动 AI)"
+                            if is_hang
+                            else f"【{fname}】瞬时故障, 先重启浏览器重试(不启动 AI)"
+                        )
                         if reuse:
                             _discard_shared_browser(shared_browser, fctx)
                             fctx = None
@@ -433,6 +476,10 @@ def process_account(
                         free_page_memory(fpage)
                     close_session(None if reuse else fb, fctx)
                     memory_report(f"friend-{fname}")
+                    if reuse and shared_browser is not None:
+                        shared_browser, _ = _recycle_if_low_memory(
+                            shared_browser, recycle_mb
+                        )
                 break
 
             if status == "logged_out":
