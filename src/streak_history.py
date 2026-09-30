@@ -255,9 +255,9 @@ def trigger_if_gap_detected(
 
     if self_heal_fn is None:
         try:
-            from self_heal import self_heal as _self_heal
+            from .self_heal import self_heal as _self_heal
         except ImportError:
-            from self_heal import self_heal as _self_heal
+            from .self_heal import self_heal as _self_heal
         self_heal_fn = _self_heal
 
     if self_heal_fn:
