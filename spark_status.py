@@ -275,7 +275,7 @@ def _run_discover(page) -> list[dict]:
 def discover_friends_with_spark(page) -> list[dict]:
     all_items: dict[str, dict] = {}
     _wait_for_streaks(page)
-    max_scrolls = 5
+    max_scrolls = 10
 
     try:
         items = _run_discover(page)
@@ -293,7 +293,7 @@ def discover_friends_with_spark(page) -> list[dict]:
             scrolled = page.evaluate(_JS_SCROLL_LIST)
             if not scrolled:
                 break
-            page.wait_for_timeout(800)
+            page.wait_for_timeout(600)
             new_items = _run_discover(page)
             new_count = 0
             for item in new_items:
