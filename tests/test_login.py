@@ -38,7 +38,7 @@ class TestAutoLoginStoragePath(unittest.TestCase):
     ):
         browser = MagicMock()
         page = MagicMock()
-        storage_path = "runtime/storage_13800000002.json"
+        storage_path = "runtime/storage_13800138000.json"
 
         result = auto_login(browser, page, "test_acc", "test_pwd", storage_path)
 
