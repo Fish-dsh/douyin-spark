@@ -139,6 +139,15 @@ class TestHealableErrors(unittest.TestCase):
 
 
 class TestRunArgumentParsing(unittest.TestCase):
+    def setUp(self):
+        # 防真实自愈: 用例会走到 process_account 末尾 streak_gap 检查,
+        # 未打桩时会读真实 runtime 触发真实自愈(2026-09-30 实测打出脏提交)
+        patcher_gap = patch(
+            "src.scheduler.streak_history.trigger_if_gap_detected", return_value=False
+        )
+        patcher_gap.start()
+        self.addCleanup(patcher_gap.stop)
+
     @patch("src.scheduler.sync_playwright")
     def test_force_flag(self, mock_playwright):
         p = MagicMock()
@@ -188,6 +197,13 @@ class TestRunBrowserReuse(unittest.TestCase):
         patcher_wait_list = patch("src.scheduler.wait_chat_list", return_value=True)
         patcher_wait_list.start()
         self.addCleanup(patcher_wait_list.stop)
+        # 防真实自愈: 用例会走到 process_account 末尾 streak_gap 检查,
+        # 未打桩时会读真实 runtime 触发真实自愈(2026-09-30 实测打出脏提交)
+        patcher_gap = patch(
+            "src.scheduler.streak_history.trigger_if_gap_detected", return_value=False
+        )
+        patcher_gap.start()
+        self.addCleanup(patcher_gap.stop)
 
     @patch("src.scheduler.memory_report")
     @patch("src.scheduler.save_session_state")
@@ -292,6 +308,13 @@ class TestRunVerifySend(unittest.TestCase):
         patcher_wait_list = patch("src.scheduler.wait_chat_list", return_value=True)
         patcher_wait_list.start()
         self.addCleanup(patcher_wait_list.stop)
+        # 防真实自愈: 用例会走到 process_account 末尾 streak_gap 检查,
+        # 未打桩时会读真实 runtime 触发真实自愈(2026-09-30 实测打出脏提交)
+        patcher_gap = patch(
+            "src.scheduler.streak_history.trigger_if_gap_detected", return_value=False
+        )
+        patcher_gap.start()
+        self.addCleanup(patcher_gap.stop)
 
     @patch("src.scheduler.in_window", return_value=True)
     @patch("src.scheduler.memory_report")
@@ -485,6 +508,13 @@ class TestRunDefaultBrowser(unittest.TestCase):
         patcher_wait_list = patch("src.scheduler.wait_chat_list", return_value=True)
         patcher_wait_list.start()
         self.addCleanup(patcher_wait_list.stop)
+        # 防真实自愈: 用例会走到 process_account 末尾 streak_gap 检查,
+        # 未打桩时会读真实 runtime 触发真实自愈(2026-09-30 实测打出脏提交)
+        patcher_gap = patch(
+            "src.scheduler.streak_history.trigger_if_gap_detected", return_value=False
+        )
+        patcher_gap.start()
+        self.addCleanup(patcher_gap.stop)
 
     @patch("src.scheduler.memory_report")
     @patch("src.scheduler.save_session_state")
@@ -740,6 +770,20 @@ class TestCoverageCheckHook(unittest.TestCase):
             patch("src.scheduler.streak_history.coverage_heal_on_cooldown", return_value=False),
             patch("src.scheduler.streak_history.record_coverage_heal"),
             patch("src.scheduler.self_heal", return_value=False),
+        ):
+            rc = self._invoke(["甲"])
+        self.assertEqual(rc, 0)
+
+    def test_heal_raises_continues(self):
+        """自愈抛异常不得中断发送: 门禁捕获后按本次发现结果继续(rc=0)。"""
+        with (
+            patch(
+                "src.scheduler.streak_history.check_recent_coverage",
+                return_value=["乙"],
+            ),
+            patch("src.scheduler.streak_history.coverage_heal_on_cooldown", return_value=False),
+            patch("src.scheduler.streak_history.record_coverage_heal"),
+            patch("src.scheduler.self_heal", side_effect=RuntimeError("boom")),
         ):
             rc = self._invoke(["甲"])
         self.assertEqual(rc, 0)

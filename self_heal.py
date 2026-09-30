@@ -1336,18 +1336,20 @@ def _dry_run() -> str:
     cmd = [sys.executable, "spark.py", "--dry-run", "--no-jitter"]
     proc = None  # 预声明: 超时时赋值未完成, 直接引用会 NameError
     for attempt in (1, 2):
+        # 超时值先取定再复用: 超时发生时预算已耗尽, 事后重算会恒得 1s(日志失真)
+        tmo = _budget_timeout(_DRY_RUN_TIMEOUT_SEC)
         try:
             proc = subprocess.run(
                 cmd,
                 capture_output=True,
                 text=True,
-                timeout=_budget_timeout(_DRY_RUN_TIMEOUT_SEC),
+                timeout=tmo,
                 cwd=_PROJECT_DIR,
                 start_new_session=True,
                 check=False,
             )
         except subprocess.TimeoutExpired:
-            log(f"[heal] dry-run 第{attempt}次超时({_budget_timeout(_DRY_RUN_TIMEOUT_SEC)}s)")
+            log(f"[heal] dry-run 第{attempt}次超时({tmo}s)")
             if proc is not None:  # 上一轮子进程组兜底清理(本轮已由 run 超时杀死)
                 _kill_proc_group(proc)
             return "fail"
@@ -1384,18 +1386,20 @@ def _verify_send() -> str:
     cmd = [sys.executable, "spark.py", "--verify-send", "--no-jitter"]
     proc = None  # 预声明: 超时时赋值未完成, 直接引用会 NameError
     for attempt in (1, 2):
+        # 超时值先取定再复用: 超时发生时预算已耗尽, 事后重算会恒得 1s(日志失真)
+        tmo = _budget_timeout(_DRY_RUN_TIMEOUT_SEC)
         try:
             proc = subprocess.run(
                 cmd,
                 capture_output=True,
                 text=True,
-                timeout=_budget_timeout(_DRY_RUN_TIMEOUT_SEC),
+                timeout=tmo,
                 cwd=_PROJECT_DIR,
                 start_new_session=True,
                 check=False,
             )
         except subprocess.TimeoutExpired:
-            log(f"[heal] verify-send 第{attempt}次超时({_budget_timeout(_DRY_RUN_TIMEOUT_SEC)}s)")
+            log(f"[heal] verify-send 第{attempt}次超时({tmo}s)")
             if proc is not None:  # 上一轮子进程组兜底清理(本轮已由 run 超时杀死)
                 _kill_proc_group(proc)
             return "fail"
