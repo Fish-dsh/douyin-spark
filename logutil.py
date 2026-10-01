@@ -19,11 +19,16 @@ LOG_FILE = Path(__file__).resolve().parent / "runtime" / "spark.log"
 _log_fh = None
 
 
+_LOG_MAX_BYTES = 5 * 1024 * 1024
+
+
 def _get_fh():
     global _log_fh
     if _log_fh is None or _log_fh.closed:
         try:
             LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+            if LOG_FILE.exists() and LOG_FILE.stat().st_size > _LOG_MAX_BYTES:
+                LOG_FILE.rename(LOG_FILE.with_suffix(".log.1"))
             _log_fh = open(LOG_FILE, "a", encoding="utf-8")
         except OSError:
             _log_fh = None

@@ -111,10 +111,10 @@ class TestAvailableMb(unittest.TestCase):
 
 
 class TestFreePageMemory(unittest.TestCase):
-    def test_calls_gc_and_clears_localstorage(self):
+    def test_calls_gc(self):
         page = MagicMock()
         free_page_memory(page)
-        self.assertEqual(page.evaluate.call_count, 2)
+        self.assertEqual(page.evaluate.call_count, 1)
 
 
 class TestOpenSession(unittest.TestCase):

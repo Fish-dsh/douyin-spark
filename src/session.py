@@ -66,7 +66,12 @@ def block_resources(page: Page) -> None:
         if rtype in _BLOCKED_TYPES:
             route.abort()
             return
-        if any(d in url for d in _BLOCKED_DOMAINS):
+        from urllib.parse import urlparse
+
+        host = urlparse(url).hostname or ""
+        if any(
+            host == d or host.endswith("." + d) for d in _BLOCKED_DOMAINS
+        ):
             route.abort()
             return
         route.continue_()
@@ -113,10 +118,6 @@ def free_page_memory(page: Page) -> None:
         page.evaluate("() => { try { window.gc && window.gc(); } catch(e) {} }")
     except Exception as exc:
         log(f"[mem] GC 触发失败: {exc}")
-    try:
-        page.evaluate("() => { try { localStorage.clear(); } catch(e) {} }")
-    except Exception as exc:
-        log(f"[mem] localStorage 清理失败: {exc}")
 
 
 def launch_browser(p, cfg: dict):
@@ -151,17 +152,26 @@ def open_session(
     """
     from .login import restore_state
 
-    if browser is None:
+    new_browser = browser is None
+    if new_browser:
         browser = launch_browser(p, cfg)
     storage_file = get_account_storage_file(account)
-    context = restore_state(browser, storage_file)
-    page = context.new_page()
-    if cfg.get("block_resources", True):
-        block_resources(page)
-    page.goto(CHAT_URL, wait_until="commit", timeout=60000)
-    page.wait_for_timeout(800)
-    if not is_logged_in(page):
-        _ensure_login(browser, page, cfg, account)
+    try:
+        context = restore_state(browser, storage_file)
+        page = context.new_page()
+        if cfg.get("block_resources", True):
+            block_resources(page)
+        page.goto(CHAT_URL, wait_until="commit", timeout=60000)
+        page.wait_for_timeout(800)
+        if not is_logged_in(page):
+            _ensure_login(browser, page, cfg, account)
+    except BaseException:
+        if new_browser:
+            try:
+                browser.close()
+            except Exception:
+                pass
+        raise
     memory_report("session-ready")
     return browser, context, page
 
