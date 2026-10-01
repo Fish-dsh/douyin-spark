@@ -164,12 +164,12 @@ class HealComponents:
 
     @staticmethod
     def check_cache(sig: str) -> bool:
-        """检查缓存，若命中则记录日志并返回True。"""
+        """检查缓存，仅当缓存结果为 success 时返回 True。"""
         cached_result, ts = _load_cache(sig)
         if cached_result is not None:
             age_min = (time.time() - ts) / 60
-            log(f"[heal] 缓存命中 sig={sig}, 缓存时间 {age_min:.1f} 分钟")
-            return True
+            log(f"[heal] 缓存命中 sig={sig}, 结果={cached_result}, 缓存时间 {age_min:.1f} 分钟")
+            return cached_result == "success"
         return False
 
     @staticmethod
@@ -1152,7 +1152,9 @@ def _parse_report(text: str) -> dict:
 
 
 def _py_compile() -> bool:
-    py_files = sorted(f.name for f in _PROJECT_DIR.glob("*.py"))
+    py_files = sorted(
+        str(f) for f in (*_PROJECT_DIR.glob("*.py"), *_PROJECT_DIR.glob("src/*.py"))
+    )
     cmd = [sys.executable, "-m", "py_compile", *py_files]
     try:
         proc = subprocess.run(
