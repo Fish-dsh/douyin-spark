@@ -2,15 +2,21 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
+import tempfile
 import unittest
 from datetime import datetime
 from pathlib import Path
 from unittest.mock import ANY, MagicMock, call, patch
 
+from src import scheduler as _scheduler_mod
 from src.config import in_window
 from src.discovery import RenderHangDetected
 from src.scheduler import (
     _HEALABLE_ERRORS,
+    _acquire_pid_lock,
     _heal_after_send_failure,
     _send_phase,
     process_friend,
@@ -930,6 +936,170 @@ class TestCoverageCheckHook(unittest.TestCase):
         from src.scheduler import _coverage_gate
 
         return _coverage_gate("main", pending, {"date": "d", "sent": []})
+
+
+class TestPidLockExemption(unittest.TestCase):
+    """PID 互斥的语义(2026-10-01 P0-1): 豁免位 / 活锁拒绝 / 陈旧锁回收 / 跨进程真实争锁。
+
+    原缺陷: 自愈在主进程**内部**派生 `spark.py --dry-run/--verify-send` 验证子进程, 子进程
+    照常争锁会看到父 PID 存活 → 走"另一实例运行中"分支 → 裸 return → rc=0 且日志无正向证据
+    → 每次 AI 修复都被判 `noevidence` 并回滚(自愈从未真正生效)。获锁失败裸 return 也让
+    "锁被挂死实例长期持有"在监控面完全静默。
+
+    隔离手法: `_acquire_pid_lock()` 按 `os.path.dirname(os.path.dirname(__file__))` 定位
+    runtime/, 故把模块 `__file__` 指向临时目录即可完全隔离 —— **绝不碰生产
+    runtime/.spark.pid**, 否则测试会在板子上真抢走运行锁。
+    """
+
+    @staticmethod
+    def _mk_proj(tmpd: str) -> Path:
+        proj = Path(tmpd)
+        (proj / "src").mkdir(parents=True, exist_ok=True)
+        return proj
+
+    def _fake_file(self, proj: Path) -> str:
+        return str(proj / "src" / "scheduler.py")
+
+    def _lock_file(self, proj: Path) -> Path:
+        return proj / "runtime" / ".spark.pid"
+
+    def test_exemption_env_skips_lock_and_writes_nothing(self):
+        with tempfile.TemporaryDirectory() as tmpd:
+            proj = self._mk_proj(tmpd)
+            with (
+                patch.object(_scheduler_mod, "__file__", self._fake_file(proj)),
+                patch.object(_scheduler_mod, "_PID_FILE", None),
+                patch.dict(os.environ, {"SPARK_SKIP_PID_LOCK": "1"}),
+            ):
+                self.assertTrue(_acquire_pid_lock())
+            self.assertFalse(self._lock_file(proj).exists(), "豁免进程不得写锁文件")
+            self.assertFalse(
+                (proj / "runtime").exists(), "豁免进程连 runtime/ 都不该创建"
+            )
+
+    def test_live_holder_blocks_second_instance_without_overwriting(self):
+        with tempfile.TemporaryDirectory() as tmpd:
+            proj = self._mk_proj(tmpd)
+            lock = self._lock_file(proj)
+            lock.parent.mkdir(parents=True, exist_ok=True)
+            lock.write_text(str(os.getpid()), encoding="utf-8")  # 本测试进程=活持锁者
+            with (
+                patch.object(_scheduler_mod, "__file__", self._fake_file(proj)),
+                patch.object(_scheduler_mod, "_PID_FILE", None),
+                patch.dict(os.environ),
+            ):
+                os.environ.pop("SPARK_SKIP_PID_LOCK", None)
+                self.assertFalse(_acquire_pid_lock())
+            self.assertEqual(
+                lock.read_text(encoding="utf-8"),
+                str(os.getpid()),
+                "获锁失败方不得覆盖别人的锁",
+            )
+
+    def test_stale_lock_is_reclaimed(self):
+        # 用一个"肯定不存在"的 PID 模拟挂死实例留下的陈旧锁。
+        # 按 /proc 判定而非 os.kill: 后者对**别人**的进程返回 EPERM, 会被误当"已死"。
+        dead_pid = next(
+            p for p in range(999_999, 1_000, -1) if not Path(f"/proc/{p}").exists()
+        )
+        with tempfile.TemporaryDirectory() as tmpd:
+            proj = self._mk_proj(tmpd)
+            lock = self._lock_file(proj)
+            lock.parent.mkdir(parents=True, exist_ok=True)
+            lock.write_text(str(dead_pid), encoding="utf-8")
+            with (
+                patch.object(_scheduler_mod, "__file__", self._fake_file(proj)),
+                patch.object(_scheduler_mod, "_PID_FILE", None),
+                patch.dict(os.environ),
+            ):
+                os.environ.pop("SPARK_SKIP_PID_LOCK", None)
+                self.assertTrue(_acquire_pid_lock())
+            self.assertEqual(lock.read_text(encoding="utf-8"), str(os.getpid()))
+
+    @staticmethod
+    def _pid_alive(pid: int) -> bool:
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            return False
+        return True
+
+    CHILD_SNIPPET = (
+        "import os, sys\n"
+        "from src import scheduler as s\n"
+        "s.__file__ = sys.argv[1]\n"
+        "s._PID_FILE = None\n"
+        "print('ACQ=%s' % s._acquire_pid_lock())\n"
+    )
+
+    def _child_acquire(self, proj: Path, exempt: bool) -> str:
+        """独立进程里争锁, 返回 'ACQ=True/False'。
+
+        只取 ACQ 行: logutil 会把日志同时打到 stdout, 直接比整段会因日志而假失败。
+        """
+        root = Path(__file__).resolve().parent.parent
+        env = {
+            **os.environ,
+            "PYTHONPATH": str(root),
+            "SPARK_SKIP_PID_LOCK": "1" if exempt else "",
+        }
+        proc = subprocess.run(
+            [sys.executable, "-c", self.CHILD_SNIPPET, self._fake_file(proj)],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            cwd=str(root),
+            env=env,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, f"子进程异常: {proc.stderr[:400]}")
+        verdicts = [
+            ln.strip()
+            for ln in proc.stdout.splitlines()
+            if ln.strip().startswith("ACQ=")
+        ]
+        self.assertEqual(len(verdicts), 1, f"取不到唯一判定行: {proc.stdout[:400]}")
+        return verdicts[0]
+
+    def test_child_process_is_blocked_by_parent_lock(self):
+        """跨进程复现原缺陷前提: 父进程持锁时, 未豁免的子进程确实争锁失败。"""
+        with tempfile.TemporaryDirectory() as tmpd:
+            proj = self._mk_proj(tmpd)
+            lock = self._lock_file(proj)
+            lock.parent.mkdir(parents=True, exist_ok=True)
+            lock.write_text(str(os.getpid()), encoding="utf-8")
+            self.assertEqual(self._child_acquire(proj, exempt=False), "ACQ=False")
+            self.assertEqual(lock.read_text(encoding="utf-8"), str(os.getpid()))
+
+    def test_exempt_child_proceeds_despite_parent_lock(self):
+        """P0-1 回归: 豁免子进程照常获锁(才能产出正向证据), 且不破坏父进程的锁。"""
+        with tempfile.TemporaryDirectory() as tmpd:
+            proj = self._mk_proj(tmpd)
+            lock = self._lock_file(proj)
+            lock.parent.mkdir(parents=True, exist_ok=True)
+            lock.write_text(str(os.getpid()), encoding="utf-8")
+            self.assertEqual(self._child_acquire(proj, exempt=True), "ACQ=True")
+            self.assertEqual(
+                lock.read_text(encoding="utf-8"),
+                str(os.getpid()),
+                "豁免子进程不得删改父进程锁文件",
+            )
+
+    def test_run_exits_4_when_lock_not_acquired(self):
+        """获锁失败必须非 0 退出: rc=4 让 cron 与自愈都能区分"跳过"和"成功"。"""
+        with (
+            patch.object(_scheduler_mod, "_acquire_pid_lock", return_value=False),
+            patch.object(
+                _scheduler_mod,
+                "load_config",
+                return_value={"accounts": [{"name": "a"}]},
+            ),
+            patch.object(_scheduler_mod, "in_window", return_value=True),
+            patch.object(sys, "argv", ["spark.py", "--dry-run", "--no-jitter"]),
+            self.assertRaises(SystemExit) as ctx,
+        ):
+            run()
+        self.assertEqual(ctx.exception.code, 4)
 
 
 if __name__ == "__main__":

@@ -35,22 +35,23 @@ cron 每天 00:00 调用包装脚本 `run_cron.sh`：
 ```
 
 ```bash
-#!/bin/bash
-cd /opt/douyin-spark 2>>/tmp/run_cron.err || exit 1
-mkdir -p runtime
-# 退出码 3 = 自愈成功但本进程重试失败, 冷却 180s 后冷启动重跑(最多 3 次)
-for attempt in 1 2 3; do
-    .venv/bin/python spark.py >/dev/null 2>>runtime/spark.log
-    rc=$?
-    if [ "$rc" -eq 3 ]; then
-        echo "$(date '+%F %T') [run_cron] 自愈后重试失败(rc=3), ${attempt}/3 次, 冷却 180s 后冷启动重跑" >> runtime/spark.log
-        sleep 180
-    else
-        exit "$rc"
-    fi
-done
-exit 1
+# 脚本内容不在本文档复制(此前已与实际 run_cron.sh 漂移)，正源就是仓库根那份文件。
+# 它负责: cd 失败告警 / export PATH=/usr/local/bin:$PATH(cron 默认 PATH 没有 pi+node,
+# 缺了自愈直接 FileNotFoundError) / export DISPLAY=${SPARK_DISPLAY:-:99}(Xvfb 有头) /
+# timeout 45m 外圈兜底(防进程挂死长驻持 PID 锁) / 退出码分流。
 ```
+
+退出码语义（`run_cron.sh` 分流，`spark.py` 侧勿改）：
+
+| 码 | 含义 | 包装脚本动作 |
+|---|---|---|
+| 0 | 成功 / 无待续好友 / 窗口外 | 退出 0 |
+| 1 | 一般异常 | 冷却 60s 重试 1 次；00:20 后（窗口已过）不再重试 |
+| 2 | 未登录 | 直接退出，不重试（提示走 `login.py`） |
+| 3 | 自愈成功但本进程重试仍失败 | 冷却 180s 冷启动重跑，≤3 次 |
+| 4 | 未获得 PID 互斥锁（另一实例持锁） | 记录并退出 4，**不计成功**（2026-10-01 新增；此前裸 return 得 rc=0，锁被挂死实例长持时 cron 天天"成功"、静默断火） |
+| 124 | 被 `timeout 45m` 杀掉的挂死进程 | 直接退出，显式可见 |
+| 130 | 人工 Ctrl+C | 不重跑 |
 
 - `spark.py` 自带 ±5 分钟抖动，无需在 cron 里额外 sleep。
 - 窗口（`send_window`）只约束**开始时刻**：启动时一次性判定是否在窗口内，发送循环不强制截止，实际可能发到窗口结束后一小段时间（允许晚发）。
@@ -60,7 +61,7 @@ exit 1
 
 ## 内存优化（1.5G 板子）
 
-- chromium **headless** 启动，禁用 GPU、静音，`--disable-dev-shm-usage`（详见 `spark.py` 的 `LAUNCH_ARGS`）。
+- **必须 headed（有头）+ Xvfb，不能用 headless**：抖音对 headless chromium 会弹登录拦截页，且板子（1.5G、无 GPU）headless 下渲染挂死 → 发现策略全未命中 → 2026-09-30 事故漏发 10 人。生产配置 = `config.json` 里 `"headless": false, "display": ":99"`（`config.example.json` 已同步），Xvfb 由 `xvfb.service` 常驻 `:99`；`health_check.py` 的 `check_headed_config` 会断言这两键，写成 headless 直接 FAIL。启动参数见 `src/session.py` 的 `LAUNCH_ARGS`（禁 GPU、静音、`--disable-dev-shm-usage`；有头分支会**移除** `--disable-software-rasterizer` 并补 SwiftShader 参数，`launch_browser()` 实现）。
 - 发送时专门注入 JS 拦截图片/视频资源、降低渲染负载。
 - 系统层建议 512M swap，进一步建议开启 zram 压缩内存以延长 eMMC 寿命。
 - 默认共享单个浏览器实例（`browser_reuse: true`），每好友仅新建 context/page，处理完按 `browser_recycle_mem_mb`（默认 300MB）查 `MemAvailable`，低于阈值才回收实例；内存紧张异常时可设 `browser_reuse: false` 回到每好友独立实例（见 `docs/operations.md` 配置说明），开启前须板子真机验证 `[mem:*]` 记录。

@@ -8,7 +8,7 @@
 
 1. **定时触发**：cron 每天 00:00（**板子本地时**，Asia/Shanghai）调用 `run_cron.sh` 启动 `spark.py`（脚本内部自带 ±5 分钟抖动），非窗口期直接退出。
 2. **窗口校验**：`send_window` 配置允许发送的起止时间（HH:MM，按板子本地时判定），只有窗口内才继续。
-3. **登录态复用**：优先以 `runtime/storage.json` 中的 cookie/localStorage 恢复登录；若失效，`auto_login` 开启时读取 `.env` 中的账号密码自动重登，密码登录失败时记录退避时间，避免频繁触发风控。
+3. **登录态复用**：优先以 `runtime/storage.json` 中的 cookie/localStorage 恢复登录；若失效且 `config.json` 的该账号配了 `account`/`password`（`auto_login: true`），用账号密码自动重登，失败则记录退避时间避免频繁触发风控。密码来源是 **config.json 的 accounts 字段，不是 `.env`**——`.env` 只服务根 `login.py --password` 这一条人工登录入口（会话 28 已把这条链焊在 `tests/test_scheduler.py::TestRunBrowserReuse` 的断言里）。
 4. **自动发现好友**：扫描聊天列表，处理「火花需续」(need) 的好友；已续火花(active) 的好友自动跳过；**置顶好友不受状态检测影响、一律强制发送**（保证置顶好友火花不断）。不再支持 config 指定好友列表。
 5. **固定发送"续火花"**：优先发送抖音内置"续火花"表情，表情发送失败时以文字"续火花"兜底。
 6. **幂等**：`runtime/state.json` 记录每天已发好友，同一天不重复发送。
@@ -35,15 +35,15 @@ douyin-spark/
 │   ├── config.py          # 配置/state/窗口判定/.env
 │   ├── debug.py           # 截图 dump（runtime/heal_screenshots/）
 │   ├── login.py           # 登录逻辑（登录态存取、auto_login 密码重登）
-│   ├── self_heal.py       # 自愈：pi + GLM 免费模型修代码（自愈前后自动 git commit）
+│   ├── self_heal.py       # 自愈：pi 驱动 GLM/AGNES 免费模型修代码（付费档不入自动链；前后自动 git commit）
 │   ├── health_check.py    # 健康检查：state 日期+当日日志收尾校验
 │   └── streak_history.py  # 火花历史检测（覆盖门禁：近 3 天已续好友应再现今日发现名单）
 ├── logutil.py             # 日志（控制台 + 持久文件句柄，轮转友好）
-├── tests/                 # unittest 全量测试（254 项，含自愈/调度/健康检查）
+├── tests/                 # unittest 全量测试（318 项，含自愈/调度/健康检查/PID 锁）
 ├── runtime/               # 运行时生成物（gitignored）：spark.log / storage.json / state.json / heal_*
 ├── .pi/
 │   ├── maintainer.md      # pi 的无人值守修复 Agent 提示词
-│   └── models.json        # pi 自定义 provider（zen；2026-09-23 起第三方已 403，仅历史/付费备选）
+│   └── models.json        # glm provider 的 canonical 源（pi 实际读 ~/.pi/agent/models.json，部署时拷贝过去）
 ├── docs/
 │   ├── deployment.md      # 部署到 OrangePi + cron + 内存优化
 │   ├── operations.md      # 配置说明 + 登录管理 + 运维/FAQ
@@ -65,9 +65,12 @@ cd douyin-spark
 npm install -g --ignore-scripts @earendil-works/pi-coding-agent
 #    然后在 ~/.pi/agent/models.json 配 glm provider，并在 ~/.pi/agent/auth.json 写 glm 的 api_key
 #    （或设环境变量 ZHIPU_API_KEY）；详见 AGENTS.md「核心模块」的 self_heal.py 条。
-#    可选备选引擎（config.json 的 self_heal_engine）：
+#    可选引擎（config.json 的 self_heal_engine）：
+#      "glm"      = 智谱 GLM 免费模型（默认，也是当前部署值）
 #      "agnes"    = AGNES AI 免费模型（经 pi 驱动）
-#      "pi"       = 付费 deepseek（需 deepseek key）
+#      "pi"       = 付费 deepseek —— 2026-10-01 起**不进入自动修复链**（无人值守不产生
+#                   API 费用）：写这个值也只会从免费引擎起步、只在免费引擎间回落，
+#                   免费全挂时改为「重试 + 整链复跑 + notify_cmd 告警」并回滚等人工。
 
 # 1. 创建虚拟环境并安装依赖
 python3 -m venv .venv
