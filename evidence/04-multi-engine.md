@@ -54,7 +54,7 @@ chain = [primary] + [其余免费引擎] + [付费引擎]
 | 引擎 | 函数 | 特殊逻辑 |
 |------|------|----------|
 | GLM | `_run_glm()` | 指数退避+Full Jitter；429/1305 限流识别；主力→备用模型切换 |
-| pi | `_run_pi()` | DeepSeek 付费；`--thinking max` |
+| pi | `_run_pi()` | DeepSeek 付费；`--thinking max`（2026-10-01 校对：现为 `high`，见 `8558656`「付费引擎思考档位 max -> high（平衡成本）」与 `src/self_heal.py:239`；本表是当时的实测快照，未回写） |
 | AGNES | `_run_agnes()` | 单线程 |
 | AGNES 并行 | `_run_agnes_parallel()` | ThreadPoolExecutor(max_workers=2) |
 

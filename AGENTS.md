@@ -18,10 +18,12 @@
 
 ```bash
 # 测试/校验
-.venv/bin/python -m unittest discover -s tests -v   # 全量单测（254 项，已验证）
+.venv/bin/python -m unittest discover -s tests -v   # 全量单测（数量以末行 `Ran N tests` 为准，别信文档里写死的数字）
 ruff check .                                        # lint（配置见 ruff.toml，豁免项有注释）
 .venv/bin/python -m py_compile <file>               # 编译校验（自愈验证门禁用）
-.venv/bin/python tools/wlog.py check                # 记档对账：有状态类改动未记 WORKLOG 则退出 1
+.venv/bin/python tools/wlog.py check                # 记档对账（按天）：有状态类改动未记 WORKLOG 则退出 1
+.venv/bin/python tools/wlog.py check --strict --after 008676d  # 逐 commit 对账，只认守卫装好之后
+.venv/bin/python tools/wlog.py new --date YYYY-MM-DD --subject "会话 Nb（补记：…）" --text-file /tmp/n.txt  # 整天漏档补记
 .venv/bin/python src/health_check.py --quiet       # 健康检查：当日日志+state 校验，失败退出 1
 
 # 运行
@@ -64,7 +66,7 @@ ruff check .                                        # lint（配置见 ruff.toml
 - **cron 陷阱**：`run_cron.sh` 的 shell 逻辑承载了 cron 对 `%` 的解析规避；部署后必须 `chmod +x` 且属主 `orangepi:orangepi`（scp/覆盖会丢 x 位→cron 静默 Permission denied，无日志）。
 - **启动时机**：`send_window` 必须包住 cron 00:00 时刻；改运行时机配置要过「四方一致」（配置×代码×cron×文档）。
 - **板子操作**：`ssh orangepi "<命令>"` + `scp`——本机（Ubuntu WSL）`~/.ssh/config` 已配免密直连（Host orangepi，user@192.168.1.100，ControlPersist 复用）。需以 orangepi 身份写文件用 `runuser` 或事后 `chown`（root 无需 sudo）。板子 Python 3.11 vs 本机 3.14，版本相关改动需板子真机复验。**同步（本机 = 唯一正源，板子单向镜像）**：本机 commit 后 `git bundle create /tmp/spark-mirror.bundle --all && scp /tmp/spark-mirror.bundle orangepi:/tmp/` → 板子 `git -C /opt/douyin-spark fetch -q /tmp/spark-mirror.bundle "refs/heads/main:refs/remotes/localsrc/main" && git -C /opt/douyin-spark merge --ff-only refs/remotes/localsrc/main` → `ssh orangepi "chown -R orangepi:orangepi /opt/douyin-spark"`（cron 以 orangepi 跑，root 属主会挡住自愈改文件）。小改单文件也可直接 `scp <file> orangepi:/opt/douyin-spark/` 后同样 chown。板子离线时（ssh 超时）等板子上线后再同步。
-- **记档纪律（会话 32 立，机制而非自觉）**：动了**状态类文件**（`src/*.py`、根级 `.py`、`requirements.txt`、`config*.json`、`run_cron.sh`、`logrotate.conf`、`ruff.toml`）就必须在**同一轮**记 WORKLOG——`git commit` 后立刻 `.venv/bin/python tools/wlog.py add --session N --text "…"`。该工具做锚点唯一性校验 + 原子写，**禁止手搓 `text.replace()` 追加**（曾把相邻历史条目的尾句整段覆盖）。收尾前 `tools/wlog.py check` 须退出 0（1=有欠账，2=被拒/未配置）。动机查不真就 `tools/wlog.py stub` 留一行待补欠债，**不许编动机**。归因前先查 `%an/%cn` 与会话记录，别把改动推到别的 harness 头上。跨项目版本已做成 user-scoped skill `ai-project-memory-audit`（自带通用 `scripts/wlog.py`）——换项目用它审计+加固；**不用 git 钩子**（`.git/hooks` 不进仓库、跟着人走不了，且钩子会挡住无人值守的自愈提交）。
+- **记档纪律（会话 32 立，机制而非自觉）**：动了**状态类文件**（`src/*.py`、根级 `.py`、`requirements.txt`、`config*.json`、`run_cron.sh`、`logrotate.conf`、`ruff.toml`）就必须在**同一轮**记 WORKLOG——`git commit` 后立刻 `.venv/bin/python tools/wlog.py add --session N --text "…"`。该工具做锚点唯一性校验 + 原子写，**禁止手搓 `text.replace()` 追加**（曾把相邻历史条目的尾句整段覆盖）。整天漏档（`check` 报某天零条目）用 `tools/wlog.py new --date 该天 --subject "会话 Nb（补记：…）" --text-file …` 补一条、自动落到该日位置，条目里写清「按 diff 补记」并把当天 sha 列进去——补记走工具，正源永不手改。收尾前 `tools/wlog.py check` 须退出 0（1=有欠账，2=被拒/未配置）；`--strict` 逐 commit 判，须配 `--after <守卫装好那笔提交>` 用（基线之前的旧账不是它的 claim），且同提交自带 WORKLOG 改动不算欠账（理想姿势）。动机查不真就 `tools/wlog.py stub` 留一行待补欠债，**不许编动机**。归因前先查 `%an/%cn` 与会话记录，别把改动推到别的 harness 头上。跨项目版本已做成 user-scoped skill `ai-project-memory-audit`（自带通用 `scripts/wlog.py`）——换项目用它审计+加固；**不用 git 钩子**（`.git/hooks` 不进仓库、跟着人走不了，且钩子会挡住无人值守的自愈提交）。
 
 ## 维护环境（pi）
 
@@ -75,7 +77,7 @@ ruff check .                                        # lint（配置见 ruff.toml
 | 板子执行命令 / 传文件 | `ssh orangepi "<命令>"`、`scp`（`~/.ssh/config` 免密直连；同步方式见上「板子操作」） |
 | 代码审查（完成前五问④） | 派 subagent 审查代理（给完整自包含 prompt），如会话 11b |
 | 测试 / lint / 运行 | `.venv/bin/python ...`、`.venv/bin/ruff check .`（ruff 版本见 `requirements.txt`，已锁） |
-| 日志记录 | **同轮**追加时间线条目：`.venv/bin/python tools/wlog.py add --session N --text "…"`（对账 `tools/wlog.py check`，补欠债 `stub`）；勿手搓字符串替换 |
+| 日志记录 | **同轮**追加时间线条目：`.venv/bin/python tools/wlog.py add --session N --text "…"`（整天漏档 `new --date/--subject`，对账 `check`，补欠债 `stub`）；勿手搓字符串替换 |
 | 自愈 | `self_heal.py` 子进程调 **pi CLI**（本部署 `--provider deepseek --model deepseek-flash --thinking max`）；`"self_heal_engine"` 可切 glm/agnes 免费引擎。`SPARK_SELF_HEAL`/`self_heal` 可覆盖开关 |
 
 原则：**约定单一定义（板子免密直连、审查过门禁、时间口径北京时等），落地按环境选择工具**；WORKLOG 历史条目记录的是当时环境，操作提示以本表为准。
