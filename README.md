@@ -66,7 +66,7 @@ npm install -g --ignore-scripts @earendil-works/pi-coding-agent
 #    然后在 ~/.pi/agent/models.json 配 glm provider，并在 ~/.pi/agent/auth.json 写 glm 的 api_key
 #    （或设环境变量 ZHIPU_API_KEY）；详见 AGENTS.md「核心模块」的 self_heal.py 条。
 #    可选备选引擎（config.json 的 self_heal_engine）：
-#      "opencode" = opencode 官方 CLI + Zen 免费模型（npm install -g --ignore-scripts opencode-ai）
+#      "agnes"    = AGNES AI 免费模型（经 pi 驱动）
 #      "pi"       = 付费 deepseek（需 deepseek key）
 
 # 1. 创建虚拟环境并安装依赖

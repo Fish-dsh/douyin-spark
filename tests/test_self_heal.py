@@ -471,7 +471,7 @@ class TestSelfHealVerifySendGate(unittest.TestCase):
 
 
 class TestSelfHealGate(unittest.TestCase):
-    """AI 自愈开关: 免费引擎(opencode)默认开(无人值守), 付费引擎(pi/deepseek)默认关。"""
+    """AI 自愈开关: 免费引擎(glm)默认开(无人值守), 付费引擎(pi/deepseek)默认关。"""
 
     def _env(self, **kv):
         return patch.dict(self_heal.os.environ, {"SPARK_SELF_HEAL": "", **kv})
@@ -544,7 +544,7 @@ class TestSelfHealGate(unittest.TestCase):
 
 
 class TestEngineSelection(unittest.TestCase):
-    """引擎选择: 默认 glm(智谱免费, 经 pi 驱动); 显式 opencode(Zen 免费)/pi(付费 deepseek)。"""
+    """引擎选择: 默认 glm(智谱免费, 经 pi 驱动); 显式 pi(付费 deepseek)。"""
 
     def test_engine_defaults_to_glm(self):
         with (
@@ -552,15 +552,6 @@ class TestEngineSelection(unittest.TestCase):
             patch.object(self_heal, "_PROJECT_DIR", Path(tmpd)),
         ):
             self.assertEqual(self_heal._engine(), self_heal._ENGINE_GLM)
-
-    def test_engine_opencode_by_config(self):
-        with tempfile.TemporaryDirectory() as tmpd:
-            proj = Path(tmpd)
-            (proj / "config.json").write_text(
-                '{"self_heal_engine": "opencode"}', encoding="utf-8"
-            )
-            with patch.object(self_heal, "_PROJECT_DIR", proj):
-                self.assertEqual(self_heal._engine(), self_heal._ENGINE_OPENCODE)
 
     def test_engine_glm_by_config(self):
         with tempfile.TemporaryDirectory() as tmpd:
@@ -593,23 +584,19 @@ class TestEngineSelection(unittest.TestCase):
         with (
             patch.object(self_heal, "_config", return_value={}),
             patch.object(self_heal, "_run_glm", return_value="glm") as glm,
-            patch.object(self_heal, "_run_opencode", return_value="oc") as oc,
             patch.object(self_heal, "_run_pi", return_value="pi") as pi,
         ):
             self.assertEqual(self_heal._run_agent("bundle"), "glm")
             glm.assert_called_once_with("bundle")
-            oc.assert_not_called()
             pi.assert_not_called()
 
     def test_vision_uses_glm_by_default(self):
         with (
             patch.object(self_heal, "_config", return_value={}),
             patch.object(self_heal, "_vision_diagnose_glm", return_value="d") as glm,
-            patch.object(self_heal, "_vision_diagnose_opencode") as oc,
         ):
             self.assertEqual(self_heal._vision_diagnose("/tmp/x.png"), "d")
             glm.assert_called_once_with("/tmp/x.png")
-            oc.assert_not_called()
 
     def test_glm_agent_passes_provider_model_thinking_to_pi(self):
         """_run_glm 必须把 GLM 的 provider/model/thinking 传给 _run_pi_diag。"""
@@ -667,7 +654,6 @@ class TestEngineSelection(unittest.TestCase):
             patch.object(self_heal, "_run_glm", return_value=""),
             patch.object(self_heal, "_run_agnes_parallel", return_value=""),
             patch.object(self_heal, "_run_agnes", return_value=""),
-            patch.object(self_heal, "_run_opencode", return_value=""),
             patch.object(self_heal, "_run_pi", return_value="pi") as pi,
         ):
             self.assertEqual(self_heal._run_agent("bundle"), "pi")
@@ -692,7 +678,6 @@ class TestEngineSelection(unittest.TestCase):
             patch.object(self_heal, "_run_glm", return_value="glm") as glm,
             patch.object(self_heal, "_run_agnes_parallel", return_value=""),
             patch.object(self_heal, "_run_agnes", return_value=""),
-            patch.object(self_heal, "_run_opencode", return_value=""),
         ):
             self.assertEqual(self_heal._run_agent("bundle"), "glm")
             glm.assert_called_once_with("bundle")
@@ -706,44 +691,8 @@ class TestEngineSelection(unittest.TestCase):
             patch.object(self_heal, "_run_glm", return_value=""),
             patch.object(self_heal, "_run_agnes_parallel", return_value=""),
             patch.object(self_heal, "_run_agnes", return_value=""),
-            patch.object(self_heal, "_run_opencode", return_value=""),
         ):
             self.assertEqual(self_heal._run_agent("bundle"), "")
-
-    def test_vision_uses_opencode_when_configured(self):
-        with (
-            patch.object(self_heal, "_engine", return_value=self_heal._ENGINE_OPENCODE),
-            patch.object(
-                self_heal, "_vision_diagnose_opencode", return_value="d"
-            ) as oc,
-        ):
-            self.assertEqual(self_heal._vision_diagnose("/tmp/x.png"), "d")
-            oc.assert_called_once_with("/tmp/x.png")
-
-    def test_run_opencode_missing_binary_skips_without_paid_fallback(self):
-        """opencode 不可用时只跳过: 不能静默回落到付费 deepseek。"""
-        for exc in (
-            FileNotFoundError("no opencode"),
-            PermissionError("not executable"),
-        ):
-            with (
-                self.subTest(exc=type(exc).__name__),
-                patch.object(self_heal, "_PROMPT_FILE", Path("/dev/null")),
-                patch.object(self_heal.subprocess, "run", side_effect=exc),
-                patch.object(self_heal, "_run_pi") as pi,
-            ):
-                self.assertEqual(self_heal._run_opencode("bundle"), "")
-                pi.assert_not_called()
-
-    def test_run_opencode_strips_ansi(self):
-        fake = MagicMock(returncode=0, stdout="\x1b[0m## 根因\x1b[0m\nok", stderr="")
-        with (
-            patch.object(self_heal, "_PROMPT_FILE", Path("/dev/null")),
-            patch.object(self_heal.subprocess, "run", return_value=fake),
-        ):
-            out = self_heal._run_opencode("bundle")
-        self.assertIn("## 根因", out)
-        self.assertNotIn("\x1b", out)
 
 
 class TestRunCron(unittest.TestCase):
