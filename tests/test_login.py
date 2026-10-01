@@ -68,9 +68,6 @@ class TestAutoLoginStoragePath(unittest.TestCase):
         self.assertIsNone(call_args[0][1])
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class TestLoginPageNotMisjudgedAsLoggedIn(unittest.TestCase):
     """登录页文案藏在隐藏节点里时, 不得因 cookie 存在而误判为已登录。"""
@@ -134,3 +131,6 @@ class TestWaitForContentBeforeDetect(unittest.TestCase):
         with patch.object(login, "_any", return_value=False):
             self.assertFalse(login.is_logged_in(page))
         self.assertGreaterEqual(calls["n"], 2, "应至少读取两次文本(等待内容)")
+
+if __name__ == "__main__":
+    unittest.main()
