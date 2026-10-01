@@ -350,7 +350,7 @@ def _send_phase(p2, cfg, account, state: dict, pending: list[str], dry_run: bool
     log(f"[debug] 开始发送阶段, pending={pending}, state.sent={state['sent']}")
     for fname in pending:
         log(f"[debug] 处理好友: {fname}, 已发送={state['sent']}")
-        if fname in load_state(account).get("sent", []):
+        if fname in state.get("sent", []):
             log(f"【{fname}】已在 state.json(可能由 verify-send 门禁发送), 跳过")
             ok_count += 1
             continue
@@ -414,7 +414,7 @@ def _send_phase(p2, cfg, account, state: dict, pending: list[str], dry_run: bool
                         fctx = None
                         shared_browser = None
                     ai_healed = True
-                    if fname in load_state(account).get("sent", []):
+                    if fname in state.get("sent", []):
                         log(f"【{fname}】自愈门禁 verify-send 已发送, 跳过重发")
                         status, sent = "ok", True
                         break
@@ -469,7 +469,7 @@ def _retry_phase(p2, cfg, account, state: dict, failed_names: list[str]):
         f"[补扫] 首轮失败 {len(failed_names)} 个({', '.join(failed_names)}), 换新会话重试"
     )
     for fname in failed_names:
-        if fname in load_state(account).get("sent", []):
+        if fname in state.get("sent", []):
             log(f"【{fname}】已在 state.json, 补扫跳过")
             retry_ok += 1
             continue

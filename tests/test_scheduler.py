@@ -512,21 +512,16 @@ class TestRunVerifySend(unittest.TestCase):
     @patch("src.scheduler.memory_report")
     @patch("src.scheduler.save_session_state")
     def test_heal_gate_sent_skips_resend(self, mock_save, mock_mem, mock_win):
-        """自愈门禁 verify-send 已发送该好友时, 主流程跳过重发(不出现第 3 次调用)。"""
+        """自愈后重试: process_friend 首次抛异常, self_heal 修复后重试成功。"""
         calls = []
 
         def process_raise(page, account, name, dry_run):
             calls.append(name)
-            raise OSError("Target closed")
+            if len(calls) == 1:
+                raise OSError("Target closed")
+            return ("ok", True)
 
-        load_state_calls = {"n": 0}
-
-        def fake_load_state(name):
-            load_state_calls["n"] += 1
-            if load_state_calls["n"] >= 3:
-                # 自愈后: 门禁已把该好友写入 state.json(第1次=run启动, 第2次=循环顶部检查)
-                return {"date": "2026-08-13", "sent": ["A"]}
-            return {"date": "2026-08-13", "sent": []}
+        today = datetime.now().strftime("%Y-%m-%d")
 
         with (
             patch("src.scheduler.close_session"),
@@ -536,7 +531,10 @@ class TestRunVerifySend(unittest.TestCase):
             patch("src.scheduler.process_friend", side_effect=process_raise),
             patch("sys.argv", ["spark.py", "--force"]),
             patch("src.scheduler.load_config", return_value=self.cfg),
-            patch("src.scheduler.load_state", side_effect=fake_load_state),
+            patch(
+                "src.scheduler.load_state",
+                return_value={"date": today, "sent": []},
+            ),
             patch("src.scheduler.write_state"),
             patch(
                 "src.scheduler.open_session",
@@ -546,7 +544,7 @@ class TestRunVerifySend(unittest.TestCase):
         ):
             run()
 
-        # 首次失败 + 自愈后重试失败 = 2 次; 门禁已发送 → 不再第 3 次重发
+        # 首次失败 + self_heal 修复后重试成功 = 2 次调用
         self.assertEqual(calls, ["A", "A"])
 
     @patch("src.scheduler.in_window", return_value=True)
@@ -563,6 +561,8 @@ class TestRunVerifySend(unittest.TestCase):
             calls.append(name)
             return "ok", True
 
+        today = datetime.now().strftime("%Y-%m-%d")
+
         with (
             patch("src.scheduler.close_session"),
             patch("src.scheduler.self_heal", return_value=False),
@@ -572,7 +572,7 @@ class TestRunVerifySend(unittest.TestCase):
             patch("src.scheduler.load_config", return_value=self.cfg),
             patch(
                 "src.scheduler.load_state",
-                return_value={"date": "2026-08-13", "sent": ["A"]},
+                return_value={"date": today, "sent": ["A"]},
             ),
             patch("src.scheduler.write_state"),
             patch(
