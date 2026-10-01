@@ -156,6 +156,7 @@ def open_session(
     if new_browser:
         browser = launch_browser(p, cfg)
     storage_file = get_account_storage_file(account)
+    context = None
     try:
         context = restore_state(browser, storage_file)
         page = context.new_page()
@@ -166,6 +167,11 @@ def open_session(
         if not is_logged_in(page):
             _ensure_login(browser, page, cfg, account)
     except BaseException:
+        if context is not None:
+            try:
+                context.close()
+            except Exception:
+                pass
         if new_browser:
             try:
                 browser.close()

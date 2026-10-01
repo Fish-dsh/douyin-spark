@@ -161,9 +161,13 @@ def save_daily_record(
     hf = _history_file(account)
     hf.parent.mkdir(parents=True, exist_ok=True)
     try:
-        hf.write_text(
+        tmp = hf.with_suffix(".json.tmp")
+        tmp.write_text(
             json.dumps(history, ensure_ascii=False, indent=2), encoding="utf-8"
         )
+        import os
+
+        os.replace(str(tmp), str(hf))
         log(
             f"[streak-history] 今日记录已保存: 发现{len(discovered)}个 "
             f"发送{len(sent)}个 失败{len(failed)}个"

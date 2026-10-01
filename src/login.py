@@ -553,7 +553,9 @@ def _write_login_state(state: dict) -> None:
         LOGIN_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
         tmp = LOGIN_STATE_FILE.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
-        tmp.rename(LOGIN_STATE_FILE)
+        import os
+
+        os.replace(str(tmp), str(LOGIN_STATE_FILE))
     except Exception as exc:
         _log(f"[state] 写 login_state.json 失败: {exc}")
 

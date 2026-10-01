@@ -86,8 +86,10 @@ def load_state(account: dict | str | None = None) -> dict:
             data = json.loads(state_file.read_text(encoding="utf-8"))
             if isinstance(data, dict) and "sent" in data:
                 return data
-        except Exception:
-            pass
+        except Exception as exc:
+            from logutil import log
+
+            log(f"[warn] state 文件 {state_file} 损坏, 重置: {exc}")
     return {"date": "", "sent": []}
 
 
