@@ -19,7 +19,7 @@ from typing import Any
 
 from logutil import log
 
-HISTORY_FILE = Path("runtime/streak_history.json")
+HISTORY_FILE = Path(__file__).resolve().parent.parent / "runtime" / "streak_history.json"
 
 
 def _local_now() -> datetime:

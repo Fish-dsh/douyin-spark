@@ -162,9 +162,6 @@ def open_session(
     page.wait_for_timeout(800)
     if not is_logged_in(page):
         _ensure_login(browser, page, cfg, account)
-    from .finder import wait_chat_list
-
-    wait_chat_list(page)
     memory_report("session-ready")
     return browser, context, page
 
@@ -218,6 +215,10 @@ def _ensure_login(
     log(
         f"【未登录】账号 {acc_name} 请运行 .venv/bin/python login.py --manual 用浏览器人工登录，或检查 config.json 账号配置"
     )
+    try:
+        browser.close()
+    except Exception:
+        pass
     sys.exit(2)
 
 
