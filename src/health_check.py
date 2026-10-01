@@ -251,6 +251,33 @@ def check_xvfb_display() -> tuple[bool, str]:
     )
 
 
+def check_worklog_drift() -> tuple[bool, str]:
+    """WORKLOG 记档对账(默认关, 设 `HEALTH_WORKLOG_DRIFT=1` 才生效)。
+
+    板子故意不开: 自愈链路会自己 `git commit` 基线, 按天对账会天天误报 → 告警疲劳。
+    开发机要防的正是「AI 改完不记档」, 可在 shell 里临时导出该变量后跑本脚本。
+    """
+    if os.environ.get("HEALTH_WORKLOG_DRIFT") != "1":
+        return True, "记档对账未启用(HEALTH_WORKLOG_DRIFT=1 开启)"
+    wlog = BASE_DIR / "tools" / "wlog.py"
+    if not wlog.is_file():
+        return True, f"未找到 {wlog.name}, 跳过记档对账"
+    try:
+        proc = subprocess.run(
+            [sys.executable, str(wlog), "check"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    except Exception as exc:
+        return True, f"记档对账执行失败({exc}), 跳过"
+    if proc.returncode == 0:
+        return True, "WORKLOG 记档无欠账"
+    detail = (proc.stderr or proc.stdout or "").strip().replace("\n", " | ")
+    return False, f"WORKLOG 有未记档的状态类提交: {detail[:300]}"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="抖音自动续火花健康检查")
     parser.add_argument("--quiet", action="store_true", help="健康时静默输出")
@@ -267,6 +294,7 @@ def main() -> int:
         check_log_has_today,
         check_headed_config,
         check_xvfb_display,
+        check_worklog_drift,
     ):
         ok, msg = fn()
         if not ok:
