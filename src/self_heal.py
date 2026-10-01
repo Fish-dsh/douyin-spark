@@ -681,6 +681,9 @@ def _vision_diagnose_glm(screenshot_path: str) -> str:
             if (
                 exc.code == 429 or "1302" in detail or "1305" in detail
             ) and attempt < 2:
+                if _budget_exceeded():
+                    log("[heal] 视觉诊断: 自愈预算耗尽, 停止重试")
+                    return ""
                 log(
                     f"[heal] 视觉诊断: GLM 限流({exc.code}), "
                     f"退避 {_glm_backoff_sec(attempt):.1f}s 重试"
@@ -723,13 +726,26 @@ def _backup() -> Path:
             dest_path = dest / rel
             dest_path.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(fpath, dest_path)
+    backups = sorted(_BACKUP_DIR.iterdir(), reverse=True)
+    for old in backups[10:]:
+        shutil.rmtree(old, ignore_errors=True)
     return dest
 
 
 def _rollback(bak: Path) -> None:
+    backup_files = set()
     for src in sorted(bak.rglob("*.py")):
         rel = src.relative_to(bak)
         shutil.copy2(src, _PROJECT_DIR / rel)
+        backup_files.add(rel)
+    for pattern in ("*.py", "src/**/*.py"):
+        for fpath in _PROJECT_DIR.glob(pattern):
+            rel = fpath.relative_to(_PROJECT_DIR)
+            if rel not in backup_files:
+                try:
+                    fpath.unlink()
+                except Exception:
+                    pass
 
 
 def _git_commit(message: str) -> None:
@@ -955,9 +971,6 @@ def _run_pi_diag(
         return "", "pi 未安装"
     except subprocess.TimeoutExpired:
         log(f"[heal] pi 调用超时({_PI_TIMEOUT_SEC}s)")
-        # run 超时已杀死直接子进程; 此处兜底清理其孙进程组(若上一轮有遗留)
-        if proc is not None:
-            _kill_proc_group(proc)
         return "", "timeout"
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or "")[:500]
@@ -1235,8 +1248,6 @@ def _dry_run() -> str:
             )
         except subprocess.TimeoutExpired:
             log(f"[heal] dry-run 第{attempt}次超时({tmo}s)")
-            if proc is not None:  # 上一轮子进程组兜底清理(本轮已由 run 超时杀死)
-                _kill_proc_group(proc)
             return "fail"
         out = (proc.stdout or "") + "\n" + (proc.stderr or "")
         if proc.returncode == 0:
@@ -1285,8 +1296,6 @@ def _verify_send() -> str:
             )
         except subprocess.TimeoutExpired:
             log(f"[heal] verify-send 第{attempt}次超时({tmo}s)")
-            if proc is not None:  # 上一轮子进程组兜底清理(本轮已由 run 超时杀死)
-                _kill_proc_group(proc)
             return "fail"
         out = (proc.stdout or "") + "\n" + (proc.stderr or "")
         if proc.returncode == 0:
