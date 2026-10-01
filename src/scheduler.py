@@ -434,6 +434,7 @@ def _send_phase(p2, cfg, account, state: dict, pending: list[str], dry_run: bool
                 if (
                     status == "fail"
                     and not sent
+                    and not ai_healed
                     and _heal_after_send_failure(fname, ai_healed, fpage)
                 ):
                     ai_healed = True

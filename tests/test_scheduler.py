@@ -12,6 +12,7 @@ from src.discovery import RenderHangDetected
 from src.scheduler import (
     _HEALABLE_ERRORS,
     _heal_after_send_failure,
+    _send_phase,
     process_friend,
     run,
 )
@@ -739,6 +740,41 @@ class TestHealAfterSendFailurePassesScreenshot(unittest.TestCase):
         with patch("src.scheduler.self_heal", return_value=True) as heal:
             self.assertTrue(_heal_after_send_failure("好友A", False, None))
             self.assertEqual(heal.call_args.kwargs.get("screenshot_path"), "")
+
+
+class TestSilentFailureHealRetry(unittest.TestCase):
+    """静默失败自愈的重试上限。
+
+    回归 2026-09-27 a2ffdfb: 发送持续返回 fail 时, `_heal_after_send_failure` 在
+    ai_healed=True 下恒返回 True, 缺 `not ai_healed` 门会让 while True 无限重开会话。
+    """
+
+    def test_heal_success_retries_send_only_once(self):
+        state = {"date": "2026-10-01", "sent": []}
+        process = MagicMock(side_effect=[("fail", False), ("fail", False)])
+        with (
+            patch("src.scheduler.open_session") as mock_open,
+            patch("src.scheduler.process_friend", process),
+            patch("src.scheduler.self_heal", return_value=True) as mock_heal,
+            patch("src.scheduler.dump_page", return_value=""),
+            patch("src.scheduler.save_session_state"),
+            patch("src.scheduler.close_session"),
+            patch("src.scheduler.free_page_memory"),
+            patch("src.scheduler.memory_report"),
+            patch("src.scheduler.available_mb", return_value=2048),
+            patch("src.scheduler.write_state"),
+        ):
+            mock_open.return_value = (MagicMock(), MagicMock(), MagicMock())
+            ok, fail, failed = _send_phase(
+                None, {"browser_reuse": False}, {"name": "main"}, state, ["A"], False
+            )
+
+        self.assertEqual(
+            process.call_count, 2, "自愈一次后仍失败必须收手, 不能无限重开会话"
+        )
+        self.assertEqual(mock_heal.call_count, 1, "同一好友同轮不重复烧 API")
+        self.assertEqual(mock_open.call_count, 2)
+        self.assertEqual((ok, fail, failed), (0, 1, ["A"]))
 
 
 class TestDiscoverWithHangRetry(unittest.TestCase):
