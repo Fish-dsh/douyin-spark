@@ -114,8 +114,10 @@ _JS_DISCOVER_BY_TEXT = """
             if (numEl) streakNum = parseInt(numEl.innerText.trim(), 10) || 0;
         }
 
-        if (hasStreak) {
-            out.push({name, hasStreak: true, iconSrc, streakNum, method: 'text'});
+        const isPinned = (el.className || '').toString().includes('isStickOnTop');
+
+        if (hasStreak || isPinned) {
+            out.push({name, hasStreak, iconSrc, streakNum, method: 'text', isPinned});
         }
     }
     return out;
@@ -153,8 +155,9 @@ _JS_DISCOVER_BY_ICON = """
 
         const numEl = row.querySelector('[class*="commonStreaknormalText"]');
         const streakNum = numEl ? parseInt(numEl.innerText.trim(), 10) || 0 : 0;
+        const isPinned = (row.className || '').toString().includes('isStickOnTop');
 
-        out.push({name, hasStreak: true, iconSrc: src.split('/').pop(), streakNum, method: 'icon'});
+        out.push({name, hasStreak: true, iconSrc: src.split('/').pop(), streakNum, method: 'icon', isPinned});
     }
     return out;
 }
