@@ -1,2 +1,2 @@
-rustwright==0.3.0
+playwright==1.52.0
 ruff==0.16.8

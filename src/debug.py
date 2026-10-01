@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from rustwright.sync_api import Page
+from playwright.sync_api import Page
 
 from logutil import log
 

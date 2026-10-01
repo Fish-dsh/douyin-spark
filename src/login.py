@@ -19,26 +19,32 @@ import sys
 import time
 from pathlib import Path
 
-from rustwright.sync_api import Browser, BrowserContext, Page, sync_playwright
+from playwright.sync_api import Browser, BrowserContext, Page, sync_playwright
 
 from .config import CHAT_URL, RUNTIME_DIR, load_env
 
 
-# rustwright 在 aarch64（OrangePi 板子）无法自动下载 chromium, 需探测已装浏览器。
-# 探测到后设 RUSTWRIGHT_CHROMIUM, 覆盖所有 launch 入口（板子 cron 跑 spark.py 也走这里）。
+# playwright 在 aarch64（OrangePi 板子）可能无法自动下载 chromium, 需探测已装浏览器。
+_CHROMIUM_PATH = None
+
+
 def _resolve_chromium() -> str | None:
-    """返回可用的 chromium 可执行文件路径, 无则 None(交 rustwright 默认处理)。"""
+    """返回可用的 chromium 可执行文件路径, 无则 None(交 playwright 默认处理)。"""
+    global _CHROMIUM_PATH
+    if _CHROMIUM_PATH:
+        return _CHROMIUM_PATH
     if (
-        (env := os.environ.get("RUSTWRIGHT_CHROMIUM"))
+        (env := os.environ.get("PLAYWRIGHT_CHROMIUM_PATH"))
         and os.path.isfile(env)
         and os.access(env, os.X_OK)
     ):
+        _CHROMIUM_PATH = env
         return env
     for user in (str(Path.home()), "/home/orangepi"):
         for pat in ("chromium*/chrome-linux*/chrome", "chromium*/chrome-linux/chrome"):
             for hit in glob.glob(f"{user}/.cache/ms-playwright/{pat}"):
                 if os.path.isfile(hit) and os.access(hit, os.X_OK):
-                    os.environ["RUSTWRIGHT_CHROMIUM"] = hit
+                    _CHROMIUM_PATH = hit
                     return hit
     return None
 
@@ -665,6 +671,7 @@ def main() -> None:
         with sync_playwright() as p:
             browser = p.chromium.launch(
                 headless=False,
+                executable_path=_CHROMIUM_PATH,
                 args=[
                     "--lang=zh-CN",
                     "--disable-blink-features=AutomationControlled",
@@ -693,7 +700,11 @@ def main() -> None:
             )
             sys.exit(1)
         with sync_playwright() as p:
-            browser = p.chromium.launch(headless=headless, args=["--lang=zh-CN"])
+            browser = p.chromium.launch(
+                headless=headless,
+                executable_path=_CHROMIUM_PATH,
+                args=["--lang=zh-CN"],
+            )
             context = restore_state(browser, storage_path)
             page = context.new_page()
             try:

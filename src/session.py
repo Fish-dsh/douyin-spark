@@ -5,12 +5,12 @@ from __future__ import annotations
 import os
 import sys
 
-from rustwright.sync_api import Browser, BrowserContext, Page
+from playwright.sync_api import Browser, BrowserContext, Page
 
 from logutil import log
 
 from .config import CHAT_URL, get_account_storage_file
-from .login import auto_login, is_logged_in, save_state
+from .login import _CHROMIUM_PATH, auto_login, is_logged_in, save_state
 
 LAUNCH_ARGS = [
     "--disable-blink-features=AutomationControlled",
@@ -137,7 +137,9 @@ def launch_browser(p, cfg: dict):
         display = cfg.get("display")
         if display:
             os.environ["DISPLAY"] = str(display)
-    browser = p.chromium.launch(headless=headless, args=args)
+    browser = p.chromium.launch(
+        headless=headless, executable_path=_CHROMIUM_PATH, args=args
+    )
     memory_report("launch")
     return browser
 
