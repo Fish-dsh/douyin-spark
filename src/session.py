@@ -11,7 +11,14 @@ from playwright.sync_api import Browser, BrowserContext, Page
 from logutil import log
 
 from .config import CHAT_URL, get_account_storage_file
-from .login import _CHROMIUM_PATH, auto_login, is_logged_in, save_state
+from .debug import dump_page
+from .login import (
+    _CHROMIUM_PATH,
+    auto_login,
+    is_logged_in,
+    restore_state,
+    save_state,
+)
 
 LAUNCH_ARGS = [
     "--disable-blink-features=AutomationControlled",
@@ -68,9 +75,7 @@ def block_resources(page: Page) -> None:
             route.abort()
             return
         host = urlparse(url).hostname or ""
-        if any(
-            host == d or host.endswith("." + d) for d in _BLOCKED_DOMAINS
-        ):
+        if any(host == d or host.endswith("." + d) for d in _BLOCKED_DOMAINS):
             route.abort()
             return
         route.continue_()
@@ -151,8 +156,6 @@ def open_session(
     传入 browser 时复用该实例(多好友共享浏览器, 省冷启动), 否则新建。
     account: 包含 name, storage_file 等信息的账号配置
     """
-    from .login import restore_state
-
     new_browser = browser is None
     if new_browser:
         browser = launch_browser(p, cfg)
@@ -226,8 +229,6 @@ def _ensure_login(
         log("[登录] login.py 暂未提供 auto_login 接口, 跳过自动登录")
     else:
         log(f"[登录] 账号 {acc_name} 缺少 account/password 配置, 跳过密码重登")
-    from .debug import dump_page
-
     dump_page(page)
     log(
         f"【未登录】账号 {acc_name} 请运行 .venv/bin/python login.py --manual 用浏览器人工登录，或检查 config.json 账号配置"

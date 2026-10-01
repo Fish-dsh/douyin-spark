@@ -22,12 +22,12 @@
 注意: 本脚本刻意不写 runtime/spark.log(否则自身的日志会满足日志检查, 形成自证循环)。
 
 用法:
-    python health_check.py                     # 完整检查
-    python health_check.py --quiet             # 健康时静默(供 cron 日志干净)
-    python health_check.py --notify-only-on-change  # 状态翻转时才提醒, 连续失败不重复告警
+    python src/health_check.py                     # 完整检查
+    python src/health_check.py --quiet             # 健康时静默(供 cron 日志干净)
+    python src/health_check.py --notify-only-on-change  # 状态翻转时才提醒, 连续失败不重复告警
 
 cron 建议(板子):
-    15 1 * * * /opt/douyin-spark/.venv/bin/python /opt/douyin-spark/health_check.py --quiet --notify-only-on-change
+    15 1 * * * /opt/douyin-spark/.venv/bin/python /opt/douyin-spark/src/health_check.py --quiet --notify-only-on-change
 """
 
 from __future__ import annotations
@@ -91,8 +91,7 @@ def _account_state_files() -> list[tuple[str, Path]]:
                 files.append(
                     (
                         name,
-                        STATE_FILE.parent
-                        / acc.get("state_file", f"state_{name}.json"),
+                        STATE_FILE.parent / acc.get("state_file", f"state_{name}.json"),
                     )
                 )
     except Exception:

@@ -52,7 +52,9 @@ def discover_pending_friends(
             raise RenderHangDetected(
                 f"发现策略全未命中且页面 body 全空(渲染挂死, 非选择器问题): {exc}"
             ) from exc
-        log(f"[heal] 火花发现策略全失效(页面有内容, 疑似选择器失效), 触发 AI 自愈: {exc}")
+        log(
+            f"[heal] 火花发现策略全失效(页面有内容, 疑似选择器失效), 触发 AI 自愈: {exc}"
+        )
         shot = dump_page(page)
         if self_heal(
             "discover", str(exc), extra="好友发现返回空", screenshot_path=shot

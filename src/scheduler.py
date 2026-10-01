@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import random
 import sys
@@ -26,6 +27,7 @@ from .config import (
     load_state,
     write_state,
 )
+from .debug import dump_page
 from .discovery import HealRetryFailed, RenderHangDetected, discover_pending_friends
 from .finder import page_render_state, wait_chat_list, wait_chat_ui
 from .self_heal import self_heal
@@ -54,7 +56,9 @@ def _check_clock_sanity() -> None:
 def _acquire_pid_lock() -> bool:
     """PID 文件互斥: 防止 cron 重叠导致双实例争抢 512MB 内存。返回 True = 获锁成功。"""
     global _PID_FILE
-    _PID_FILE = os.path.join(os.path.dirname(os.path.dirname(__file__)), "runtime", ".spark.pid")
+    _PID_FILE = os.path.join(
+        os.path.dirname(os.path.dirname(__file__)), "runtime", ".spark.pid"
+    )
     try:
         os.makedirs(os.path.dirname(_PID_FILE), exist_ok=True)
         if os.path.isfile(_PID_FILE):
@@ -104,8 +108,6 @@ def _heal_after_send_failure(fname: str, ai_healed: bool, page=None) -> bool:
     shot = ""
     if page is not None:
         try:
-            from .debug import dump_page
-
             shot = dump_page(page)
         except Exception as exc:
             log(f"【{fname}】发送失败后截图失败(继续无截图自愈): {exc}")
@@ -118,7 +120,6 @@ def _heal_after_send_failure(fname: str, ai_healed: bool, page=None) -> bool:
             screenshot_path=shot,
         )
     )
-
 
 
 def _discard_shared_browser(browser, context) -> None:
@@ -165,15 +166,17 @@ def process_friend(page, account: dict, name: str, dry_run: bool) -> tuple[str, 
 
         if not is_logged_in(page):
             log("[登录] 会话已失效, 终止后续好友")
-            log(f"[timing] process_friend({name}) 耗时 {_fmt_duration(time.monotonic() - _t0)}")
+            log(
+                f"[timing] process_friend({name}) 耗时 {_fmt_duration(time.monotonic() - _t0)}"
+            )
             return "logged_out", False
         list_ok = wait_chat_list(page)
     except Exception as exc:
         log(f"[错误] 打开聊天页失败: {exc}")
-        from .debug import dump_page
-
         dump_page(page)
-        log(f"[timing] process_friend({name}) 耗时 {_fmt_duration(time.monotonic() - _t0)}")
+        log(
+            f"[timing] process_friend({name}) 耗时 {_fmt_duration(time.monotonic() - _t0)}"
+        )
         return "fail", False
 
     if not list_ok:
@@ -199,12 +202,16 @@ def process_friend(page, account: dict, name: str, dry_run: bool) -> tuple[str, 
             log(f"[重试] 重载失败: {exc}")
     if clicked is None:
         log(f"[失败] 未能定位到好友『{name}』, 跳过该好友")
-        log(f"[timing] process_friend({name}) 耗时 {_fmt_duration(time.monotonic() - _t0)}")
+        log(
+            f"[timing] process_friend({name}) 耗时 {_fmt_duration(time.monotonic() - _t0)}"
+        )
         return "fail", False
 
     if dry_run:
         log(f"[dry-run] 『{name}』定位链路 OK, 未真正发送 (如需发送请去掉 --dry-run)")
-        log(f"[timing] process_friend({name}) 耗时 {_fmt_duration(time.monotonic() - _t0)}")
+        log(
+            f"[timing] process_friend({name}) 耗时 {_fmt_duration(time.monotonic() - _t0)}"
+        )
         return "ok", False
 
     # 固定发送"续火花": 优先表情包, 失败以文字兜底。
@@ -212,7 +219,9 @@ def process_friend(page, account: dict, name: str, dry_run: bool) -> tuple[str, 
     sent, method = send_sticker(page, SEND_STICKER)
     log(f"[发送] 生效策略: {method}")
     if sent:
-        log(f"[timing] process_friend({name}) 耗时 {_fmt_duration(time.monotonic() - _t0)}")
+        log(
+            f"[timing] process_friend({name}) 耗时 {_fmt_duration(time.monotonic() - _t0)}"
+        )
         return "ok", True
     log(f"[失败] 『{name}』表情发送失败, 以文字兜底『{SEND_STICKER}』")
 
@@ -224,7 +233,9 @@ def process_friend(page, account: dict, name: str, dry_run: bool) -> tuple[str, 
     log(f"[确认] {detail}")
     log(f"[debug] confirm_send 返回 okc={okc}, detail={detail}")
     if sent and okc:
-        log(f"[timing] process_friend({name}) 耗时 {_fmt_duration(time.monotonic() - _t0)}")
+        log(
+            f"[timing] process_friend({name}) 耗时 {_fmt_duration(time.monotonic() - _t0)}"
+        )
         return "ok", True
     log(f"[失败] 『{name}』发送未确认成功")
     log(f"[timing] process_friend({name}) 耗时 {_fmt_duration(time.monotonic() - _t0)}")
@@ -239,8 +250,6 @@ def has_login_state(account: dict) -> bool:
     qyf 无 storage 文件则不放行(未登录不算可处理账号)。
     """
     try:
-        import json
-
         sf = get_account_storage_file(account)
         data = json.loads(sf.read_text(encoding="utf-8"))
         cookies = data.get("cookies", []) or []
@@ -312,8 +321,6 @@ def _discover_with_hang_retry(
             return [], 3
         except Exception as exc:
             log(f"发现阶段异常: {exc}")
-            from .debug import dump_page
-
             if page is not None:
                 dump_page(page)
             close_session(browser, context)
@@ -388,9 +395,7 @@ def _verify_send_phase(p2, cfg, account, state: dict, pending: list[str]) -> int
             log(f"[verify-send] 『{fname}』发送成功并确认")
         else:
             all_sent = False
-            log(
-                f"[verify-send] 『{fname}』发送未确认成功 (status={status}), 门禁失败"
-            )
+            log(f"[verify-send] 『{fname}』发送未确认成功 (status={status}), 门禁失败")
     if all_sent:
         log("[verify-send] 全部待续好友发送成功并确认, 门禁通过")
         return 0
@@ -420,16 +425,16 @@ def _send_phase(p2, cfg, account, state: dict, pending: list[str], dry_run: bool
         while True:
             fb = fctx = fpage = None
             try:
-                fb, fctx, fpage = open_session(
-                    p2, cfg, account, browser=shared_browser
-                )
+                fb, fctx, fpage = open_session(p2, cfg, account, browser=shared_browser)
                 if reuse and shared_browser is None:
                     shared_browser = fb
                 status, sent = process_friend(fpage, account, fname, dry_run)
                 save_session_state(fctx, account, tag=" (发送后)")
                 log(f"【{fname}】会话已关闭, 登录态已刷新保存")
-                if status == "fail" and not sent and _heal_after_send_failure(
-                    fname, ai_healed, fpage
+                if (
+                    status == "fail"
+                    and not sent
+                    and _heal_after_send_failure(fname, ai_healed, fpage)
                 ):
                     ai_healed = True
                     log(f"【{fname}】发送失败后 AI 自愈完成, 重启浏览器重试")
@@ -456,8 +461,6 @@ def _send_phase(p2, cfg, account, state: dict, pending: list[str], dry_run: bool
                     continue
                 shot = ""
                 if fpage is not None:
-                    from .debug import dump_page
-
                     shot = dump_page(fpage)
                 if (
                     is_critical
@@ -629,9 +632,7 @@ def process_account(
 
         # ---- 阶段3: 失败补扫 ----
         if failed_names and not dry_run:
-            retry_ok, retry_fail = _retry_phase(
-                p2, cfg, account, state, failed_names
-            )
+            retry_ok, retry_fail = _retry_phase(p2, cfg, account, state, failed_names)
             ok_count += retry_ok
             fail_count = fail_count - retry_ok + retry_fail
             failed_names = [n for n in failed_names if n not in state["sent"]]

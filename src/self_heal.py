@@ -27,7 +27,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
-from logutil import log
+from logutil import LOG_FILE, log
 
 _PROJECT_DIR = Path(__file__).resolve().parent.parent
 _COOLDOWN_FILE = _PROJECT_DIR / "runtime" / ".heal_cooldown"
@@ -139,7 +139,9 @@ def _cache_hit(sig: str) -> bool:
     cached_result, ts = _load_cache(sig)
     if cached_result is not None:
         age_min = (time.time() - ts) / 60
-        log(f"[heal] 缓存命中 sig={sig}, 结果={cached_result}, 缓存时间 {age_min:.1f} 分钟")
+        log(
+            f"[heal] 缓存命中 sig={sig}, 结果={cached_result}, 缓存时间 {age_min:.1f} 分钟"
+        )
         return cached_result == "success"
     return False
 
@@ -382,8 +384,6 @@ def _collect_context(
         lines.append("\n## 页面视觉诊断(由多模态模型对截图判断)")
         lines.append(vision.strip())
 
-    from logutil import LOG_FILE
-
     if LOG_FILE.is_file():
         try:
             tail = LOG_FILE.read_text(encoding="utf-8").splitlines()[-30:]
@@ -405,7 +405,9 @@ def _collect_context(
                 content = fpath.read_text(encoding="utf-8")
                 file_lines = content.splitlines()[:_FILE_LINE_CAP]
                 total_chars += sum(len(l) for l in file_lines)
-                lines.append(f"\n## {fpath.relative_to(_PROJECT_DIR)} (前{_FILE_LINE_CAP}行)")
+                lines.append(
+                    f"\n## {fpath.relative_to(_PROJECT_DIR)} (前{_FILE_LINE_CAP}行)"
+                )
                 lines.extend(file_lines)
             except Exception:
                 pass
@@ -995,11 +997,7 @@ def _run_agent(bundle: str) -> str:
     if primary == _ENGINE_PI:
         # 付费(deepseek)不作主引擎: 免费能修就不花钱, 修不了才求助
         primary = _ENGINE_GLM
-    chain = (
-        [primary]
-        + [e for e in _FREE_ENGINES if e != primary]
-        + [*_PAID_ENGINES]
-    )
+    chain = [primary] + [e for e in _FREE_ENGINES if e != primary] + [*_PAID_ENGINES]
     for idx, eng in enumerate(chain):
         if idx:
             log(f"[heal] 引擎 {chain[idx - 1]} 无产出, 回落到 {eng}")
@@ -1165,9 +1163,7 @@ def _run_spark_validation(mode: str) -> str:
             log(f"[heal] {mode} 因登录态失效失败(非代码问题)")
             return "login"
         if attempt == 1:
-            log(
-                f"[heal] {mode} 第1次退出码 {proc.returncode}, 重试一次排除瞬时抖动"
-            )
+            log(f"[heal] {mode} 第1次退出码 {proc.returncode}, 重试一次排除瞬时抖动")
             continue
         if _looks_like_oom(out):
             log(
@@ -1221,9 +1217,7 @@ def self_heal(
     global _budget_deadline
     _budget_deadline = time.monotonic() + _HEAL_BUDGET_SEC
     try:
-        return _self_heal_impl(
-            error_type, error_msg, extra, screenshot_path, sig
-        )
+        return _self_heal_impl(error_type, error_msg, extra, screenshot_path, sig)
     finally:
         _budget_deadline = None  # 防止预算泄漏到下一次调用
 
