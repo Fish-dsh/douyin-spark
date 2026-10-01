@@ -13,6 +13,8 @@
 
 from __future__ import annotations
 
+import time
+
 from logutil import log
 
 
@@ -197,10 +199,8 @@ def _wait_for_streaks(page, max_wait_ms: int = 20000) -> bool:
 
     返回是否检测到至少一个火花容器；超时返回 False（不阻塞, 交由后续策略兜底）。
     """
-    import time as _time
-
-    deadline = _time.monotonic() + max_wait_ms / 1000
-    while _time.monotonic() < deadline:
+    deadline = time.monotonic() + max_wait_ms / 1000
+    while time.monotonic() < deadline:
         try:
             n = int(page.evaluate(_JS_STREAK_COUNT) or 0)
         except Exception:

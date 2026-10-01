@@ -14,7 +14,7 @@
 - [ ] 若只传了代码文件：板子上 `cd /opt/douyin-spark && git init -b main && git add -A && git commit -m "chore: board import"`
       （整目录 scp 自带 `.git` 则跳过；`self_heal` 自愈自动 commit 对非 git 仓库静默降级）
 - [ ] 确认 `.gitignore` 生效：`git status --short` 无 `.env` / `runtime/` / `config.json`
-- [ ] 板子 Python 3.11 编译校验：`.venv/bin/python -m py_compile spark.py login.py self_heal.py health_check.py src/*.py`
+- [ ] 板子 Python 3.11 编译校验：`.venv/bin/python -m py_compile spark.py login.py src/*.py`
 - [ ] 板子单测（可选，依赖齐全时）：`.venv/bin/python -m unittest discover -s tests`
 
 ## 2. 时间口径核对（必查；北京时间口径，不是 UTC）
@@ -34,19 +34,19 @@
 
 - [ ] 主任务保留：`0 0 * * * /opt/douyin-spark/run_cron.sh`
 - [ ] 新增健康检查（晚于主任务，堵静默失败）：
-      `15 1 * * * /opt/douyin-spark/.venv/bin/python /opt/douyin-spark/health_check.py --quiet --notify-only-on-change`
+      `15 1 * * * /opt/douyin-spark/.venv/bin/python /opt/douyin-spark/src/health_check.py --quiet --notify-only-on-change`
 - [ ] `crontab -l` 复核两条；**不要在 crontab 里写 `%`**（Debian cron 把未转义 `%` 当换行，静默失败）
 
 ## 5. 板子真机验证
 
 - [ ] dry-run：`cd /opt/douyin-spark && .venv/bin/python spark.py --dry-run --no-jitter`
       （窗口内：发现+定位全链路；窗口外：仅发现，退出 0 即链路可用）
-- [ ] 健康检查手动跑一次：`.venv/bin/python health_check.py`
+- [ ] 健康检查手动跑一次：`.venv/bin/python src/health_check.py`
       → 主任务当日未跑时应 FAIL（退出码 1、stderr 有诊断），确认不是误报
 - [ ] 今晚 00:00（北京时间）后复核：
       - `tail -5 runtime/spark.log` 有 `==== 完成:` 收尾
       - `cat runtime/state.json` 的 `date` == 今天（北京时间）
-      - `.venv/bin/python health_check.py --quiet` 转 OK（退出码 0）
+      - `.venv/bin/python src/health_check.py --quiet` 转 OK（退出码 0）
 - [ ] 自愈链路抽查（可选）：`ls runtime/heal_backups/ | tail` 与 `git -C /opt/douyin-spark log --oneline | head`
       确认自愈自动 commit 生效
 

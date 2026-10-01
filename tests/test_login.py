@@ -68,7 +68,6 @@ class TestAutoLoginStoragePath(unittest.TestCase):
         self.assertIsNone(call_args[0][1])
 
 
-
 class TestLoginPageNotMisjudgedAsLoggedIn(unittest.TestCase):
     """登录页文案藏在隐藏节点里时, 不得因 cookie 存在而误判为已登录。"""
 
@@ -94,7 +93,7 @@ class TestLoginPageNotMisjudgedAsLoggedIn(unittest.TestCase):
     def test_hidden_login_panel_makes_it_not_logged_in(self):
         """innerText 看不到登录文案, 但 textContent 有 -> 判定未登录。"""
         page = self._page(
-            inner="抖音聊天 登录后免费畅享高清视频",          # 可见文本里没有标记词
+            inner="抖音聊天 登录后免费畅享高清视频",  # 可见文本里没有标记词
             content="抖音聊天 扫码登录 验证码登录 登录即代表同意用户协议",  # 隐藏节点里有
         )
         with patch.object(login, "_any", return_value=False):
@@ -114,7 +113,10 @@ class TestWaitForContentBeforeDetect(unittest.TestCase):
     def test_waits_until_content_then_detects_login_page(self):
         page = MagicMock()
         page.url = "https://www.douyin.com/chat"
-        texts = ["开启读屏标签 读屏标签已关闭", "登录后免费畅享高清视频 扫码登录 验证码登录 登录即代表同意用户协议"]
+        texts = [
+            "开启读屏标签 读屏标签已关闭",
+            "登录后免费畅享高清视频 扫码登录 验证码登录 登录即代表同意用户协议",
+        ]
         calls = {"n": 0}
 
         def _eval(script: str):
@@ -131,6 +133,7 @@ class TestWaitForContentBeforeDetect(unittest.TestCase):
         with patch.object(login, "_any", return_value=False):
             self.assertFalse(login.is_logged_in(page))
         self.assertGreaterEqual(calls["n"], 2, "应至少读取两次文本(等待内容)")
+
 
 if __name__ == "__main__":
     unittest.main()

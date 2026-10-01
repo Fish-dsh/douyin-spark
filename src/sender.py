@@ -234,9 +234,7 @@ def click_friend(page: Page, name: str, rounds: int = 4, round_wait_ms: int = 25
         ("get_by_text(exact)", page.get_by_text(name, exact=True).first),
         (
             "xpath 文本匹配",
-            page.locator(
-                f"xpath=//*[text()={xpath_text_literal(name)}]"
-            ).first,
+            page.locator(f"xpath=//*[text()={xpath_text_literal(name)}]").first,
         ),
         (
             "title/data 属性",

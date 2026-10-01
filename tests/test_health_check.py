@@ -74,7 +74,12 @@ class TestHealthCheck(unittest.TestCase):
         """多账号: 逐账号 state 文件校验, 全部 date==今天 才健康。"""
         health_check.CONFIG_FILE.write_text(
             json.dumps(
-                {"accounts": [{"name": "a", "state_file": "state_a.json"}, {"name": "b"}]}
+                {
+                    "accounts": [
+                        {"name": "a", "state_file": "state_a.json"},
+                        {"name": "b"},
+                    ]
+                }
             ),
             encoding="utf-8",
         )
@@ -233,7 +238,6 @@ class TestHealthCheck(unittest.TestCase):
         self.assertIsNone(health_check.load_notify_cmd())
 
 
-
 class TestHeadedConfigCheck(unittest.TestCase):
     """P1: 有头模式配置断言(2026-09-30 事故: 板子 config.json 丢两键)。"""
 
@@ -248,9 +252,7 @@ class TestHeadedConfigCheck(unittest.TestCase):
         self.tmpdir.cleanup()
 
     def _cfg(self, cfg):
-        health_check.CONFIG_FILE.write_text(
-            json.dumps(cfg), encoding="utf-8"
-        )
+        health_check.CONFIG_FILE.write_text(json.dumps(cfg), encoding="utf-8")
         return health_check.check_headed_config()
 
     def test_missing_config_skips(self):
@@ -300,6 +302,7 @@ class TestXvfbCheck(unittest.TestCase):
             ok, msg = health_check.check_xvfb_display()
         self.assertFalse(ok)
         self.assertIn("xvfb", msg)
+
 
 if __name__ == "__main__":
     unittest.main()

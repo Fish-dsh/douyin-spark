@@ -29,9 +29,9 @@
 无人值守的静默失败（cron 脚本丢执行权限、板子断网、登录失效、自愈链未收尾）不会主动报错，靠 `health_check.py` 定时巡检兜底：
 
 ```bash
-.venv/bin/python health_check.py                    # 完整检查
-.venv/bin/python health_check.py --quiet            # 健康时静默（cron 用）
-.venv/bin/python health_check.py --notify-only-on-change  # 状态翻转才提醒
+.venv/bin/python src/health_check.py                    # 完整检查
+.venv/bin/python src/health_check.py --quiet            # 健康时静默（cron 用）
+.venv/bin/python src/health_check.py --notify-only-on-change  # 状态翻转才提醒
 ```
 
 检查项：① `runtime/state.json` 的 `date` 等于今天（本地时）；② `runtime/spark.log` 含今天的日期且有**收尾记录**（`==== 完成:` 或 `今日没有需要续火花的好友`，而非中途退出/自愈链失败）。任一不满足即失败：打印诊断到 stderr、执行 `notify_cmd`（若配置）、退出码 1。
@@ -39,7 +39,7 @@
 cron 建议（板子，晚于 00:00 主任务）：
 
 ```cron
-15 1 * * * /opt/douyin-spark/.venv/bin/python /opt/douyin-spark/health_check.py --quiet --notify-only-on-change
+15 1 * * * /opt/douyin-spark/.venv/bin/python /opt/douyin-spark/src/health_check.py --quiet --notify-only-on-change
 ```
 
 `--notify-only-on-change` 用 `runtime/.health_failed` 标记避免连续失败刷屏；恢复健康自动清除。**注意**：本脚本刻意不写 `spark.log`，避免自身的日志满足日志检查（自证循环）。

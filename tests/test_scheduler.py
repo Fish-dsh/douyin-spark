@@ -364,7 +364,7 @@ class TestRunBrowserReuse(unittest.TestCase):
         with (
             patch("src.scheduler.close_session"),
             patch("src.scheduler.self_heal", return_value=False),
-            patch("src.debug.dump_page", return_value=""),
+            patch("src.scheduler.dump_page", return_value=""),
             patch("src.scheduler.free_page_memory"),
             patch("src.scheduler.process_friend", side_effect=process_raise),
             patch("sys.argv", ["spark.py", "--force"]),
@@ -526,7 +526,7 @@ class TestRunVerifySend(unittest.TestCase):
         with (
             patch("src.scheduler.close_session"),
             patch("src.scheduler.self_heal", return_value=True),
-            patch("src.debug.dump_page", return_value=""),
+            patch("src.scheduler.dump_page", return_value=""),
             patch("src.scheduler.free_page_memory"),
             patch("src.scheduler.process_friend", side_effect=process_raise),
             patch("sys.argv", ["spark.py", "--force"]),
@@ -701,10 +701,6 @@ class TestHasLoginState(unittest.TestCase):
         )
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class TestHealAfterSendFailure(unittest.TestCase):
     """发送静默失败(不抛异常)时的自愈兜底 —— except 分支覆盖不到的盲区。"""
 
@@ -730,12 +726,14 @@ class TestHealAfterSendFailurePassesScreenshot(unittest.TestCase):
     def test_screenshot_passed_when_page_alive(self):
         page = MagicMock()
         with (
-            patch("src.debug.dump_page", return_value="/tmp/shot.png") as dump,
+            patch("src.scheduler.dump_page", return_value="/tmp/shot.png") as dump,
             patch("src.scheduler.self_heal", return_value=True) as heal,
         ):
             self.assertTrue(_heal_after_send_failure("好友A", False, page))
             dump.assert_called_once_with(page)
-            self.assertEqual(heal.call_args.kwargs.get("screenshot_path"), "/tmp/shot.png")
+            self.assertEqual(
+                heal.call_args.kwargs.get("screenshot_path"), "/tmp/shot.png"
+            )
 
     def test_no_screenshot_when_page_missing(self):
         with patch("src.scheduler.self_heal", return_value=True) as heal:
@@ -771,12 +769,8 @@ class TestDiscoverWithHangRetry(unittest.TestCase):
     def test_render_hang_then_success(self):
         with (
             patch("src.scheduler.open_session", return_value=(1, 2, 3)) as mos,
-            patch(
-                "src.scheduler.wait_chat_list", side_effect=[False, True]
-            ),
-            patch(
-                "src.scheduler.page_render_state", side_effect=["blank", "content"]
-            ),
+            patch("src.scheduler.wait_chat_list", side_effect=[False, True]),
+            patch("src.scheduler.page_render_state", side_effect=["blank", "content"]),
             patch("src.scheduler.discover_pending_friends", return_value=["甲"]),
             patch("src.scheduler.save_session_state"),
             patch("src.scheduler.close_session"),
@@ -803,9 +797,7 @@ class TestDiscoverWithHangRetry(unittest.TestCase):
 
     def test_general_exception_returns_1(self):
         with (
-            patch(
-                "src.scheduler.open_session", side_effect=RuntimeError("boom")
-            ),
+            patch("src.scheduler.open_session", side_effect=RuntimeError("boom")),
             patch("src.scheduler.close_session") as mclose,
             patch("src.scheduler.memory_report"),
         ):
@@ -819,7 +811,9 @@ class TestCoverageCheckHook(unittest.TestCase):
 
     def test_no_missing_no_heal(self):
         with (
-            patch("src.scheduler.streak_history.check_recent_coverage", return_value=[]),
+            patch(
+                "src.scheduler.streak_history.check_recent_coverage", return_value=[]
+            ),
             patch("src.scheduler.self_heal") as mheal,
         ):
             rc = self._invoke(["甲"])
@@ -832,7 +826,10 @@ class TestCoverageCheckHook(unittest.TestCase):
                 "src.scheduler.streak_history.check_recent_coverage",
                 return_value=["乙"],
             ),
-            patch("src.scheduler.streak_history.coverage_heal_on_cooldown", return_value=False),
+            patch(
+                "src.scheduler.streak_history.coverage_heal_on_cooldown",
+                return_value=False,
+            ),
             patch("src.scheduler.streak_history.record_coverage_heal") as mrec,
             patch("src.scheduler.self_heal", return_value=True) as mheal,
         ):
@@ -847,7 +844,10 @@ class TestCoverageCheckHook(unittest.TestCase):
                 "src.scheduler.streak_history.check_recent_coverage",
                 return_value=["乙"],
             ),
-            patch("src.scheduler.streak_history.coverage_heal_on_cooldown", return_value=True),
+            patch(
+                "src.scheduler.streak_history.coverage_heal_on_cooldown",
+                return_value=True,
+            ),
             patch("src.scheduler.streak_history.record_coverage_heal") as mrec,
             patch("src.scheduler.self_heal") as mheal,
         ):
@@ -862,7 +862,10 @@ class TestCoverageCheckHook(unittest.TestCase):
                 "src.scheduler.streak_history.check_recent_coverage",
                 return_value=["乙"],
             ),
-            patch("src.scheduler.streak_history.coverage_heal_on_cooldown", return_value=False),
+            patch(
+                "src.scheduler.streak_history.coverage_heal_on_cooldown",
+                return_value=False,
+            ),
             patch("src.scheduler.streak_history.record_coverage_heal"),
             patch("src.scheduler.self_heal", return_value=False),
         ):
@@ -876,7 +879,10 @@ class TestCoverageCheckHook(unittest.TestCase):
                 "src.scheduler.streak_history.check_recent_coverage",
                 return_value=["乙"],
             ),
-            patch("src.scheduler.streak_history.coverage_heal_on_cooldown", return_value=False),
+            patch(
+                "src.scheduler.streak_history.coverage_heal_on_cooldown",
+                return_value=False,
+            ),
             patch("src.scheduler.streak_history.record_coverage_heal"),
             patch("src.scheduler.self_heal", side_effect=RuntimeError("boom")),
         ):
@@ -888,3 +894,7 @@ class TestCoverageCheckHook(unittest.TestCase):
         from src.scheduler import _coverage_gate
 
         return _coverage_gate("main", pending, {"date": "d", "sent": []})
+
+
+if __name__ == "__main__":
+    unittest.main()

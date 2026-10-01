@@ -26,8 +26,16 @@ HTML_FIXTURE_NORMAL = """
 """
 
 
-def _item(name, has_streak=True, icon="flame_gray.png", num=5, method="class", pinned=False):
-    d = {"name": name, "hasStreak": has_streak, "iconSrc": icon, "streakNum": num, "method": method}
+def _item(
+    name, has_streak=True, icon="flame_gray.png", num=5, method="class", pinned=False
+):
+    d = {
+        "name": name,
+        "hasStreak": has_streak,
+        "iconSrc": icon,
+        "streakNum": num,
+        "method": method,
+    }
     if method == "class":
         d["isPinned"] = pinned
     return d
@@ -51,6 +59,7 @@ def _mock_eval(page, class_r=None, text_r=None, icon_r=None):
         if "commonStreakstreakContainer" in js and "length" in js:
             return 1
         return None
+
     page.evaluate.side_effect = side
 
 
@@ -83,11 +92,17 @@ class TestRunDiscover(unittest.TestCase):
         self.assertEqual(items[0]["name"], "A")
 
     def test_filters_no_streak_no_pinned(self):
-        _mock_eval(self.page, class_r=[_item("A", has_streak=False, icon="", num=0, pinned=False)])
+        _mock_eval(
+            self.page,
+            class_r=[_item("A", has_streak=False, icon="", num=0, pinned=False)],
+        )
         self.assertEqual(_run_discover(self.page), [])
 
     def test_pinned_without_streak_kept(self):
-        _mock_eval(self.page, class_r=[_item("P", has_streak=False, icon="", num=0, pinned=True)])
+        _mock_eval(
+            self.page,
+            class_r=[_item("P", has_streak=False, icon="", num=0, pinned=True)],
+        )
         items = _run_discover(self.page)
         self.assertEqual(len(items), 1)
 
@@ -104,6 +119,7 @@ class TestRunDiscover(unittest.TestCase):
         )
 
         n = [0]
+
         def side(js):
             if "commonStreakstreakContainer" in js and "length" in js:
                 return 1
@@ -115,13 +131,18 @@ class TestRunDiscover(unittest.TestCase):
             if js.strip() == _JS_DISCOVER_BY_ICON.strip():
                 return []
             return None
+
         self.page.evaluate.side_effect = side
         items = _run_discover(self.page)
         self.assertEqual(len(items), 1)
         self.assertEqual(items[0]["method"], "text")
 
     def test_dedup_class_wins(self):
-        _mock_eval(self.page, class_r=[_item("X", method="class")], text_r=[_item("X", method="text")])
+        _mock_eval(
+            self.page,
+            class_r=[_item("X", method="class")],
+            text_r=[_item("X", method="text")],
+        )
         items = _run_discover(self.page)
         self.assertEqual(len(items), 1)
         self.assertEqual(items[0]["method"], "class")
@@ -165,7 +186,9 @@ class TestDiscoverFriendsWithSpark(unittest.TestCase):
         second = [_item("A", num=3), _item("B", icon="flame_grey.png", num=7)]
         mock_run.side_effect = [first, second]
         scrolls = [True, False]
-        self.page.evaluate.side_effect = lambda js: scrolls.pop(0) if "scroll" in js.lower() else None
+        self.page.evaluate.side_effect = lambda js: (
+            scrolls.pop(0) if "scroll" in js.lower() else None
+        )
         result = discover_friends_with_spark(self.page)
         names = {r["name"] for r in result}
         self.assertEqual(names, {"A", "B"})
@@ -197,6 +220,7 @@ class TestDiscoverFriendsWithSpark(unittest.TestCase):
 class TestJsSelectorConsistency(unittest.TestCase):
     def test_text_and_icon_share_keywords(self):
         from src.spark_status import _JS_DISCOVER_BY_ICON, _JS_DISCOVER_BY_TEXT
+
         kws = ["flame", "fire", "streak", "spark", "hot", "light", "normal", "blue"]
         for kw in kws:
             self.assertIn("'" + kw + "'", _JS_DISCOVER_BY_TEXT)
@@ -204,10 +228,12 @@ class TestJsSelectorConsistency(unittest.TestCase):
 
     def test_class_checks_isstickontop(self):
         from src.spark_status import _JS_DISCOVER_BY_CLASS
+
         self.assertIn("isStickOnTop", _JS_DISCOVER_BY_CLASS)
 
     def test_icon_uses_closest(self):
         from src.spark_status import _JS_DISCOVER_BY_ICON
+
         self.assertIn("closest", _JS_DISCOVER_BY_ICON)
         self.assertIn("conversationConversationItemwrapper", _JS_DISCOVER_BY_ICON)
 

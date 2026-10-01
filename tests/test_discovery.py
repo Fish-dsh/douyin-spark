@@ -272,7 +272,6 @@ class TestHealRetryFailed(unittest.TestCase):
         self.assertEqual(str(exc), "自愈成功但本进程重试发现仍失败")
 
 
-
 class TestRenderHangDetection(unittest.TestCase):
     """P3: body 全空时发现失败应抛 RenderHangDetected(不触发 AI 自愈)。"""
 
@@ -288,23 +287,18 @@ class TestRenderHangDetection(unittest.TestCase):
 
         mock_discover.side_effect = SparkDiscoveryError("全未命中")
         with self.assertRaises(RenderHangDetected):
-            discover_pending_friends(
-                self.page, self.cfg, self.state, "d", False, False
-            )
+            discover_pending_friends(self.page, self.cfg, self.state, "d", False, False)
 
     @patch("src.discovery.page_render_state", return_value="content")
     @patch("src.discovery.self_heal", return_value=False)
     @patch("src.discovery.dump_page", return_value="")
     @patch("src.discovery.discover_friends_with_spark")
-    def test_content_still_triggers_heal(
-        self, mock_discover, _mdump, mheal, _mstate
-    ):
+    def test_content_still_triggers_heal(self, mock_discover, _mdump, mheal, _mstate):
         mock_discover.side_effect = SparkDiscoveryError("全未命中")
         with self.assertRaises(SparkDiscoveryError):
-            discover_pending_friends(
-                self.page, self.cfg, self.state, "d", False, False
-            )
+            discover_pending_friends(self.page, self.cfg, self.state, "d", False, False)
         mheal.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

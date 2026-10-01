@@ -62,7 +62,13 @@ class TestCoverage(unittest.TestCase):
 
     def test_check_recent_coverage_missing(self):
         self._write_history(
-            {"2026-09-29": {"discovered": ["甲", "乙"], "sent": ["甲", "乙"], "failed": []}}
+            {
+                "2026-09-29": {
+                    "discovered": ["甲", "乙"],
+                    "sent": ["甲", "乙"],
+                    "failed": [],
+                }
+            }
         )
         missing = streak_history.check_recent_coverage("main", ["甲"])
         self.assertEqual(missing, ["乙"])

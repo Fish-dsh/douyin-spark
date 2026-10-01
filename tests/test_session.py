@@ -169,7 +169,7 @@ class TestEnsureLogin(unittest.TestCase):
         cfg = {"auto_login": False}
         account = {"name": "main", "account": "acc", "password": "pwd"}
 
-        with patch("src.debug.dump_page") as mock_dump:
+        with patch("src.session.dump_page") as mock_dump:
             mock_dump.return_value = ""
             with self.assertRaises(SystemExit) as cm:
                 _ensure_login(browser, page, cfg, account)
@@ -212,7 +212,7 @@ class TestEnsureLogin(unittest.TestCase):
         self.assertIn("storage_13800138000", call_arg)
 
     @patch("src.session.auto_login")
-    @patch("src.debug.dump_page")
+    @patch("src.session.dump_page")
     def test_auto_login_fails_exits(self, mock_dump, mock_auto_login):
         browser = MagicMock()
         page = MagicMock()
@@ -226,7 +226,7 @@ class TestEnsureLogin(unittest.TestCase):
         self.assertEqual(cm.exception.code, 2)
 
     @patch("src.session.auto_login")
-    @patch("src.debug.dump_page")
+    @patch("src.session.dump_page")
     def test_no_credentials_skips_dotenv_fallback(self, mock_dump, mock_auto_login):
         """account dict 缺凭据时, 严禁从 .env 兜底(2026-09-24 修复)。
 
@@ -250,7 +250,7 @@ class TestEnsureLogin(unittest.TestCase):
             mock_auto_login.assert_not_called()  # ← 关键: 不登录
 
     @patch("src.session.auto_login")
-    @patch("src.debug.dump_page")
+    @patch("src.session.dump_page")
     def test_partial_credentials_still_exits(self, mock_dump, mock_auto_login):
         """仅 account 或仅 password 都不算完整凭据, 必须 fail loudly。"""
         browser = MagicMock()

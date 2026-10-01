@@ -157,7 +157,6 @@ class TestChatUISelectors(unittest.TestCase):
         self.assertIn("[class*='chat']", CHAT_UI_SELECTORS)
 
 
-
 class TestPageRenderState(unittest.TestCase):
     """P3 三态判别: body 全空=渲染挂死, 有内容=可能选择器失效。"""
 
@@ -189,6 +188,7 @@ class TestPageRenderState(unittest.TestCase):
         sig = inspect.signature(wait_chat_list)
         self.assertEqual(sig.parameters["tries"].default, 30)
         self.assertEqual(sig.parameters["interval_ms"].default, 5000)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -19,7 +20,9 @@ from typing import Any
 
 from logutil import log
 
-HISTORY_FILE = Path(__file__).resolve().parent.parent / "runtime" / "streak_history.json"
+HISTORY_FILE = (
+    Path(__file__).resolve().parent.parent / "runtime" / "streak_history.json"
+)
 
 
 def _local_now() -> datetime:
@@ -165,8 +168,6 @@ def save_daily_record(
         tmp.write_text(
             json.dumps(history, ensure_ascii=False, indent=2), encoding="utf-8"
         )
-        import os
-
         os.replace(str(tmp), str(hf))
         log(
             f"[streak-history] 今日记录已保存: 发现{len(discovered)}个 "
@@ -254,6 +255,7 @@ def trigger_if_gap_detected(
 
     if self_heal_fn is None:
         from .self_heal import self_heal as _self_heal
+
         self_heal_fn = _self_heal
 
     if self_heal_fn:

@@ -11,7 +11,6 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-import logutil
 from src import self_heal
 
 # ── 测试隔离: 缓存文件指向临时目录, 避免命中真实项目 runtime/ 下的残留缓存 ──────
@@ -31,7 +30,6 @@ def tearDownModule() -> None:
     self_heal._CACHE_FILE = _ORIG_CACHE_FILE
     if _TMP_CACHE_DIR is not None:
         _TMP_CACHE_DIR.cleanup()
-
 
 
 class TestRedact(unittest.TestCase):
@@ -135,8 +133,9 @@ class TestCollectContext(unittest.TestCase):
             old = self_heal._PROJECT_DIR
             self_heal._PROJECT_DIR = proj
             # Mock LOG_FILE to avoid reading real log file which contains ".env" from other tests
-            old_log_file = logutil.LOG_FILE
-            logutil.LOG_FILE = proj / "nonexistent.log"
+            # (self_heal 模块级绑定 LOG_FILE, 须 patch 消费者命名空间而非 logutil)
+            old_log_file = self_heal.LOG_FILE
+            self_heal.LOG_FILE = proj / "nonexistent.log"
             try:
                 bundle = self_heal._collect_context("t", "m")
                 self.assertIn("spark.py", bundle)
@@ -144,7 +143,7 @@ class TestCollectContext(unittest.TestCase):
                 self.assertNotIn(".env", bundle)
             finally:
                 self_heal._PROJECT_DIR = old
-                logutil.LOG_FILE = old_log_file
+                self_heal.LOG_FILE = old_log_file
 
 
 class TestPyCompile(unittest.TestCase):
