@@ -202,9 +202,6 @@ class TestHealthCheck(unittest.TestCase):
         self.assertIsNone(health_check.load_notify_cmd())
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class TestHeadedConfigCheck(unittest.TestCase):
     """P1: 有头模式配置断言(2026-09-30 事故: 板子 config.json 丢两键)。"""
@@ -272,3 +269,6 @@ class TestXvfbCheck(unittest.TestCase):
             ok, msg = health_check.check_xvfb_display()
         self.assertFalse(ok)
         self.assertIn("xvfb", msg)
+
+if __name__ == "__main__":
+    unittest.main()
