@@ -1,6 +1,6 @@
 # AGENTS.md · douyin-spark
 
-抖音自动续火花：每天 00:00（cron 调 `run_cron.sh`）用 rustwright（Playwright 兼容的 Rust 实现，requirements 已弃 playwright）+ chromium 给「有火花且需续」好友发"续火花"。**表情面板关闭=发送成功**（`src/sender.py` 的 `send_sticker` 判定，勿改）。**置顶好友不受状态检测影响、一律强制续**（防误判断火花）。
+抖音自动续火花：每天 00:00（cron 调 `run_cron.sh`）用 playwright + chromium 给「有火花且需续」好友发"续火花"。**表情面板关闭=发送成功**（`src/sender.py` 的 `send_sticker` 判定，勿改）。**置顶好友不受状态检测影响、一律强制续**（防误判断火花）。
 
 生产跑在 OrangePi Zero 3（1.5G 内存，占用须 ≤1G）；本机 WSL 是调试环境。**本仓库是 git repo**（2026-08-15 起，`self_heal.py` 自愈前后自动 commit 兜底），破坏性操作仍先备份。
 

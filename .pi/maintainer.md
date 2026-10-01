@@ -59,5 +59,5 @@
 
 # 环境约定
 - 项目目录：/opt/douyin-spark（板子）或 douyin-spark（本机）
-- Python 环境：.venv/bin/python（依赖 rustwright，非 playwright）
+- Python 环境：.venv/bin/python（依赖 playwright）
 - 保持既有代码风格：模块内 `_` 前缀私有函数、类型注解、无多余注释。

@@ -23,7 +23,7 @@ douyin-spark/
 ├── run_cron.sh            # cron 入口包装脚本（承载 shell 逻辑，规避 cron 对 % 的解析）
 ├── ruff.toml              # ruff 配置（豁免 BLE001/S110/S112 并注释原因）
 ├── config.example.json    # 配置模板，复制为 config.json 后修改
-├── requirements.txt       # 依赖：rustwright + ruff（版本已锁）
+├── requirements.txt       # 依赖：playwright + ruff（版本已锁）
 ├── logrotate.conf         # logrotate 配置模板（部署时手动复制到 /etc/logrotate.d/）
 ├── src/                   # 核心逻辑包
 │   ├── scheduler.py       # 主流程编排（窗口校验、逐账号处理、失败补扫）
@@ -73,8 +73,8 @@ npm install -g --ignore-scripts @earendil-works/pi-coding-agent
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 
-# 2. 安装 chromium（rustwright 依赖）
-.venv/bin/rustwright install chromium
+# 2. 安装 chromium（playwright 依赖）
+.venv/bin/playwright install chromium
 
 # 3. 生成配置文件
 cp config.example.json config.json   # 编辑配置（好友自动发现，无需填列表）

@@ -18,7 +18,7 @@
 > 一键部署脚本 `deploy_orangepi.sh` 已弃用并移除。当前按以下手动步骤部署：
 > 2026-08-15 起有逐项可勾选的同步清单：`docs/board-sync-checklist.md`（代码同步/时区/健康检查 cron/真机验证）。
 
-1. 依赖：`python3 -m venv .venv && .venv/bin/pip install -r requirements.txt && .venv/bin/rustwright install chromium`
+1. 依赖：`python3 -m venv .venv && .venv/bin/pip install -r requirements.txt && .venv/bin/playwright install chromium`
 2. 安装自愈引擎（需要 Node.js 18+）：`apt install nodejs npm`（版本不足可走 nodesource）→ `npm install -g --ignore-scripts @earendil-works/pi-coding-agent`。
 3. 准备 `config.json`（`engine: chromium`、自动发现、`send_window` 对齐 cron）。
 4. **git 兜底**：项目已是 git 仓库（自愈前后自动 commit）。scp 整目录会带上 `.git`；若只传代码文件，板子上执行 `git init && git add -A && git commit -m "chore: board import"`。自愈的自动提交对 git 缺失/非仓库静默降级，不影响功能。
@@ -67,6 +67,6 @@ exit 1
 
 ## 开发约定（与板子操作相关）
 
-- **本机优先调试**：本机 WSL 已安装 python3（3.14.4）并重建 `.venv`（rustwright 0.3.0 + ruff 0.16.8，版本已锁在 `requirements.txt`），代码编译、`--dry-run`、单测一律在本机 `.venv/bin/python` 上做，跑通后再同步板子。
+- **本机优先调试**：本机 WSL 已安装 python3（3.14.4）并重建 `.venv`（playwright + ruff，版本已锁在 `requirements.txt`），代码编译、`--dry-run`、单测一律在本机 `.venv/bin/python` 上做，跑通后再同步板子。
 - **注意版本差异**：板子生产 venv 为 Python 3.11，本机为 3.14；涉及版本相关行为差异的改动，仍需在板子真机复验一次。
 - **操作板子走 ssh 免密直连**：`ssh orangepi "<命令>"`（`~/.ssh/config` 已配 Host orangepi = user@192.168.1.100，ControlPersist 复用），传文件用 `scp`。历史方案（ssh-mcp / `ssh_mcp.py` / `sshpass`）已弃用。
