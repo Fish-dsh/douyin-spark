@@ -187,17 +187,12 @@ def get_latest_record(account: str | None = None) -> dict[str, Any] | None:
 
 
 def get_previous_record(account: str | None = None) -> dict[str, Any] | None:
-    """获取昨天的火花续期记录(用于比对)。"""
+    """获取最近一次的火花续期记录(跳过最新那条, 用于比对)。"""
     history = load_history(account)
     if len(history) < 2:
         return None
     dates = sorted(history.keys(), reverse=True)
-    # 跳过今天, 取昨天
-    for d in dates[1:]:
-        yesterday = (_local_now() - timedelta(days=1)).strftime("%Y-%m-%d")
-        if d == yesterday or d < dates[0]:
-            return history.get(d)
-    return None
+    return history.get(dates[1])
 
 
 def check_streak_history(account: str | None = None) -> tuple[list[str], str]:

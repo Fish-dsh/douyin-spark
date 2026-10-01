@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import os
 import random
 import sys
 import time
 from datetime import datetime
+from pathlib import Path
 
 from playwright.sync_api import sync_playwright
 
@@ -38,6 +40,53 @@ from .session import (
 )
 
 _HEALABLE_ERRORS = (TimeoutError, OSError, ConnectionError, BrokenPipeError)
+
+_PID_FILE = None  # type: ignore[assignment]
+
+
+def _check_clock_sanity() -> None:
+    """OrangePi 无 RTC 电池, 启动时可能时间不对; 发警告但不阻断(窗口检查会兜底)。"""
+    now = datetime.now()
+    if now.year < 2026:
+        log(f"[warn] 系统时钟异常({now:%Y-%m-%d %H:%M}), RTC 可能未同步")
+
+
+def _acquire_pid_lock() -> bool:
+    """PID 文件互斥: 防止 cron 重叠导致双实例争抢 512MB 内存。返回 True = 获锁成功。"""
+    global _PID_FILE
+    _PID_FILE = os.path.join(os.path.dirname(os.path.dirname(__file__)), "runtime", ".spark.pid")
+    try:
+        os.makedirs(os.path.dirname(_PID_FILE), exist_ok=True)
+        if os.path.isfile(_PID_FILE):
+            try:
+                old_pid = int(Path(_PID_FILE).read_text(encoding="utf-8").strip())
+                os.kill(old_pid, 0)
+                log(f"[warn] 另一实例运行中(PID {old_pid}), 退出")
+                return False
+            except (ValueError, OSError):
+                pass
+        with open(_PID_FILE, "w", encoding="utf-8") as f:
+            f.write(str(os.getpid()))
+        return True
+    except OSError as exc:
+        log(f"[warn] PID 锁获取失败(继续执行): {exc}")
+        return True
+
+
+def _release_pid_lock() -> None:
+    if _PID_FILE:
+        try:
+            os.unlink(_PID_FILE)
+        except OSError:
+            pass
+
+
+def _fmt_duration(sec: float) -> str:
+    """格式化耗时: <60s 显示秒, >=60s 显示分秒。"""
+    if sec < 60:
+        return f"{sec:.1f}s"
+    m, s = divmod(sec, 60)
+    return f"{int(m)}m{s:.1f}s"
 
 
 def _heal_after_send_failure(fname: str, ai_healed: bool, page=None) -> bool:
@@ -105,6 +154,7 @@ def process_friend(page, account: dict, name: str, dry_run: bool) -> tuple[str, 
     acc_name = account.get("name", "?") if isinstance(account, dict) else "?"
     log(f"======== 处理好友: {name} (账号 {acc_name}) ========")
     log(f"[debug] process_friend 开始: {name}")
+    _t0 = time.monotonic()
 
     try:
         page.goto(CHAT_URL, wait_until="domcontentloaded", timeout=30000)
@@ -115,6 +165,7 @@ def process_friend(page, account: dict, name: str, dry_run: bool) -> tuple[str, 
 
         if not is_logged_in(page):
             log("[登录] 会话已失效, 终止后续好友")
+            log(f"[timing] process_friend({name}) 耗时 {_fmt_duration(time.monotonic() - _t0)}")
             return "logged_out", False
         list_ok = wait_chat_list(page)
     except Exception as exc:
@@ -122,6 +173,7 @@ def process_friend(page, account: dict, name: str, dry_run: bool) -> tuple[str, 
         from .debug import dump_page
 
         dump_page(page)
+        log(f"[timing] process_friend({name}) 耗时 {_fmt_duration(time.monotonic() - _t0)}")
         return "fail", False
 
     if not list_ok:
@@ -147,10 +199,12 @@ def process_friend(page, account: dict, name: str, dry_run: bool) -> tuple[str, 
             log(f"[重试] 重载失败: {exc}")
     if clicked is None:
         log(f"[失败] 未能定位到好友『{name}』, 跳过该好友")
+        log(f"[timing] process_friend({name}) 耗时 {_fmt_duration(time.monotonic() - _t0)}")
         return "fail", False
 
     if dry_run:
         log(f"[dry-run] 『{name}』定位链路 OK, 未真正发送 (如需发送请去掉 --dry-run)")
+        log(f"[timing] process_friend({name}) 耗时 {_fmt_duration(time.monotonic() - _t0)}")
         return "ok", False
 
     # 固定发送"续火花": 优先表情包, 失败以文字兜底。
@@ -158,6 +212,7 @@ def process_friend(page, account: dict, name: str, dry_run: bool) -> tuple[str, 
     sent, method = send_sticker(page, SEND_STICKER)
     log(f"[发送] 生效策略: {method}")
     if sent:
+        log(f"[timing] process_friend({name}) 耗时 {_fmt_duration(time.monotonic() - _t0)}")
         return "ok", True
     log(f"[失败] 『{name}』表情发送失败, 以文字兜底『{SEND_STICKER}』")
 
@@ -169,8 +224,10 @@ def process_friend(page, account: dict, name: str, dry_run: bool) -> tuple[str, 
     log(f"[确认] {detail}")
     log(f"[debug] confirm_send 返回 okc={okc}, detail={detail}")
     if sent and okc:
+        log(f"[timing] process_friend({name}) 耗时 {_fmt_duration(time.monotonic() - _t0)}")
         return "ok", True
     log(f"[失败] 『{name}』发送未确认成功")
+    log(f"[timing] process_friend({name}) 耗时 {_fmt_duration(time.monotonic() - _t0)}")
     return "fail", False
 
 
@@ -211,6 +268,7 @@ def _discover_with_hang_retry(
     _HANG_RETRIES = 2
     hang_retries = 0
     browser = context = page = None
+    _t0 = time.monotonic()
     while True:
         try:
             browser, context, page = open_session(p2, cfg, account)
@@ -230,6 +288,7 @@ def _discover_with_hang_retry(
                 save_session_state(context, account, tag=" (发现阶段)")
             close_session(browser, context)
             memory_report("discovery-closed")
+            log(f"[timing] 发现阶段耗时 {_fmt_duration(time.monotonic() - _t0)}")
             return pending, 0
         except RenderHangDetected as exc:
             hang_retries += 1
@@ -241,6 +300,7 @@ def _discover_with_hang_retry(
                     f"[ERROR] 渲染挂死重开 {_HANG_RETRIES} 次仍空白, 放弃本账号"
                     f"(瞬时环境问题, 不触发 AI 自愈): {exc}"
                 )
+                log(f"[timing] 发现阶段耗时 {_fmt_duration(time.monotonic() - _t0)}")
                 return [], 1
             log(
                 f"[warn] 检测到渲染挂死, 重开会话重试 {hang_retries}/{_HANG_RETRIES}: {exc}"
@@ -248,6 +308,7 @@ def _discover_with_hang_retry(
         except HealRetryFailed as exc:
             log(f"自愈后重试仍失败, 返回码 3 交由 cron 脚本冷启动重跑: {exc}")
             close_session(browser, context)
+            log(f"[timing] 发现阶段耗时 {_fmt_duration(time.monotonic() - _t0)}")
             return [], 3
         except Exception as exc:
             log(f"发现阶段异常: {exc}")
@@ -256,6 +317,7 @@ def _discover_with_hang_retry(
             if page is not None:
                 dump_page(page)
             close_session(browser, context)
+            log(f"[timing] 发现阶段耗时 {_fmt_duration(time.monotonic() - _t0)}")
             return [], 1
 
 
@@ -345,6 +407,7 @@ def _send_phase(p2, cfg, account, state: dict, pending: list[str], dry_run: bool
     recycle_mb = cfg.get("browser_recycle_mem_mb", DEFAULT_BROWSER_RECYCLE_MB)
     ok_count = fail_count = 0
     failed_names: list[str] = []
+    _t0 = time.monotonic()
     log(f"[debug] 开始发送阶段, pending={pending}, state.sent={state['sent']}")
     for fname in pending:
         log(f"[debug] 处理好友: {fname}, 已发送={state['sent']}")
@@ -455,6 +518,7 @@ def _send_phase(p2, cfg, account, state: dict, pending: list[str], dry_run: bool
         close_session(shared_browser, None)
         memory_report("session-closed")
 
+    log(f"[timing] 发送阶段耗时 {_fmt_duration(time.monotonic() - _t0)}")
     return ok_count, fail_count, failed_names
 
 
@@ -463,6 +527,7 @@ def _retry_phase(p2, cfg, account, state: dict, failed_names: list[str]):
     retry_ok = retry_fail = 0
     if not failed_names:
         return 0, 0
+    _t0 = time.monotonic()
     log(
         f"[补扫] 首轮失败 {len(failed_names)} 个({', '.join(failed_names)}), 换新会话重试"
     )
@@ -496,6 +561,7 @@ def _retry_phase(p2, cfg, account, state: dict, failed_names: list[str]):
         else:
             retry_fail += 1
             log(f"【{fname}】补扫仍失败 (status={status})")
+    log(f"[timing] 补扫阶段耗时 {_fmt_duration(time.monotonic() - _t0)}")
     return retry_ok, retry_fail
 
 
@@ -519,6 +585,7 @@ def process_account(
         write_state(account, state)
 
     log(f"==================== 账号: {name} ====================")
+    _t0_account = time.monotonic()
     with sync_playwright() as p2:
         # ---- 阶段1: 发现会话(含渲染挂死重开重试) ----
         try:
@@ -569,7 +636,10 @@ def process_account(
             fail_count = fail_count - retry_ok + retry_fail
             failed_names = [n for n in failed_names if n not in state["sent"]]
 
-        log(f"==== 账号 {name} 完成: 发送 {ok_count} 个 / 失败 {fail_count} 个 ====")
+        log(
+            f"==== 账号 {name} 完成: 发送 {ok_count} 个 / 失败 {fail_count} 个"
+            f", 总耗时 {_fmt_duration(time.monotonic() - _t0_account)} ===="
+        )
 
         streak_history.save_daily_record(
             account=name, discovered=pending, sent=state["sent"], failed=failed_names
@@ -599,6 +669,7 @@ def run() -> None:
     args = parser.parse_args()
 
     cfg = load_config()
+    _check_clock_sanity()
     now = datetime.now()
     win = cfg.get("send_window") or {}
     start = win.get("start", "23:30")
@@ -618,41 +689,46 @@ def run() -> None:
         log("【config.json 中未配置 accounts, 无可处理的账号】")
         return
 
-    rng = random.Random()
-    if args.force or args.no_jitter:
-        log("[jitter] 跳过随机抖动 (--force/--no-jitter)")
-    else:
-        jitter_sec = rng.randint(-300, 300)
-        if jitter_sec >= 0:
-            log(f"[jitter] 随机延迟 {jitter_sec // 60}分{jitter_sec % 60}秒")
-            time.sleep(jitter_sec)
+    if not _acquire_pid_lock():
+        return
+    try:
+        rng = random.Random()
+        if args.force or args.no_jitter:
+            log("[jitter] 跳过随机抖动 (--force/--no-jitter)")
         else:
-            log(
-                f"[jitter] 随机提前 {-jitter_sec // 60}分{-jitter_sec % 60}秒(窗口内仍允许发送)"
-            )
+            jitter_sec = rng.randint(0, 300)
+            if jitter_sec > 0:
+                log(f"[jitter] 随机延迟 {jitter_sec // 60}分{jitter_sec % 60}秒")
+                time.sleep(jitter_sec)
+                # 抖动后重取时间: 跨午夜时 today/窗口判定不能用抖动前的旧值
+                now = datetime.now()
 
-    # 逐账号处理
-    for idx, account in enumerate(accounts):
-        if (
-            account.get("password")
-            or account.get("account")
-            or has_login_state(account)
-        ):
-            rc = process_account(
-                None,
-                account,
-                cfg,
-                now,
-                start,
-                end,
-                args.force,
-                args.dry_run,
-                args.verify_send,
-            )
-            # verify-send 为一次性门禁: 只对第一个账号执行后即退出
-            if args.verify_send or rc != 0:
-                sys.exit(rc)
-        else:
-            log(
-                f"【账号 {account.get('name', idx)} 未配置 account/password 且无登录态, 跳过】"
-            )
+        # 逐账号处理
+        _t0_run = time.monotonic()
+        for idx, account in enumerate(accounts):
+            if (
+                account.get("password")
+                or account.get("account")
+                or has_login_state(account)
+            ):
+                rc = process_account(
+                    None,
+                    account,
+                    cfg,
+                    now,
+                    start,
+                    end,
+                    args.force,
+                    args.dry_run,
+                    args.verify_send,
+                )
+                # verify-send 为一次性门禁: 只对第一个账号执行后即退出
+                if args.verify_send or rc != 0:
+                    sys.exit(rc)
+            else:
+                log(
+                    f"【账号 {account.get('name', idx)} 未配置 account/password 且无登录态, 跳过】"
+                )
+        log(f"[timing] 本次运行总耗时 {_fmt_duration(time.monotonic() - _t0_run)}")
+    finally:
+        _release_pid_lock()

@@ -12,6 +12,9 @@ from .config import BASE_DIR
 
 SCREENSHOT_DIR = BASE_DIR / "runtime" / "heal_screenshots"
 
+# 每次选择器失败都会落一张截图, 无人值守长期运行须防无界增长
+_SCREENSHOT_KEEP = 20
+
 
 def save_screenshot(page: Page, tag: str = "dump") -> str:
     """保存页面截图到 heal_screenshots/, 供 AI 视觉诊断选择器失效根因。
@@ -24,6 +27,11 @@ def save_screenshot(page: Page, tag: str = "dump") -> str:
         path = SCREENSHOT_DIR / f"{ts}-{tag}.png"
         page.screenshot(path=str(path), full_page=False, timeout=15000)
         log(f"[debug] 截图已保存: {path}")
+        for old in sorted(SCREENSHOT_DIR.glob("*.png"))[:-_SCREENSHOT_KEEP]:
+            try:
+                old.unlink()
+            except OSError:
+                pass
         return str(path)
     except Exception as exc:
         log(f"[debug] 截图保存失败: {exc}")

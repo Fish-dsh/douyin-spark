@@ -73,21 +73,58 @@ def today() -> str:
     return datetime.now().strftime("%Y-%m-%d")
 
 
-def check_state_date() -> tuple[bool, str]:
-    if not STATE_FILE.is_file():
-        return False, f"state.json 不存在: {STATE_FILE}"
+def _account_state_files() -> list[tuple[str, Path]]:
+    """待检查的 state 文件清单: 多账号配置逐账号, 否则回退默认 state.json。
+
+    与 config.get_account_state_file 同规则(state_file 字段优先, 缺省
+    state_{name}.json)。多账号下只查默认 state.json 会漏掉其他账号的
+    静默失败, 而抓静默失败正是本检查存在的意义。
+    """
+    files: list[tuple[str, Path]] = []
     try:
-        data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
-    except Exception as exc:
-        return False, f"state.json 解析失败: {exc}"
-    day = data.get("date")
+        cfg = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+        if isinstance(cfg, dict):
+            for i, acc in enumerate(cfg.get("accounts") or []):
+                if not isinstance(acc, dict):
+                    continue
+                name = str(acc.get("name", f"account{i}"))
+                files.append(
+                    (
+                        name,
+                        STATE_FILE.parent
+                        / acc.get("state_file", f"state_{name}.json"),
+                    )
+                )
+    except Exception:
+        pass
+    return files or [("default", STATE_FILE)]
+
+
+def check_state_date() -> tuple[bool, str]:
+    """校验各账号 state 文件存在且 date == 今天(逐账号, 全部通过才健康)。"""
     today_local = today()
-    if day != today_local:
-        return (
-            False,
-            f"state.json 日期 {day!r} != 今天 {today_local!r} (脚本未运行或 state 未更新)",
-        )
-    return True, f"state.json 已更新到 {today_local}"
+    problems: list[str] = []
+    ok_names: list[str] = []
+    for name, state_file in _account_state_files():
+        if not state_file.is_file():
+            problems.append(f"[{name}] state 文件不存在: {state_file}")
+            continue
+        try:
+            data = json.loads(state_file.read_text(encoding="utf-8"))
+        except Exception as exc:
+            problems.append(f"[{name}] state 解析失败: {exc}")
+            continue
+        day = data.get("date") if isinstance(data, dict) else None
+        if day != today_local:
+            problems.append(
+                f"[{name}] state 日期 {day!r} != 今天 {today_local!r} "
+                "(脚本未运行或 state 未更新)"
+            )
+        else:
+            ok_names.append(name)
+    if problems:
+        return False, "; ".join(problems)
+    return True, f"state 已更新到 {today_local} (账号: {', '.join(ok_names)})"
 
 
 def check_log_has_today() -> tuple[bool, str]:

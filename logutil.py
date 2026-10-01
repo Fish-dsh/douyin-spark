@@ -17,9 +17,25 @@ from pathlib import Path
 LOG_FILE = Path(__file__).resolve().parent / "runtime" / "spark.log"
 
 _log_fh = None
-
+_write_count = 0
 
 _LOG_MAX_BYTES = 5 * 1024 * 1024
+
+
+def _rotate_if_needed():
+    global _log_fh
+    try:
+        if LOG_FILE.exists() and LOG_FILE.stat().st_size > _LOG_MAX_BYTES:
+            if _log_fh and not _log_fh.closed:
+                _log_fh.close()
+            old2 = LOG_FILE.with_suffix(".log.2")
+            old1 = LOG_FILE.with_suffix(".log.1")
+            if old1.exists():
+                old1.rename(old2)
+            LOG_FILE.rename(old1)
+            _log_fh = None
+    except OSError:
+        pass
 
 
 def _get_fh():
@@ -27,8 +43,6 @@ def _get_fh():
     if _log_fh is None or _log_fh.closed:
         try:
             LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
-            if LOG_FILE.exists() and LOG_FILE.stat().st_size > _LOG_MAX_BYTES:
-                LOG_FILE.rename(LOG_FILE.with_suffix(".log.1"))
             _log_fh = open(LOG_FILE, "a", encoding="utf-8")
         except OSError:
             _log_fh = None
@@ -36,10 +50,14 @@ def _get_fh():
 
 
 def log(msg: str, prefix: str = "") -> None:
+    global _write_count
     ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     tag = f" {prefix}" if prefix else ""
     line = f"[{ts}{tag}] {msg}"
     print(line, flush=True)
+    _write_count += 1
+    if _write_count % 50 == 0:
+        _rotate_if_needed()
     fh = _get_fh()
     if fh is not None:
         try:

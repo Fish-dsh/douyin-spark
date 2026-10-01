@@ -33,11 +33,12 @@ _PROJECT_DIR = Path(__file__).resolve().parent.parent
 _COOLDOWN_FILE = _PROJECT_DIR / "runtime" / ".heal_cooldown"
 _CACHE_FILE = (
     _PROJECT_DIR / "runtime" / ".heal_cache"
-)  # 原子化缓存：错误签名 → (结果, 时间戳)
+)  # 缓存：错误签名 → (结果, 时间戳)
 _BACKUP_DIR = _PROJECT_DIR / "runtime" / "heal_backups"
 _PROMPT_FILE = _PROJECT_DIR / ".pi" / "maintainer.md"
 # 缓存有效期: 24小时内相同错误签名直接返回缓存结果，避免重复调用AI
 _CACHE_TTL_SEC = 86400
+_git_work_tree_ok: bool | None = None
 
 
 def _warmup_pi() -> None:
@@ -133,117 +134,14 @@ def _clear_expired_cache() -> None:
         pass
 
 
-# ── 原子化自愈组件 ───────────────────────────────────────────────────────────
-# 每个组件职责单一，便于测试、调试和复用
-
-
-class HealComponents:
-    """自愈原子组件集合：每个方法代表自愈流程的一个独立阶段。
-
-    使用示例:
-        hc = HealComponents()
-        sig = hc.compute_signature(error_type, error_msg)
-        cached_result = hc.load_cache(sig)
-        if cached_result:
-            return True  # 使用缓存
-        bundle = hc.collect_context(error_type, error_msg)
-        backup = hc.create_backup()
-        report = hc.execute_ai_fix(bundle)
-        if hc.validate_fix(report):
-            hc.commit_heal(error_type, sig)
-            return True
-        hc.rollback(backup)
-        return False
-    """
-
-    @staticmethod
-    def compute_signature(error_type: str, error_msg: str) -> str:
-        """计算错误签名（用于缓存和冷却去重）。"""
-        raw = f"{error_type}:{error_msg[:100]}"
-        return hashlib.sha256(raw.encode()).hexdigest()[:12]
-
-    @staticmethod
-    def check_cache(sig: str) -> bool:
-        """检查缓存，仅当缓存结果为 success 时返回 True。"""
-        cached_result, ts = _load_cache(sig)
-        if cached_result is not None:
-            age_min = (time.time() - ts) / 60
-            log(f"[heal] 缓存命中 sig={sig}, 结果={cached_result}, 缓存时间 {age_min:.1f} 分钟")
-            return cached_result == "success"
-        return False
-
-    @staticmethod
-    def save_cache(sig: str, success: bool) -> None:
-        """保存缓存结果: True=修复成功, False=修复失败。"""
-        result = "success" if success else "failed"
-        _save_cache(sig, result)
-
-    @staticmethod
-    def collect_context(
-        error_type: str, error_msg: str, extra: str = "", vision: str = ""
-    ) -> str:
-        """收集故障上下文（代码片段、日志等）。"""
-        return _collect_context(error_type, error_msg, extra, vision=vision)
-
-    @staticmethod
-    def diagnose_vision(screenshot_path: str) -> str:
-        """视觉诊断（分析截图）。"""
-        return _vision_diagnose(screenshot_path)
-
-    @staticmethod
-    def create_backup() -> Path:
-        """创建代码备份。"""
-        return _backup()
-
-    @staticmethod
-    def execute_ai_fix(bundle: str) -> str:
-        """调用AI引擎执行修复。"""
-        return _run_agent(bundle)
-
-    @staticmethod
-    def parse_report(text: str) -> dict:
-        """解析AI生成的修复报告。"""
-        return _parse_report(text)
-
-    @staticmethod
-    def validate_code() -> bool:
-        """验证代码正确性（py_compile）。"""
-        return _py_compile()
-
-    @staticmethod
-    def validate_dry_run() -> str:
-        """验证发现链路（dry-run）。"""
-        return _dry_run()
-
-    @staticmethod
-    def validate_send() -> str:
-        """验证发送链路。"""
-        return _verify_send()
-
-    @staticmethod
-    def commit_heal(error_type: str, sig: str) -> None:
-        """提交修复结果到git。"""
-        _git_commit(f"heal: 修复完成 {error_type} {sig} (验证通过)")
-
-    @staticmethod
-    def rollback(backup: Path) -> None:
-        """回滚到备份。"""
-        _rollback(backup)
-
-    @staticmethod
-    def record_cooldown(sig: str) -> None:
-        """记录冷却状态。"""
-        _record_cooldown(sig)
-
-    @staticmethod
-    def load_cache(sig: str) -> tuple[str | None, float]:
-        """加载缓存结果。返回 (result, timestamp) 或 (None, 0)。"""
-        return _load_cache(sig)
-
-    @staticmethod
-    def check_cooldown(sig: str) -> bool:
-        """检查是否处于冷却期。"""
-        return _in_cooldown(sig)
+def _cache_hit(sig: str) -> bool:
+    """缓存命中且结果为 success 时返回 True。"""
+    cached_result, ts = _load_cache(sig)
+    if cached_result is not None:
+        age_min = (time.time() - ts) / 60
+        log(f"[heal] 缓存命中 sig={sig}, 结果={cached_result}, 缓存时间 {age_min:.1f} 分钟")
+        return cached_result == "success"
+    return False
 
 
 # ── 原有函数保持不变 ───────────────────────────────────────────────────────────
@@ -273,7 +171,6 @@ _PAID_ENGINES = (_ENGINE_PI,)
 _GLM_PROVIDER = "glm"
 _GLM_MODEL = "glm-4.7-flash"  # 免费主力(4.5 已过下线日期 2026-01-30)
 _GLM_FALLBACK_MODEL = "glm-4.5-flash"  # 末次兼容尝试: 4.5 目前仍可用, 作为救命兵
-_GLM_MODEL_IDS = (_GLM_MODEL, _GLM_FALLBACK_MODEL)
 # 重试策略: 指数退避 + Full Jitter(AWS《Exponential Backoff And Jitter》推荐解)。
 #   sleep = random(0, min(cap, base * 2**attempt))
 # 纯指数退避会让所有客户端在同一时刻重试(同步簇), 抖动把重试摊平成近似恒定速率,
@@ -281,7 +178,6 @@ _GLM_MODEL_IDS = (_GLM_MODEL, _GLM_FALLBACK_MODEL)
 _GLM_MAX_ATTEMPTS = 5  # 总尝试次数(含首次); 退避 5/10/20/40s 上限封顶
 _GLM_RETRY_BASE_SEC = 5  # 退避基数
 _GLM_RETRY_CAP_SEC = 300  # 单次退避上限
-_GLM_TIMEOUT_SEC = 900
 _GLM_THINKING = "max"  # GLM-4.7 系强制思考且无档位; 声明 max 以对齐语义
 # 限流识别: HTTP 429 或智谱业务码 1305 视为可重试, 退避更久(它们通常很快恢复)
 _GLM_THROTTLE_MARKERS = ("429", "1305", "访问量过大", "rate limit", "too many requests")
@@ -294,7 +190,6 @@ _GLM_VISION_MODEL = "glm-4.6v-flash"
 _AGNES_PROVIDER = "agnes"
 _AGNES_MODEL = "agnes-2.5-flash"  # 免费, 512K 上下文, 速度快
 _AGNES_THINKING = "low"  # 轻量思考即可(代码修复任务)
-_AGNES_TIMEOUT_SEC = 600
 
 # 视觉诊断(付费备选路径): 用多模态模型判断截图里页面结构/选择器失效根因。
 _VISION_PROVIDER = "deepseek"
@@ -349,6 +244,7 @@ _DRY_RUN_TIMEOUT_SEC = 600
 # 超预算路径: **先回滚备份再标 inconclusive**(不能沿用「inconclusive 保留改动」语义,
 # 否则未经验证的 AI 改动会滞留工作区)。
 _HEAL_BUDGET_SEC = 480  # 约 8 分钟
+_PER_CALL_BUDGET_SEC = 180  # 单次子进程调用上限, 防止单次耗尽全部预算
 _budget_deadline: float | None = None  # monotonic 时间戳; None = 未启用预算
 
 
@@ -496,14 +392,21 @@ def _collect_context(
         except Exception:
             pass
 
+    total_chars = 0
+    _FILE_LINE_CAP = 200
+    _BUNDLE_SOFT_CAP = 40000
     for pattern in ("*.py", "src/**/*.py"):
         for fpath in sorted(_PROJECT_DIR.glob(pattern)):
             if fpath.name in _SENSITIVE_NAMES:
                 continue
+            if total_chars > _BUNDLE_SOFT_CAP:
+                break
             try:
                 content = fpath.read_text(encoding="utf-8")
-                lines.append(f"\n## {fpath.relative_to(_PROJECT_DIR)} (前800行)")
-                lines.extend(content.splitlines()[:800])
+                file_lines = content.splitlines()[:_FILE_LINE_CAP]
+                total_chars += sum(len(l) for l in file_lines)
+                lines.append(f"\n## {fpath.relative_to(_PROJECT_DIR)} (前{_FILE_LINE_CAP}行)")
+                lines.extend(file_lines)
             except Exception:
                 pass
 
@@ -524,6 +427,44 @@ _VISION_PROMPT = (
 )
 
 
+def _encode_screenshot(screenshot_path: str) -> str:
+    """读取截图并返回 base64 编码; 失败/过大/不存在返回空串。"""
+    if not screenshot_path:
+        return ""
+    path = Path(screenshot_path)
+    if not path.is_file():
+        log(f"[heal] 视觉诊断: 截图不存在 {screenshot_path}, 跳过")
+        return ""
+    try:
+        size = path.stat().st_size
+        if size > _VISION_MAX_IMAGE_BYTES:
+            log(f"[heal] 视觉诊断: 截图过大 {size} 字节, 跳过")
+            return ""
+        return base64.b64encode(path.read_bytes()).decode("utf-8")
+    except Exception as exc:
+        log(f"[heal] 视觉诊断: 读取截图失败: {exc}")
+        return ""
+
+
+def _extract_vision_text(body: dict) -> str:
+    """从视觉模型响应中提取文本; 无内容返回空串。"""
+    choices = body.get("choices") or []
+    if not choices:
+        log("[heal] 视觉诊断: 响应无 choices, 跳过")
+        return ""
+    msg = choices[0].get("message") or {}
+    text = (msg.get("content") or "").strip()
+    if not text:
+        text = (msg.get("reasoning") or msg.get("reasoning_content") or "").strip()
+    if not text:
+        log("[heal] 视觉诊断: 模型返回空内容, 跳过")
+        return ""
+    if len(text) > 2000:
+        text = text[:2000] + "\n...(诊断截断)"
+    log(f"[heal] 视觉诊断完成 ({len(text)} 字符)")
+    return text
+
+
 def _vision_diagnose(screenshot_path: str) -> str:
     """调用多模态模型分析截图, 返回文本诊断; 失败/超时/无 key 返回空串(降级)。"""
     if not screenshot_path:
@@ -537,18 +478,8 @@ def _vision_diagnose(screenshot_path: str) -> str:
             f" (环境变量 {_VISION_PROVIDER.upper()}_API_KEY 或 {_PI_AUTH_FILE}), 跳过"
         )
         return ""
-    path = Path(screenshot_path)
-    if not path.is_file():
-        log(f"[heal] 视觉诊断: 截图不存在 {screenshot_path}, 跳过")
-        return ""
-    try:
-        size = path.stat().st_size
-        if size > _VISION_MAX_IMAGE_BYTES:
-            log(f"[heal] 视觉诊断: 截图过大 {size} 字节, 跳过")
-            return ""
-        img_b64 = base64.b64encode(path.read_bytes()).decode("utf-8")
-    except Exception as exc:
-        log(f"[heal] 视觉诊断: 读取截图失败: {exc}")
+    img_b64 = _encode_screenshot(screenshot_path)
+    if not img_b64:
         return ""
 
     payload = {
@@ -576,22 +507,7 @@ def _vision_diagnose(screenshot_path: str) -> str:
     try:
         with urllib.request.urlopen(req, timeout=_VISION_TIMEOUT_SEC) as resp:
             body = json.loads(resp.read().decode("utf-8"))
-        choices = body.get("choices") or []
-        if not choices:
-            log("[heal] 视觉诊断: 响应无 choices, 跳过")
-            return ""
-        msg = choices[0].get("message") or {}
-        content = msg.get("content") or ""
-        text = content.strip()
-        if not text:
-            text = (msg.get("reasoning") or msg.get("reasoning_content") or "").strip()
-        if not text:
-            log("[heal] 视觉诊断: 模型返回空内容, 跳过")
-            return ""
-        if len(text) > 2000:
-            text = text[:2000] + "\n...(诊断截断)"
-        log(f"[heal] 视觉诊断完成 ({len(text)} 字符)")
-        return text
+        return _extract_vision_text(body)
     except Exception as exc:
         log(f"[heal] 视觉诊断失败(降级为纯文本上下文): {exc}")
         return ""
@@ -628,18 +544,8 @@ def _vision_diagnose_glm(screenshot_path: str) -> str:
             f" (环境变量 {_GLM_PROVIDER.upper()}_API_KEY 或 {_PI_AUTH_FILE}), 跳过"
         )
         return ""
-    path = Path(screenshot_path)
-    if not path.is_file():
-        log(f"[heal] 视觉诊断: 截图不存在 {screenshot_path}, 跳过")
-        return ""
-    try:
-        size = path.stat().st_size
-        if size > _VISION_MAX_IMAGE_BYTES:
-            log(f"[heal] 视觉诊断: 截图过大 {size} 字节, 跳过")
-            return ""
-        img_b64 = base64.b64encode(path.read_bytes()).decode("utf-8")
-    except Exception as exc:
-        log(f"[heal] 视觉诊断: 读取截图失败: {exc}")
+    img_b64 = _encode_screenshot(screenshot_path)
+    if not img_b64:
         return ""
 
     payload = {
@@ -696,21 +602,7 @@ def _vision_diagnose_glm(screenshot_path: str) -> str:
             log(f"[heal] 视觉诊断失败(降级为纯文本上下文): {exc}")
             return ""
         break
-    choices = body.get("choices") or []
-    if not choices:
-        log("[heal] 视觉诊断: 响应无 choices, 跳过")
-        return ""
-    msg = choices[0].get("message") or {}
-    text = (msg.get("content") or "").strip()
-    if not text:
-        text = (msg.get("reasoning") or msg.get("reasoning_content") or "").strip()
-    if not text:
-        log("[heal] 视觉诊断: 模型返回空内容, 跳过")
-        return ""
-    if len(text) > 2000:
-        text = text[:2000] + "\n...(诊断截断)"
-    log(f"[heal] 视觉诊断完成 ({len(text)} 字符)")
-    return text
+    return _extract_vision_text(body)
 
 
 def _backup() -> Path:
@@ -756,19 +648,21 @@ def _git_commit(message: str) -> None:
 
     安全: 显式列举待提交路径(防 git add -A 误纳凭据); 暂存后二次校验敏感文件名。
     """
-    try:
-        probe = subprocess.run(
-            ["git", "rev-parse", "--is-inside-work-tree"],
-            capture_output=True,
-            cwd=_PROJECT_DIR,
-            timeout=10,
-            check=False,
-        )
-        if probe.returncode != 0:
-            log("[heal] 非 git 仓库, 跳过自动提交")
-            return
-    except Exception as exc:
-        log(f"[heal] git 探测失败(跳过自动提交): {exc}")
+    global _git_work_tree_ok
+    if _git_work_tree_ok is None:
+        try:
+            probe = subprocess.run(
+                ["git", "rev-parse", "--is-inside-work-tree"],
+                capture_output=True,
+                cwd=_PROJECT_DIR,
+                timeout=10,
+                check=False,
+            )
+            _git_work_tree_ok = probe.returncode == 0
+        except Exception:
+            _git_work_tree_ok = False
+    if not _git_work_tree_ok:
+        log("[heal] 非 git 仓库, 跳过自动提交")
         return
     try:
         # 显式列举, 不用 git add -A, 防止 .gitignore 被改后误纳敏感文件
@@ -961,7 +855,7 @@ def _run_pi_diag(
             cmd,
             capture_output=True,
             text=True,
-            timeout=_budget_timeout(_PI_TIMEOUT_SEC),
+            timeout=min(_budget_timeout(_PI_TIMEOUT_SEC), _PER_CALL_BUDGET_SEC),
             cwd=_PROJECT_DIR,
             start_new_session=True,
             check=False,
@@ -971,19 +865,14 @@ def _run_pi_diag(
         return "", "pi 未安装"
     except subprocess.TimeoutExpired:
         log(f"[heal] pi 调用超时({_PI_TIMEOUT_SEC}s)")
+        if proc is not None:
+            _kill_proc_group(proc)
         return "", "timeout"
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or "")[:500]
         log(f"[heal] pi 退出码 {proc.returncode}: {detail[:300]}")
         return "", detail
     return proc.stdout or "", ""
-
-
-def _run_pi_engine(bundle: str) -> str:
-    """
-    占位文案由下方替换
-    """
-    return _run_pi(bundle)
 
 
 def _run_agnes(bundle: str) -> str:
@@ -1229,13 +1118,25 @@ def _log_evidence(out: str, mode: str) -> bool:
     return False
 
 
-def _dry_run() -> str:
-    """真实跑 spark.py --dry-run 验证定位链路。返回 'ok'/'login'/'fail'/'inconclusive'/'noevidence'。"""
-    cmd = [sys.executable, "spark.py", "--dry-run", "--no-jitter"]
+def _run_spark_validation(mode: str) -> str:
+    """真实跑 spark.py 验证子进程, dry-run/verify-send 两模式共用三态语义。
+
+    mode: 'dry-run'(演练定位链路, 正向证据=发现「待发送≥1」) 或
+    'verify-send'(逐好友真实发送确认, 正向证据=「发送成功」)。
+    返回 'ok'/'login'/'fail'/'inconclusive'/'noevidence'。
+    """
+    is_dry = mode == "dry-run"
+    cmd = [
+        sys.executable,
+        "spark.py",
+        "--dry-run" if is_dry else "--verify-send",
+        "--no-jitter",
+    ]
+    evidence = "discover" if is_dry else "send"
     proc = None  # 预声明: 超时时赋值未完成, 直接引用会 NameError
     for attempt in (1, 2):
         # 超时值先取定再复用: 超时发生时预算已耗尽, 事后重算会恒得 1s(日志失真)
-        tmo = _budget_timeout(_DRY_RUN_TIMEOUT_SEC)
+        tmo = min(_budget_timeout(_DRY_RUN_TIMEOUT_SEC), _PER_CALL_BUDGET_SEC)
         try:
             proc = subprocess.run(
                 cmd,
@@ -1247,78 +1148,48 @@ def _dry_run() -> str:
                 check=False,
             )
         except subprocess.TimeoutExpired:
-            log(f"[heal] dry-run 第{attempt}次超时({tmo}s)")
+            log(f"[heal] {mode} 第{attempt}次超时({tmo}s)")
+            if proc is not None:
+                _kill_proc_group(proc)
             return "fail"
         out = (proc.stdout or "") + "\n" + (proc.stderr or "")
         if proc.returncode == 0:
-            if _log_evidence(out, "discover"):
+            if _log_evidence(out, evidence):
                 return "ok"
             log(
-                "[heal] dry-run 退出码 0 但日志无「待发送≥1」正向证据(疑似发现链路退化), 判为未通过"
+                f"[heal] {mode} 退出码 0 但日志无正向证据"
+                "(疑似链路退化, 如发现 0 好友), 判为未通过"
             )
             return "noevidence"
         if proc.returncode == 2 and "未登录" in out:
-            log("[heal] dry-run 因登录态失效失败(非代码问题)")
+            log(f"[heal] {mode} 因登录态失效失败(非代码问题)")
             return "login"
         if attempt == 1:
-            log(f"[heal] dry-run 第1次退出码 {proc.returncode}, 重试一次排除瞬时抖动")
+            log(
+                f"[heal] {mode} 第1次退出码 {proc.returncode}, 重试一次排除瞬时抖动"
+            )
             continue
         if _looks_like_oom(out):
             log(
-                f"[heal] dry-run 退出码 {proc.returncode} 疑似内存压力导致(非代码问题), 验证结果不确定: {out[-300:]}"
+                f"[heal] {mode} 退出码 {proc.returncode} 疑似内存压力导致(非代码问题), 验证结果不确定: {out[-300:]}"
             )
             return "inconclusive"
-        log(f"[heal] dry-run 退出码 {proc.returncode}: {out[-500:]}")
+        log(f"[heal] {mode} 退出码 {proc.returncode}: {out[-500:]}")
         return "fail"
     return "fail"
+
+
+def _dry_run() -> str:
+    """真实跑 spark.py --dry-run 验证定位链路。"""
+    return _run_spark_validation("dry-run")
 
 
 def _verify_send() -> str:
     """真实发送全部待续好友(含置顶强制续)验证发送链路(补 dry-run 覆盖不到的盲区)。
 
-    与 _dry_run 相同的三态语义: ok / login / fail / inconclusive / noevidence。
     仅在窗口内才会真正发送(并写入 state.json 防重发); 窗口外/无待续好友退出码 0。
     """
-    cmd = [sys.executable, "spark.py", "--verify-send", "--no-jitter"]
-    proc = None  # 预声明: 超时时赋值未完成, 直接引用会 NameError
-    for attempt in (1, 2):
-        # 超时值先取定再复用: 超时发生时预算已耗尽, 事后重算会恒得 1s(日志失真)
-        tmo = _budget_timeout(_DRY_RUN_TIMEOUT_SEC)
-        try:
-            proc = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=tmo,
-                cwd=_PROJECT_DIR,
-                start_new_session=True,
-                check=False,
-            )
-        except subprocess.TimeoutExpired:
-            log(f"[heal] verify-send 第{attempt}次超时({tmo}s)")
-            return "fail"
-        out = (proc.stdout or "") + "\n" + (proc.stderr or "")
-        if proc.returncode == 0:
-            if _log_evidence(out, "send"):
-                return "ok"
-            log("[heal] verify-send 退出码 0 但日志无「发送成功」正向证据, 判为未通过")
-            return "noevidence"
-        if proc.returncode == 2 and "未登录" in out:
-            log("[heal] verify-send 因登录态失效失败(非代码问题)")
-            return "login"
-        if attempt == 1:
-            log(
-                f"[heal] verify-send 第1次退出码 {proc.returncode}, 重试一次排除瞬时抖动"
-            )
-            continue
-        if _looks_like_oom(out):
-            log(
-                f"[heal] verify-send 退出码 {proc.returncode} 疑似内存压力导致(非代码问题), 验证结果不确定: {out[-300:]}"
-            )
-            return "inconclusive"
-        log(f"[heal] verify-send 退出码 {proc.returncode}: {out[-500:]}")
-        return "fail"
-    return "fail"
+    return _run_spark_validation("verify-send")
 
 
 def self_heal(
@@ -1326,10 +1197,8 @@ def self_heal(
 ) -> bool:
     """尝试 AI 自愈。返回 True 表示修复成功且验证通过, 建议重试。
 
-    优化:
-    1. 缓存机制: 相同错误签名在24小时内直接返回缓存结果，避免重复调用AI
-    2. pi预热: 模块导入时自动预热pi进程，减少冷启动延迟
-    3. 原子化组件: 通过HealComponents类提供可复用的独立功能
+    防护: 相同错误签名 24h 内返回缓存结果(避免重复烧 API); 同自然日不重复
+    触发(冷却)。pi 预热仅在引擎为 pi 时于模块导入时执行(见文件末尾)。
     """
     if not _self_heal_enabled():
         log(
@@ -1340,9 +1209,7 @@ def self_heal(
 
     sig = _error_signature(error_type, error_msg)
 
-    # ── 原子化: 检查缓存 ───────────────────────────────────────────────────
-    if HealComponents.check_cache(sig):
-        log(f"[heal] 缓存命中 sig={sig}, 跳过AI调用")
+    if _cache_hit(sig):
         return True
 
     if _in_cooldown(sig):
@@ -1366,28 +1233,28 @@ def _self_heal_impl(
 ) -> bool:
     """self_heal 主体(预算 deadline 已由调用方设置)。"""
 
-    # ── 原子化: 视觉诊断 ───────────────────────────────────────────────────
-    vision = HealComponents.diagnose_vision(screenshot_path)
+    # ── 视觉诊断 ───────────────────────────────────────────────────
+    vision = _vision_diagnose(screenshot_path)
 
-    # ── 原子化: 收集上下文 ─────────────────────────────────────────────────
-    bundle = HealComponents.collect_context(error_type, error_msg, extra, vision=vision)
+    # ── 收集上下文 ─────────────────────────────────────────────────
+    bundle = _collect_context(error_type, error_msg, extra, vision=vision)
 
-    # ── 原子化: 创建备份 ───────────────────────────────────────────────────
-    bak = HealComponents.create_backup()
+    # ── 创建备份 ───────────────────────────────────────────────────
+    bak = _backup()
     log(f"[heal] 已备份到 heal_backups/{bak.name}")
     _git_commit(f"heal: 修复前基线 {error_type} {sig}")
 
-    # ── 原子化: 执行AI修复 ─────────────────────────────────────────────────
-    report_text = HealComponents.execute_ai_fix(bundle)
+    # ── 执行AI修复 ─────────────────────────────────────────────────
+    report_text = _run_agent(bundle)
     if not report_text:
         log("[heal] AI 引擎未产出有效输出, 回滚并冷却")
-        HealComponents.rollback(bak)
-        HealComponents.record_cooldown(sig)
-        HealComponents.save_cache(sig, success=False)
+        _rollback(bak)
+        _record_cooldown(sig)
+        _save_cache(sig, "failed")
         return False
 
-    # ── 原子化: 解析报告 ───────────────────────────────────────────────────
-    report = HealComponents.parse_report(report_text)
+    # ── 解析报告 ───────────────────────────────────────────────────
+    report = _parse_report(report_text)
 
     # ── 预算检查点: 超时 → 先回滚备份再标 inconclusive ────────────────────
     # 不能沿用「inconclusive 保留改动」语义: 未经验证的 AI 改动滞留工作区,
@@ -1397,10 +1264,10 @@ def _self_heal_impl(
             "[heal][inconclusive] 自愈总预算耗尽(AI 修复阶段超时), "
             "先回滚备份再放弃本轮; 未验证改动不保留"
         )
-        HealComponents.rollback(bak)
+        _rollback(bak)
         _git_commit(f"heal: 预算耗尽回滚 {error_type} {sig} (inconclusive)")
-        HealComponents.record_cooldown(sig)
-        HealComponents.save_cache(sig, success=False)
+        _record_cooldown(sig)
+        _save_cache(sig, "failed")
         return False
 
     log(f"[heal] 根因: {report['root_cause'][:100]}")
@@ -1408,22 +1275,22 @@ def _self_heal_impl(
     log(f"[heal] 结论: {report['conclusion'][:100]}")
 
     # 立即冷却: 防止验证子进程(dry-run)触发同类错误时嵌套递归自愈
-    HealComponents.record_cooldown(sig)
+    _record_cooldown(sig)
 
-    # ── 原子化: 验证代码 ───────────────────────────────────────────────────
+    # ── 验证代码 ───────────────────────────────────────────────────
     # 预算检查点: 验证阶段(dry-run/verify-send)各占最多 600s, 超预算时同样先回滚
     if _budget_exceeded():
         log(
             "[heal][inconclusive] 自愈总预算在验证前耗尽, "
             "先回滚备份再放弃本轮; 未验证改动不保留"
         )
-        HealComponents.rollback(bak)
+        _rollback(bak)
         _git_commit(f"heal: 预算耗尽回滚 {error_type} {sig} (inconclusive)")
         return False
 
-    ok = HealComponents.validate_code()
+    ok = _py_compile()
     if ok:
-        dry = HealComponents.validate_dry_run()
+        dry = _dry_run()
         if dry == "login":
             log("[heal] dry-run 为登录态问题, 代码验证降级为仅 py_compile 通过")
         elif dry == "inconclusive":
@@ -1434,9 +1301,9 @@ def _self_heal_impl(
             log("[heal] dry-run 验证失败, 视为修复未通过")
             ok = False
 
-    # ── 原子化: 验证发送链路（仅发送路径故障时） ─────────────────────────
+    # ── 验证发送链路（仅发送路径故障时） ─────────────────────────
     if ok and error_type == "process_friend":
-        vs = HealComponents.validate_send()
+        vs = _verify_send()
         if vs == "login":
             log(
                 "[heal] verify-send 为登录态问题, 发送链路验证降级(以 dry-run 结果为准)"
@@ -1450,18 +1317,18 @@ def _self_heal_impl(
             ok = False
 
     if ok:
-        # ── 原子化: 提交修复 ───────────────────────────────────────────────
-        HealComponents.commit_heal(error_type, sig)
-        # ── 原子化: 保存缓存 ───────────────────────────────────────────────
-        HealComponents.save_cache(sig, success=True)
+        # ── 提交修复 ───────────────────────────────────────────────
+        _git_commit(f"heal: 修复完成 {error_type} {sig} (验证通过)")
+        # ── 保存缓存 ───────────────────────────────────────────────
+        _save_cache(sig, "success")
         log("[heal] 验证通过, 建议重试")
         return True
 
     log("[heal] 验证未通过, 回滚备份")
-    HealComponents.rollback(bak)
+    _rollback(bak)
     _git_commit(f"heal: 回滚 {error_type} {sig} (验证未通过)")
-    # ── 原子化: 保存失败缓存 ─────────────────────────────────────────────
-    HealComponents.save_cache(sig, success=False)
+    # ── 保存失败缓存 ─────────────────────────────────────────────
+    _save_cache(sig, "failed")
     return False
 
 
