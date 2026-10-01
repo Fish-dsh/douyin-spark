@@ -5,10 +5,13 @@
 | 字段 | 类型 | 说明 |
 | ---- | ---- | ---- |
 | `send_window` | object | `{ "start": "23:30", "end": "00:30" }` 允许发送时间段，跨天（如 `21:00–09:00`）也会正确处理；cron 在 00:00 运行必须保证该时刻在窗口内 |
-| `auto_login` | bool | `true` 时登录态失效会自动用 `.env` 账号密码重登 |
+| `auto_login` | bool | `true` 且该账号在 `accounts` 里配了 `account`/`password` 时，登录态失效自动密码重登。**凭据来源是 config.json，不是 `.env`**——多账号下回退 `.env` 会跨账号误登（会话 28 已在 `tests/test_scheduler.py` 焊死此断言）；`.env` 只服务根 `login.py --password` 人工登录入口 |
 | `block_resources` | bool | `true` 时屏蔽图片/视频等非关键资源，降低内存占用（默认 `true`） |
 | `browser_reuse` | bool | `true` 时所有待续好友共享单个浏览器实例，每好友仅新建 context/page，省冷启动；`false` 时每好友独立浏览器（默认 `true`；若内存累积严重可设 `false`，通过 `[mem:*]` 日志观察） |
-| `engine` | string | 固定 `"chromium"`（唯一支持的引擎） |
+| `headless` / `display` | bool / string | **生产必须 `"headless": false, "display": ":99"`**（chromium 跑在 Xvfb 虚拟显示上）。headless 会被抖音拦截且板子上渲染挂死（2026-09-30 漏发 10 人），`health_check.check_headed_config` 会断言这两键 |
+| `self_heal` | bool | AI 自愈总开关。优先级 env `SPARK_SELF_HEAL=1/0` > 本字段 > 默认（免费引擎开、付费引擎关） |
+| `self_heal_engine` | string | `glm`（默认/当前部署，智谱免费）/ `agnes`（免费）/ `pi`（deepseek 付费）。**2026-10-01 起付费档不入自动修复链**：写 `pi` 也只从免费引擎起步、只在免费引擎间回落 |
+| `engine` | string | **已废弃，代码不读取**（曾从示例配置移除）；浏览器引擎固定 chromium |
 | `friends` | array | **已废弃**，脚本固定自动发现，忽略此字段 |
 | `notify_cmd` | string | **可选**。健康检查（`health_check.py`）失败时执行的 shell 命令（如 webhook curl）。失败摘要通过环境变量 `HEALTH_FAIL_MSG` 传入；留空则不执行 |
 
@@ -57,7 +60,10 @@ cron 建议（板子，晚于 00:00 主任务）：
 | 找不到好友 | 未命中完整匹配时自动回退到模糊文本 / `title` / `data-name` 属性兜底；仍失败则该好友标记 fail 跳过，不中断其他好友 |
 | 火花状态误判 | 火花检测基于图标 class（灰=需续，正常=已续），若抖音改版导致误判，需更新 `spark_status.py` 的选择器；**置顶好友已强制续，不受该误判影响** |
 | 滑块验证 | 出现在密码自动登录时；脚本记录失败时间退避，下一次窗口重试 |
-| 内存不足 | 检查 swap/zram；确认 chromium 以 headless + 禁 GPU 启动；缩小 viewport；默认已开 `browser_reuse: true` 共享浏览器，若仍不足可观察 `runtime/spark.log` 的 `[mem:*]` 记录判断是否需要降低 `browser_recycle_mem_mb` 阈值或设 `browser_reuse: false` |
+| 内存不足 | 检查 swap/zram；确认禁 GPU 与 `block_resources: true`（**不要改成 headless**——有头跑在 Xvfb 上是为了绕开抖音拦截，改 headless 会渲染挂死漏发）；缩小 viewport；默认已开 `browser_reuse: true` 共享浏览器，若仍不足可观察 `runtime/spark.log` 的 `[mem:*]` 记录判断是否需要降低 `browser_recycle_mem_mb` 阈值或设 `browser_reuse: false` |
+| 连续出现 `rc=4` | `run_cron.sh` 记的「未获得 PID 锁」：正常只该在两个实例重叠时偶发；**连续多天**说明有进程挂死没释放锁 → 查 `runtime/.spark.pid` 里的 PID 是否存活（`ps -p`），必要时手工 kill 并删该文件（外圈已有 `timeout 45m` 兜底，长持锁会被杀成 rc=124） |
+| 自愈日志「AI 引擎未产出有效输出」 | 免费引擎（GLM/AGNES）当轮全挂或全被限流：付费档不入链，所以**不会**花钱兜底，改动已回滚并通过 `notify_cmd` 告警。手工确认免费通道可用后 `python spark.py --force` 补跑当天 |
+| 手工跑验证子进程被锁挡住 | 主任务持锁期间手工跑 `spark.py --dry-run/--verify-send` 会以 rc=4 跳过 → 需要 `SPARK_SKIP_PID_LOCK=1 .venv/bin/python spark.py --dry-run --no-jitter`（自愈流程已自动带此位） |
 | 登录失效当天 | 自动重登失败当日不再重试（`runtime/login_state.json` 退避），记录 `last_fail`，次日窗口再试 |
 
 ## 维护

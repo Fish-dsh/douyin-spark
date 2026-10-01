@@ -597,6 +597,25 @@ class TestEngineSelection(unittest.TestCase):
             self.assertEqual(self_heal._vision_diagnose("/tmp/x.png"), "d")
             glm.assert_called_once_with("/tmp/x.png")
 
+    def test_vision_uses_free_glm_even_for_other_engines(self):
+        """视觉诊断恒走免费 GLM: 曾因引擎=agnes/pi 落到 deepseek 付费路径(2026-10-01 删除)。
+
+        回归锁: `_VISION_*`(deepseek 付费)常量已不存在, 任何非 glm 引擎都不该产生扣费。
+        """
+        self.assertFalse(hasattr(self_heal, "_VISION_PROVIDER"))
+        self.assertFalse(hasattr(self_heal, "_VISION_API_URL"))
+        self.assertFalse(hasattr(self_heal, "_vision_headers"))
+        for eng in (self_heal._ENGINE_AGNES, self_heal._ENGINE_PI):
+            with (
+                self.subTest(engine=eng),
+                patch.object(self_heal, "_engine", return_value=eng),
+                patch.object(
+                    self_heal, "_vision_diagnose_glm", return_value="d"
+                ) as glm,
+            ):
+                self.assertEqual(self_heal._vision_diagnose("/tmp/x.png"), "d")
+                glm.assert_called_once_with("/tmp/x.png")
+
     def test_glm_agent_passes_provider_model_thinking_to_pi(self):
         """_run_glm 必须把 GLM 的 provider/model/thinking 传给 _run_pi_diag。"""
         with (
@@ -646,20 +665,96 @@ class TestEngineSelection(unittest.TestCase):
             glm.assert_called_once_with("bundle")
             pi.assert_not_called()
 
-    def test_paid_engine_used_only_after_all_free_fail(self):
-        """免费全部修不了, 才求助付费 DeepSeek。"""
+    def test_paid_engine_never_enters_chain(self):
+        """免费全挂**不**求助付费: 付费档已于 2026-10-01 退出自动链(无人值守零扣费)。"""
         with (
             patch.object(self_heal, "_engine", return_value=self_heal._ENGINE_GLM),
-            patch.object(self_heal, "_run_glm", return_value=""),
+            patch.object(self_heal, "_run_glm", return_value="") as glm,
             patch.object(self_heal, "_run_agnes_parallel", return_value=""),
             patch.object(self_heal, "_run_agnes", return_value=""),
             patch.object(self_heal, "_run_pi", return_value="pi") as pi,
+            patch.object(self_heal.time, "sleep"),
         ):
-            self.assertEqual(self_heal._run_agent("bundle"), "pi")
-            pi.assert_called_once_with("bundle")
+            self.assertEqual(self_heal._run_agent("bundle"), "")
+            self.assertTrue(glm.call_count >= self_heal._AGENT_ROUNDS)
+            pi.assert_not_called()
+
+    def test_free_chain_contains_only_free_engines(self):
+        """`_free_chain` 在任何配置下都不含付费引擎, 且覆盖全部免费引擎。"""
+        for eng in (
+            self_heal._ENGINE_GLM,
+            self_heal._ENGINE_AGNES,
+            self_heal._ENGINE_PI,
+            "unknown-engine",
+        ):
+            with (
+                self.subTest(engine=eng),
+                patch.object(self_heal, "_engine", return_value=eng),
+            ):
+                chain = self_heal._free_chain()
+                self.assertNotIn(self_heal._ENGINE_PI, chain)
+                self.assertEqual(
+                    set(chain), set(self_heal._FREE_ENGINES), "免费引擎必须全部入链"
+                )
+                self.assertEqual(chain[0] in self_heal._FREE_ENGINES, True)
+        self.assertEqual(self_heal._PAID_ENGINES, ())
+
+    def test_run_agent_reruns_free_chain_after_rest(self):
+        """整链复跑: 第一轮全空 → 休息 `_AGENT_ROUND_REST_SEC` 后第二轮再试, 成功即返回。"""
+        with (
+            patch.object(self_heal, "_engine", return_value=self_heal._ENGINE_GLM),
+            patch.object(self_heal, "_run_glm", side_effect=["", "glm-第二轮"]) as glm,
+            patch.object(self_heal, "_run_agnes_parallel", return_value=""),
+            patch.object(self_heal, "_run_agnes", return_value=""),
+            patch.object(self_heal.time, "sleep") as sleep,
+        ):
+            self.assertEqual(self_heal._run_agent("bundle"), "glm-第二轮")
+            self.assertEqual(glm.call_count, 2)
+            sleep.assert_called_once_with(self_heal._AGENT_ROUND_REST_SEC)
+
+    def test_run_agent_stops_before_verifying_loses_reserve(self):
+        """预算分段: 剩余不足「验证预留」时修复阶段就让位, 不把验证饿死(2026-09-30 事故)。"""
+        with (
+            patch.object(self_heal, "_engine", return_value=self_heal._ENGINE_GLM),
+            patch.object(self_heal, "_run_glm") as glm,
+            patch.object(self_heal, "_run_pi") as pi,
+            patch.object(
+                self_heal,
+                "_budget_deadline",
+                self_heal.time.monotonic() + self_heal._HEAL_VERIFY_RESERVE_SEC - 60,
+            ),
+        ):
+            self.assertEqual(self_heal._run_agent("bundle"), "")
+            glm.assert_not_called()
+            pi.assert_not_called()
+
+    def test_glm_bails_after_consecutive_throttle(self):
+        """连续限流达到阈值 → 立刻让位下一个免费引擎, 不在过载模型上原地硬等。"""
+        with (
+            patch.object(self_heal, "_api_key", return_value="k"),
+            patch.object(
+                self_heal,
+                "_run_pi_diag",
+                return_value=("", "HTTP 429 Too Many Requests"),
+            ) as pi,
+            patch.object(self_heal.time, "sleep"),
+        ):
+            self.assertEqual(self_heal._run_glm("bundle"), "")
+        self.assertEqual(pi.call_count, self_heal._GLM_THROTTLE_BAIL_HITS)
+
+    def test_glm_throttle_streak_resets_on_non_throttle(self):
+        """限流→非限流→限流 不算「连续」, 不应触发让位(让位只针对整体过载)。"""
+        seq = [("", "429"), ("", "boom"), ("", "429"), ("", "boom"), ("ok", "")]
+        with (
+            patch.object(self_heal, "_api_key", return_value="k"),
+            patch.object(self_heal, "_run_pi_diag", side_effect=seq) as pi,
+            patch.object(self_heal.time, "sleep"),
+        ):
+            self.assertEqual(self_heal._run_glm("bundle"), "ok")
+        self.assertEqual(pi.call_count, 5)
 
     def test_pi_config_is_demoted_to_last_resort(self):
-        """即使 config 写 pi, 也不作主引擎 —— 免费引擎先试。"""
+        """config 写 pi(付费) 时自动链一律从免费引擎起步(付费档不入链)。"""
         with (
             patch.object(self_heal, "_engine", return_value=self_heal._ENGINE_PI),
             patch.object(self_heal, "_run_glm", return_value="glm") as glm,
@@ -683,15 +778,75 @@ class TestEngineSelection(unittest.TestCase):
             pi.assert_not_called()  # 免费引擎成功 -> 不求助付费
 
     def test_run_agent_gives_up_when_all_engines_fail(self):
-        """全部引擎都无产出时返回空串, 交由外层回滚(不误报成功)。"""
+        """全部免费引擎、全部轮次都无产出时返回空串, 交由外层回滚(不误报成功)。"""
         with (
             patch.object(self_heal, "_engine", return_value=self_heal._ENGINE_PI),
-            patch.object(self_heal, "_run_pi", return_value=""),
+            patch.object(self_heal, "_run_pi", return_value="") as pi,
             patch.object(self_heal, "_run_glm", return_value=""),
             patch.object(self_heal, "_run_agnes_parallel", return_value=""),
             patch.object(self_heal, "_run_agnes", return_value=""),
+            patch.object(self_heal.time, "sleep"),
         ):
             self.assertEqual(self_heal._run_agent("bundle"), "")
+            pi.assert_not_called()  # 付费引擎不入链: 连"最后求助"都不发生
+
+
+class TestValidationChildLockExemption(unittest.TestCase):
+    """P0-1 回归: 自愈验证子进程必须豁免 PID 互斥, 否则每次 AI 修复都被误判失败。
+
+    原缺陷: 自愈在**已持锁的主进程内部**派生 `spark.py --dry-run/--verify-send`, 子进程照常
+    争锁时看到父 PID 存活 → 走"另一实例运行中"分支 → 裸 return → rc=0 且日志无「待发送≥1」
+    → `_log_evidence` 判 `noevidence` → 无条件回滚。即"AI 自愈"从未真正生效过。
+    """
+
+    @staticmethod
+    def _fake_run(rc: int, out: str = ""):
+        proc = MagicMock()
+        proc.returncode = rc
+        proc.stdout = out
+        proc.stderr = ""
+        return proc
+
+    @patch("src.self_heal.subprocess.run")
+    def test_dry_run_child_env_sets_exemption(self, mock_run):
+        mock_run.return_value = self._fake_run(0, "[auto] 待发送 3 个好友")
+        self.assertEqual(self_heal._run_spark_validation("dry-run"), "ok")
+        env = mock_run.call_args.kwargs["env"]
+        self.assertEqual(env.get("SPARK_SKIP_PID_LOCK"), "1")
+
+    @patch("src.self_heal.subprocess.run")
+    def test_verify_send_child_env_sets_exemption(self, mock_run):
+        mock_run.return_value = self._fake_run(0, "发送成功")
+        self.assertEqual(self_heal._run_spark_validation("verify-send"), "ok")
+        env = mock_run.call_args.kwargs["env"]
+        self.assertEqual(env.get("SPARK_SKIP_PID_LOCK"), "1")
+
+    @patch("src.self_heal.subprocess.run")
+    def test_exemption_keeps_parent_environment(self, mock_run):
+        """豁免位是**追加**而非替换环境: DISPLAY/PATH 等必须原样传给子进程。"""
+        mock_run.return_value = self._fake_run(0, "[auto] 待发送 3 个好友")
+        with patch.dict(self_heal.os.environ, {"SPARK_TEST_PROBE": "keep-me"}):
+            self_heal._run_spark_validation("dry-run")
+        env = mock_run.call_args.kwargs["env"]
+        self.assertEqual(env.get("SPARK_TEST_PROBE"), "keep-me")
+        self.assertEqual(env.get("SPARK_SKIP_PID_LOCK"), "1")
+
+
+class TestEngineExhaustedAlert(unittest.TestCase):
+    """付费兜底退出后补的安全网: 免费引擎全部无产出必须**确定性**通知人工。"""
+
+    def test_notify_uses_health_check_channel(self):
+        with patch("src.health_check.notify") as n:
+            self_heal._notify_engine_exhausted("TimeoutError", "abc123")
+        msg = n.call_args.args[0]
+        self.assertIn("免费自愈引擎全部无产出", msg)
+        self.assertIn("abc123", msg)
+        self.assertIn("TimeoutError", msg)
+
+    def test_notify_failure_never_breaks_rollback(self):
+        """告警尽力而为: notify 抛异常(未配 notify_cmd / webhook 挂了)只记日志。"""
+        with patch("src.health_check.notify", side_effect=RuntimeError("boom")):
+            self_heal._notify_engine_exhausted("TimeoutError", "abc123")
 
 
 class TestRunCron(unittest.TestCase):

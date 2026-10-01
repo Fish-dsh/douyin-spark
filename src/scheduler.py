@@ -54,8 +54,22 @@ def _check_clock_sanity() -> None:
 
 
 def _acquire_pid_lock() -> bool:
-    """PID 文件互斥: 防止 cron 重叠导致双实例争抢 512MB 内存。返回 True = 获锁成功。"""
+    """PID 文件互斥: 防止 cron 重叠导致双实例争抢 512MB 内存。返回 True = 获锁成功。
+
+    **豁免位 `SPARK_SKIP_PID_LOCK=1`**(自愈验证子进程专用): 自愈是在已持锁的主进程**内部**
+    触发的, 它派生的 `spark.py --dry-run/--verify-send` 子进程若照常争锁, 会看见父 PID 存活
+    → 走"另一实例运行中"分支 → 裸 return → **rc=0 且日志无「待发送≥1」** → `_log_evidence`
+    判 `noevidence` → 每一次 AI 修复都被误判失败并回滚(2026-10-01 评审发现)。置位后本进程
+    不写 PID 文件, 因此也不会在退出时误删父进程的锁。
+    """
     global _PID_FILE
+    if os.environ.get("SPARK_SKIP_PID_LOCK", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    ):
+        log("[lock] SPARK_SKIP_PID_LOCK 已置位, 跳过 PID 互斥(不写 PID 文件)")
+        return True
     _PID_FILE = os.path.join(
         os.path.dirname(os.path.dirname(__file__)), "runtime", ".spark.pid"
     )
@@ -692,7 +706,11 @@ def run() -> None:
         return
 
     if not _acquire_pid_lock():
-        return
+        # 获锁失败必须给**非 0** 退出码: 裸 return 会让 cron 与自愈验证都看到 rc=0,
+        # 于是"锁被挂死实例长期持有"这种真实故障在监控面完全静默(天天"成功")。
+        # rc=4 = 本次跳过(已有实例持锁); run_cron.sh 对其单独分支, 不重试、不计成功。
+        log("[skip] 未获得 PID 锁(另一实例持锁), 以 rc=4 退出")
+        sys.exit(4)
     try:
         rng = random.Random()
         if args.force or args.no_jitter:

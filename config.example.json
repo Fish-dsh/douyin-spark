@@ -2,10 +2,11 @@
   "send_window": { "start": "23:30", "end": "00:30" },
   "auto_login": true,
   "block_resources": true,
-  "engine": "chromium",
   "browser_reuse": true,
-  "headless": true,
-  "display": "",
+  "headless": false,
+  "display": ":99",
+  "self_heal": true,
+  "self_heal_engine": "glm",
   "accounts": [
     {
       "name": "main",

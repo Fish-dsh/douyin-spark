@@ -160,14 +160,18 @@ def _cache_hit(sig: str) -> bool:
 #   开思考后 reasoning_content 与 content 共用 max_tokens, 故 models.json 中该模型
 #   maxTokens=131072 必须保持足够大, 否则 content 会被挤成空串。
 # **限流**: 并发上限 2(第 3 个起 429); 另会返回业务码 `1305`("该模型当前访问量过大")。
-# 备选引擎: `config.json` 写 "self_heal_engine": "pi"(付费 deepseek)。
+# 备选引擎: `config.json` 写 "self_heal_engine": "pi"(付费 deepseek) —— 2026-10-01 起
+#   该值只影响 `_self_heal_enabled` 的默认关语义, **不再进入自动修复链**(见 `_PAID_ENGINES`)。
 _ENGINE_GLM = "glm"
 _ENGINE_PI = "pi"
 _ENGINE_AGNES = "agnes"  # AGNES AI 免费/快速模型
 
-# 引擎分档: 免费优先, 付费押尾(_run_agent 的 fallback 链据此排序)
+# 引擎分档(2026-10-01 决策: **付费档退出自动链**):
+#   `_run_agent` 只在免费引擎内回落, `_PAID_ENGINES` 恒为空 —— 无人值守不产生 API 费用。
+#   原「免费全挂才求助 deepseek」的安全网, 换成「多给时间 + 多给重试 + 整链复跑一轮」;
+#   付费引擎实现(`_run_pi`)保留作人工排障入口, 但**不进自动链**(config 写 pi 也不入链)。
 _FREE_ENGINES = (_ENGINE_GLM, _ENGINE_AGNES)
-_PAID_ENGINES = (_ENGINE_PI,)
+_PAID_ENGINES: tuple[str, ...] = ()
 
 # GLM(默认引擎, 经 pi 调用)
 _GLM_PROVIDER = "glm"
@@ -177,12 +181,16 @@ _GLM_FALLBACK_MODEL = "glm-4.5-flash"  # 末次兼容尝试: 4.5 目前仍可用
 #   sleep = random(0, min(cap, base * 2**attempt))
 # 纯指数退避会让所有客户端在同一时刻重试(同步簇), 抖动把重试摊平成近似恒定速率,
 # 实测可减少一半以上调用量。base=5s、cap=300s 与微信等客户端退避体感一致。
-_GLM_MAX_ATTEMPTS = 5  # 总尝试次数(含首次); 退避 5/10/20/40s 上限封顶
+_GLM_MAX_ATTEMPTS = 7  # 总尝试次数(含首次); 付费兜底退出后, 用「更多重试」补回安全网
 _GLM_RETRY_BASE_SEC = 5  # 退避基数
 _GLM_RETRY_CAP_SEC = 300  # 单次退避上限
 _GLM_THINKING = "max"  # GLM-4.7 系强制思考且无档位; 声明 max 以对齐语义
 # 限流识别: HTTP 429 或智谱业务码 1305 视为可重试, 退避更久(它们通常很快恢复)
 _GLM_THROTTLE_MARKERS = ("429", "1305", "访问量过大", "rate limit", "too many requests")
+# 连续限流让位: 同一模型连续命中限流达到该次数, 说明它此刻整体过载(不是偶发),
+# 原地退避硬等会把总预算烧在一个挂死的模型上; 不如返回空串, 让 `_run_agent` 换下一个
+# 免费引擎(智谱与 AGNES 的限流域互不相干), 整链复跑时还会再回到这里试。
+_GLM_THROTTLE_BAIL_HITS = 2
 
 # GLM 视觉诊断(裸 HTTP 直连, 免费)
 _GLM_VISION_URL = "https://open.bigmodel.cn/api/paas/v4/chat/completions"
@@ -193,10 +201,9 @@ _AGNES_PROVIDER = "agnes"
 _AGNES_MODEL = "agnes-2.5-flash"  # 免费, 512K 上下文, 速度快
 _AGNES_THINKING = "low"  # 轻量思考即可(代码修复任务)
 
-# 视觉诊断(付费备选路径): 用多模态模型判断截图里页面结构/选择器失效根因。
-_VISION_PROVIDER = "deepseek"
-_VISION_API_URL = "https://api.deepseek.com/chat/completions"
-_VISION_MODEL = "deepseek-flash"
+# 视觉诊断: **唯一路径是免费的 `glm-4.6v-flash`**(见 `_vision_diagnose_glm`)。
+# 2026-10-01 删除了 deepseek 付费视觉分支(原 `_VISION_PROVIDER/_VISION_API_URL/_VISION_MODEL`):
+# 它会在 agnes/pi 引擎下被用到, 等于"免费自愈"路径暗中扣费, 与付费档退出自动链的决策矛盾。
 _PI_AUTH_FILE = Path.home() / ".pi" / "agent" / "auth.json"
 
 
@@ -220,14 +227,6 @@ def _api_key(provider: str) -> str:
         return ""
 
 
-def _vision_headers() -> dict:
-    """视觉诊断请求头; key 缺失时由调用方提前跳过。"""
-    return {
-        "Content-Type": "application/json",
-        "Authorization": f"Bearer {_api_key(_VISION_PROVIDER)}",
-    }
-
-
 _VISION_TIMEOUT_SEC = 90
 _VISION_MAX_IMAGE_BYTES = 6 * 1024 * 1024
 
@@ -241,12 +240,20 @@ _PI_TOOLS = "read,write,edit,bash,grep,find,ls"
 _PI_TIMEOUT_SEC = 600
 _DRY_RUN_TIMEOUT_SEC = 600
 
-# ── 自愈总预算(2026-09-30 事故: GLM 429 重试 35 分钟, 撞 dry-run 600s 超时) ──
-# 自愈全流程(视觉诊断→AI修复→py_compile→dry-run→verify-send)共享一个 deadline。
+# ── 自愈总预算 ──────────────────────────────────────────────────────────────
+# 起源(2026-09-30 事故): GLM 429 原地重试烧了 35 分钟, 撞 dry-run 600s 超时, 整轮自愈失败。
+# 重划(2026-10-01): 付费档退出自动链后, 保底手段只剩「多给时间 + 多给重试」, 于是总额放宽到
+#   20 分钟, 并把预算**分段** —— 修复阶段最多用掉 (总额 - 验证预留), 剩下的 `_HEAL_VERIFY_
+#   RESERVE_SEC` 专供 py_compile + dry-run + verify-send。此前两段共用一个裸 deadline, 才会
+#   出现"修复重试把验证饿死"; 单次子进程另有 `_PER_CALL_BUDGET_SEC` 封顶, 防一个挂死的子
+#   进程吃掉整段。外圈还有 run_cron.sh 的 `timeout 45m` 兜底。
 # 超预算路径: **先回滚备份再标 inconclusive**(不能沿用「inconclusive 保留改动」语义,
-# 否则未经验证的 AI 改动会滞留工作区)。
-_HEAL_BUDGET_SEC = 480  # 约 8 分钟
-_PER_CALL_BUDGET_SEC = 180  # 单次子进程调用上限, 防止单次耗尽全部预算
+#   否则未经验证的 AI 改动会滞留工作区, 下一次 cron 带着它跑发送)。
+_HEAL_BUDGET_SEC = 1200  # 总额(原 480s)
+_PER_CALL_BUDGET_SEC = 300  # 单次子进程调用上限(原 180s), 防止单次耗尽全部预算
+# 验证预留按公式而非魔数: 两次子进程(dry-run + verify-send)各吃满单段上限 + 编译/回滚余量。
+# 这样调大 `_PER_CALL_BUDGET_SEC` 时预留自动跟着长, 不会出现"修复用完后验证只跑到一半被杀"。
+_HEAL_VERIFY_RESERVE_SEC = 2 * _PER_CALL_BUDGET_SEC + 60  # = 660s, 修复阶段实得 540s
 _budget_deadline: float | None = None  # monotonic 时间戳; None = 未启用预算
 
 
@@ -258,9 +265,15 @@ def _budget_timeout(default_sec: int) -> int:
     return max(min(default_sec, remaining), 1)
 
 
-def _budget_exceeded() -> bool:
-    """总预算是否已耗尽(未启用预算时恒为 False)。"""
-    return _budget_deadline is not None and time.monotonic() >= _budget_deadline
+def _budget_exceeded(reserve_sec: int = 0) -> bool:
+    """总预算是否已耗尽(未启用预算时恒为 False)。
+
+    `reserve_sec`: 修复阶段调用时传入验证阶段预留额, 使修复重试**提前**让位给验证,
+    而不是把总预算花光后让验证没份。验证阶段调用不传(reserve=0), 用的是整段剩余。
+    """
+    if _budget_deadline is None:
+        return False
+    return time.monotonic() + reserve_sec >= _budget_deadline
 
 
 _BUNDLE_MAX = 60000
@@ -313,8 +326,11 @@ def _self_heal_enabled() -> bool:
 
     - `SPARK_SELF_HEAL=1` / `=0` 强制开 / 关(便于人工排障);
     - `config.json` 的 `self_heal` 若显式给值, 以它为准;
-    - 都没配时: 引擎是 glm(免费) → 启用; 是 pi(deepseek 付费) → 不启用。
+    - 都没配时: 引擎是免费档(glm/agnes) → 启用; 是 pi(deepseek 付费) → 不启用。
     关闭时只把错误写进日志、等人工处理, 不产生任何 API 费用。
+
+    注(2026-10-01): 付费档已退出**自动修复链**(`_PAID_ENGINES` 恒空), 所以正常配置下
+    自愈不会花钱; 本开关保留是给"config 里还写着 pi"的旧机器一层双保险。
     """
     env = os.environ.get("SPARK_SELF_HEAL", "")
     if env == "1":
@@ -468,51 +484,15 @@ def _extract_vision_text(body: dict) -> str:
 
 
 def _vision_diagnose(screenshot_path: str) -> str:
-    """调用多模态模型分析截图, 返回文本诊断; 失败/超时/无 key 返回空串(降级)。"""
+    """调用多模态模型分析截图, 返回文本诊断; 失败/超时/无 key 返回空串(降级)。
+
+    免费视觉模型(`glm-4.6v-flash`)是**唯一**路径, 与所选修复引擎无关: agnes/glm/pi 都
+    用它。曾经的 deepseek 付费视觉分支已于 2026-10-01 删除 —— 它在 agnes 引擎下会被自动
+    走到, 等于"免费自愈"暗中扣费(见 `_VISION_*` 常量处的说明)。
+    """
     if not screenshot_path:
         return ""
-    eng = _engine()
-    if eng == _ENGINE_GLM:
-        return _vision_diagnose_glm(screenshot_path)
-    if not _api_key(_VISION_PROVIDER):
-        log(
-            f"[heal] 视觉诊断: 未找到 {_VISION_PROVIDER} 的 API key"
-            f" (环境变量 {_VISION_PROVIDER.upper()}_API_KEY 或 {_PI_AUTH_FILE}), 跳过"
-        )
-        return ""
-    img_b64 = _encode_screenshot(screenshot_path)
-    if not img_b64:
-        return ""
-
-    payload = {
-        "model": _VISION_MODEL,
-        "messages": [
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": _VISION_PROMPT},
-                    {
-                        "type": "image_url",
-                        "image_url": {"url": f"data:image/png;base64,{img_b64}"},
-                    },
-                ],
-            }
-        ],
-        "max_tokens": 1500,
-    }
-    req = urllib.request.Request(
-        _VISION_API_URL,
-        data=json.dumps(payload).encode("utf-8"),
-        headers=_vision_headers(),
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=_VISION_TIMEOUT_SEC) as resp:
-            body = json.loads(resp.read().decode("utf-8"))
-        return _extract_vision_text(body)
-    except Exception as exc:
-        log(f"[heal] 视觉诊断失败(降级为纯文本上下文): {exc}")
-        return ""
+    return _vision_diagnose_glm(screenshot_path)
 
 
 def _is_throttled(text: str) -> bool:
@@ -589,8 +569,8 @@ def _vision_diagnose_glm(screenshot_path: str) -> str:
             if (
                 exc.code == 429 or "1302" in detail or "1305" in detail
             ) and attempt < 2:
-                if _budget_exceeded():
-                    log("[heal] 视觉诊断: 自愈预算耗尽, 停止重试")
+                if _budget_exceeded(reserve_sec=_HEAL_VERIFY_RESERVE_SEC):
+                    log("[heal] 视觉诊断: 自愈预算(扣除验证预留)耗尽, 停止重试")
                     return ""
                 log(
                     f"[heal] 视觉诊断: GLM 限流({exc.code}), "
@@ -765,10 +745,12 @@ def _glm_vision_available() -> bool:
 def _run_glm(bundle: str) -> str:
     """默认引擎: 用 pi 驱动智谱 GLM 免费模型修复。返回结构化报告文本; 失败返回空串。
 
-    与 `_run_pi`(付费 deepseek) 区别是 provider/model/thinking: 免费模型走
+    与 `_run_pi`(付费 deepseek, 已退出自动链) 区别是 provider/model/thinking: 免费模型走
     `--thinking max`, 配合 models.json 里 `samplingParams.thinking.type=enabled`
     强制开思考。model 在前几次用主力 `glm-4.7-flash`, 末次换兼容兵 `glm-4.5-flash`。
-    撞限流(429/业务码 1305)时不换模型, 而是按指数退避 + jitter 重试同一模型。
+    撞限流(429/业务码 1305)时不换模型, 而是按指数退避 + jitter 重试同一模型; 但**连续**
+    撞满 `_GLM_THROTTLE_BAIL_HITS` 次即判定该模型当下不可用, 立刻返回空串把预算让给
+    下一个免费引擎(智谱全平台过载时原地硬等只会重演 2026-09-30 的 35 分钟空转)。
     """
     if not _api_key(_GLM_PROVIDER):
         log(
@@ -777,6 +759,7 @@ def _run_glm(bundle: str) -> str:
         )
         return ""
     throttle_hits = 0
+    throttle_streak = 0
     for attempt in range(_GLM_MAX_ATTEMPTS):
         # 前期尝试主力模型(4.7), 最后一次换兼容兵(4.5 已过下线日期, 仅作救命兵)
         model = _GLM_MODEL if attempt < _GLM_MAX_ATTEMPTS - 1 else _GLM_FALLBACK_MODEL
@@ -791,13 +774,27 @@ def _run_glm(bundle: str) -> str:
             wait = _glm_backoff_sec(attempt)
             if _is_throttled(err):
                 throttle_hits += 1
+                throttle_streak += 1
                 log(
-                    f"[heal] GLM {model} 限流, 退避 {wait:.1f}s 后重试 (第 {throttle_hits} 次限流)"
+                    f"[heal] GLM {model} 限流, 退避 {wait:.1f}s 后重试 "
+                    f"(连续 {throttle_streak} 次 / 累计 {throttle_hits} 次)"
                 )
+                if throttle_streak >= _GLM_THROTTLE_BAIL_HITS:
+                    # 连续限流≠偶发: 智谱此刻整体过载, 原地硬等只会把预算烧光(2026-09-30
+                    # 事故形态)。让位给下一个免费引擎, 整链复跑时还会再回来试。
+                    log(
+                        f"[heal] GLM 连续 {throttle_streak} 次限流, 判定该模型当下不可用, "
+                        f"让位下一个免费引擎"
+                    )
+                    return ""
             else:
+                throttle_streak = 0
                 log(f"[heal] GLM {model} 无产出, 退避 {wait:.1f}s 后重试")
-            if _budget_exceeded():
-                log(f"[heal] GLM: 自愈总预算耗尽, 停止重试 (限流 {throttle_hits} 次)")
+            if _budget_exceeded(reserve_sec=_HEAL_VERIFY_RESERVE_SEC):
+                log(
+                    f"[heal] GLM: 自愈预算(已扣除验证预留 {_HEAL_VERIFY_RESERVE_SEC}s)耗尽, "
+                    f"停止重试 (限流 {throttle_hits} 次)"
+                )
                 return ""
             time.sleep(wait)
     log(f"[heal] GLM 重试{_GLM_MAX_ATTEMPTS}次仍失败 (限流 {throttle_hits} 次)")
@@ -986,30 +983,66 @@ def _run_agnes_parallel(bundle: str, max_workers: int = 2) -> str:
     return "\n".join(lines)
 
 
-def _run_agent(bundle: str) -> str:
-    """免费引擎优先, 付费(deepseek)只作最后求助。
+# 整链复跑: 免费引擎全部无产出时, 休息一会儿再把整条免费链跑一遍。
+# 这是 2026-10-01「付费兜底」的替代品 —— 免费模型的故障多是限流/抖动(几分钟内恢复),
+# 用一次短休息 + 二次尝试换来的成功率, 比花一次 deepseek 的钱更划算, 也更符合无人值守
+# 「不产生费用」的约束。轮数与休息秒数都受总预算(扣除验证预留)约束, 不会吃掉验证时间。
+_AGENT_ROUNDS = 2
+_AGENT_ROUND_REST_SEC = 45
 
-    fallback 链 = 免费双引擎(glm/agnes, 主引擎排第一) + 付费引擎押尾。
-    **免费全都修不了才求助 DeepSeek; 全部引擎都无产出才返回空串**(交由外层回滚)。
-    这样既控住 API 成本, 又保住单点模型不可用(限流/余额/端点故障)时的兜底能力。
-    """
+
+def _free_chain() -> list[str]:
+    """自动修复链: 主引擎优先 + 其余免费引擎; **付费引擎恒不入链**。"""
     primary = _engine()
-    if primary == _ENGINE_PI:
-        # 付费(deepseek)不作主引擎: 免费能修就不花钱, 修不了才求助
+    if primary not in _FREE_ENGINES:
+        # config 写 pi(付费)或任何非免费值: 自动链一律改用 glm 起步。
+        # 无人值守路径不允许出现付费引擎, 手工排障请直接调 `_run_pi`/`_run_engine("pi", ...)`。
+        log(
+            f"[heal] 配置的引擎 {primary!r} 是付费/未知档, 自动链改用 "
+            f"{_ENGINE_GLM!r} 起步(付费档已于 2026-10-01 退出自动链)"
+        )
         primary = _ENGINE_GLM
-    chain = [primary] + [e for e in _FREE_ENGINES if e != primary] + [*_PAID_ENGINES]
-    for idx, eng in enumerate(chain):
-        if idx:
-            log(f"[heal] 引擎 {chain[idx - 1]} 无产出, 回落到 {eng}")
-        if _budget_exceeded():
-            log(f"[heal] 自愈总预算耗尽, 跳过引擎 {eng} 及后续引擎")
-            return ""
-        out = _run_engine(eng, bundle)
-        if out:
+    return [primary] + [e for e in _FREE_ENGINES if e != primary]
+
+
+def _run_agent(bundle: str) -> str:
+    """只在免费引擎间回落, 用「多给时间 + 多给重试 + 整链复跑」代替付费兜底。
+
+    链 = 主引擎排第一的双免费引擎(glm / agnes), `_PAID_ENGINES` 恒为空。
+    一轮跑完仍无产出 → 休息 `_AGENT_ROUND_REST_SEC` 秒再把整链跑一遍, 最多 `_AGENT_ROUNDS`
+    轮。**全部免费引擎、全部轮次都无产出才返回空串**(交由外层回滚并留确定性日志)。
+    每个环节前先查预算, 且始终为验证阶段(编译 + dry-run + verify-send)预留
+    `_HEAL_VERIFY_RESERVE_SEC` 秒, 因此不会出现"重试到把验证时间吃光"的情况。
+    """
+    chain = _free_chain()
+    for rnd in range(1, _AGENT_ROUNDS + 1):
+        if rnd > 1:
+            # 休息本身也要算进预算: 休息后仍需保有验证预留
+            if _budget_exceeded(
+                reserve_sec=_HEAL_VERIFY_RESERVE_SEC + _AGENT_ROUND_REST_SEC
+            ):
+                log("[heal] 剩余预算不足以「休息后复跑整链」, 不再复跑")
+                break
+            log(
+                f"[heal] 免费引擎第 {rnd - 1}/{_AGENT_ROUNDS} 轮全部无产出, "
+                f"休息 {_AGENT_ROUND_REST_SEC}s 后复跑整链(限流通常数分钟内恢复)"
+            )
+            time.sleep(_AGENT_ROUND_REST_SEC)
+        for idx, eng in enumerate(chain):
             if idx:
-                log(f"[heal] 引擎 {eng} 兜底成功")
-            return out
-    log("[heal] 所有引擎均无产出, 放弃本轮自愈")
+                log(f"[heal] 引擎 {chain[idx - 1]} 无产出, 回落到 {eng}")
+            if _budget_exceeded(reserve_sec=_HEAL_VERIFY_RESERVE_SEC):
+                log(
+                    f"[heal] 自愈预算(已扣除验证预留 {_HEAL_VERIFY_RESERVE_SEC}s)耗尽, "
+                    f"跳过引擎 {eng} 及后续引擎"
+                )
+                return ""
+            out = _run_engine(eng, bundle)
+            if out:
+                if idx or rnd > 1:
+                    log(f"[heal] 引擎 {eng}(第 {rnd} 轮)兜底成功")
+                return out
+    log("[heal] 免费引擎全部轮次均无产出, 放弃本轮自愈(付费档不入链, 不产生 API 费用)")
     return ""
 
 
@@ -1131,6 +1164,10 @@ def _run_spark_validation(mode: str) -> str:
         "--no-jitter",
     ]
     evidence = "discover" if is_dry else "send"
+    # 自愈是在**已持 PID 锁的主进程内**触发的: 验证子进程若照常争锁, 会看到父 PID 存活 →
+    # 走跳过分支 → rc=0 但日志无正向证据 → 判 noevidence → 每次 AI 修复都被误回滚。
+    # 故这里显式豁免互斥(见 scheduler._acquire_pid_lock 的 SPARK_SKIP_PID_LOCK)。
+    child_env = {**os.environ, "SPARK_SKIP_PID_LOCK": "1"}
     proc = None  # 预声明: 超时时赋值未完成, 直接引用会 NameError
     for attempt in (1, 2):
         # 超时值先取定再复用: 超时发生时预算已耗尽, 事后重算会恒得 1s(日志失真)
@@ -1142,6 +1179,7 @@ def _run_spark_validation(mode: str) -> str:
                 text=True,
                 timeout=tmo,
                 cwd=_PROJECT_DIR,
+                env=child_env,
                 start_new_session=True,
                 check=False,
             )
@@ -1222,6 +1260,32 @@ def self_heal(
         _budget_deadline = None  # 防止预算泄漏到下一次调用
 
 
+def _notify_engine_exhausted(error_type: str, sig: str) -> None:
+    """免费引擎全部无产出 → 确定性人工告警(这是付费兜底退出后补上的安全网)。
+
+    2026-10-01 决策把 deepseek 移出自动链后, "AI 修不了"的代价从"多花一次钱"变成
+    "静默失败"。无人值守最坏的结果不是没修好, 而是**没人知道没修好**, 故这里复用
+    health_check 的 `notify_cmd` 通道(config.json 里已配 webhook/mail)。
+    告警尽力而为: 未配置或执行失败都只记日志, 绝不影响后续的回滚与冷却。
+    """
+    msg = (
+        "[spark-heal] 免费自愈引擎全部无产出, 已回滚, 需人工处理\n"
+        f"错误类型: {error_type}\n错误签名: {sig}\n"
+        f"自动引擎链(仅免费): {' → '.join(_free_chain())}\n"
+        "下一步: 看 runtime/spark.log 的 [heal] 段; 手工修好后 "
+        "`python spark.py --force` 补跑"
+    )
+    try:
+        try:
+            from .health_check import notify
+        except ImportError:  # 以顶层模块方式加载 self_heal 时
+            from health_check import notify  # type: ignore[no-redef]
+
+        notify(msg)
+    except Exception as exc:
+        log(f"[heal] 引擎耗尽告警失败(不影响回滚): {exc}")
+
+
 def _self_heal_impl(
     error_type: str, error_msg: str, extra: str, screenshot_path: str, sig: str
 ) -> bool:
@@ -1242,6 +1306,8 @@ def _self_heal_impl(
     report_text = _run_agent(bundle)
     if not report_text:
         log("[heal] AI 引擎未产出有效输出, 回滚并冷却")
+        # 付费档已退出自动链 → 这里不再"多花一次钱"兜底, 改为**确定性地通知人工**
+        _notify_engine_exhausted(error_type, sig)
         _rollback(bak)
         _record_cooldown(sig)
         _save_cache(sig, "failed")

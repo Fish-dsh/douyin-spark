@@ -16,16 +16,25 @@ export DISPLAY="${SPARK_DISPLAY:-:99}"
 #   1 = 一般异常 → 重试 1 次(2026-09-30 事故: main 失败后 qyf 根本没跑;
 #       但 rc=1 重试前必须检查剩余窗口, 00:20 后不重试, 避免耗尽整窗)
 #   2 = 未登录 → 直接退出, 不重试
+#   4 = 未获得 PID 锁(另一实例持锁) → 本次跳过, 不重试; **不当成功**(2026-10-01 评审:
+#       原先裸 return 得 rc=0, 若锁被挂死实例长期持有, cron 视角天天"成功"、静默断火)
+# 124 = timeout 包裹杀掉的挂死进程(同 rc=4 思路: 显式可见, 不静默)
 # 130(Ctrl+C)人工中断, 不重跑
 _rc1_retried=0
 for attempt in 1 2 3; do
-    .venv/bin/python spark.py >/dev/null 2>>runtime/spark.log
+    # timeout 兜住"进程挂死长驻持锁": 无上限时一次挂死会让后续每天的 cron 都撞锁退出
+    timeout 45m .venv/bin/python spark.py >/dev/null 2>>runtime/spark.log
     rc=$?
     if [ "$rc" -eq 130 ]; then
         exit 130
     fi
     if [ "$rc" -eq 0 ]; then
         exit 0
+    fi
+    if [ "$rc" -eq 4 ]; then
+        echo "$(date '+%F %T') [run_cron] 未获得 PID 锁(另一实例持锁), 本次跳过(rc=4)" >> runtime/spark.log
+        echo "$(date '+%F %T') [run_cron][warn] rc=4: 若连续多天出现, 说明有实例挂死未释放锁, 检查 runtime/.spark.pid" >> runtime/spark.log
+        exit 4
     fi
     if [ "$rc" -ne 1 ] && [ "$rc" -ne 3 ]; then
         echo "$(date '+%F %T') [run_cron] 运行失败(rc=${rc}), 非重试退出码, 直接退出" >> runtime/spark.log
