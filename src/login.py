@@ -294,7 +294,7 @@ def save_state(context: BrowserContext, storage_path: str | Path | None = None) 
         _log(f"[state] 登录态已保存到 {dest.name}")
     except Exception as exc:
         _log(f"[state] 保存登录态失败: {exc}")
-        sys.exit(1)
+        raise RuntimeError(f"保存登录态失败: {exc}") from exc
 
 
 def restore_state(

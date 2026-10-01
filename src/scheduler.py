@@ -253,7 +253,8 @@ def _discover_with_hang_retry(
             log(f"发现阶段异常: {exc}")
             from .debug import dump_page
 
-            dump_page(page)
+            if page is not None:
+                dump_page(page)
             close_session(browser, context)
             return [], 1
 
@@ -263,11 +264,8 @@ def _coverage_gate(account_name: str, pending: list[str], state: dict) -> int:
 
     近3天已续好友应再次出现在今日发现名单; 缺失 = 疑似列表漏检
     (2026-09-29「抵不过你眉眼带笑」事故: 列表文本有火花但 class 策略漏检)。
-    护栏: ①当晚有其他好友正常发现(pending 非空, 由调用方保证)
-    ②per-account 24h 冷却 ③走现有自愈链路, 成功后 rc=3 冷启动重跑当晚补发。
+    护栏: ①per-account 24h 冷却 ②走现有自愈链路, 成功后 rc=3 冷启动重跑当晚补发。
     """
-    if not pending:
-        return 0
     missing = streak_history.check_recent_coverage(
         account_name, list(pending) + list(state.get("sent", []))
     )
@@ -534,6 +532,9 @@ def process_account(
             return rc
 
         if not pending:
+            rc = _coverage_gate(name, pending, state)
+            if rc != 0:
+                return rc
             log(f"今日({today})没有需要续火花的好友, 账号 {name} 结束")
             return 0
 
@@ -566,6 +567,7 @@ def process_account(
             )
             ok_count += retry_ok
             fail_count = fail_count - retry_ok + retry_fail
+            failed_names = [n for n in failed_names if n not in state["sent"]]
 
         log(f"==== 账号 {name} 完成: 发送 {ok_count} 个 / 失败 {fail_count} 个 ====")
 
