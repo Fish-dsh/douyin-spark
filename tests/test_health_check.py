@@ -70,6 +70,37 @@ class TestHealthCheck(unittest.TestCase):
         ok, _ = health_check.check_state_date()
         self.assertTrue(ok)
 
+    def test_multi_account_state_all_ok(self):
+        """多账号: 逐账号 state 文件校验, 全部 date==今天 才健康。"""
+        health_check.CONFIG_FILE.write_text(
+            json.dumps(
+                {"accounts": [{"name": "a", "state_file": "state_a.json"}, {"name": "b"}]}
+            ),
+            encoding="utf-8",
+        )
+        for fn in ("state_a.json", "state_b.json"):
+            (self.root / fn).write_text(
+                json.dumps({"date": self._today(), "sent": []}), encoding="utf-8"
+            )
+        ok, msg = health_check.check_state_date()
+        self.assertTrue(ok, msg)
+
+    def test_multi_account_state_stale_detected(self):
+        """多账号: 非 main 账号 state 停在昨天必须 FAIL(静默漏检回归防护)。"""
+        health_check.CONFIG_FILE.write_text(
+            json.dumps({"accounts": [{"name": "a"}, {"name": "b"}]}),
+            encoding="utf-8",
+        )
+        (self.root / "state_a.json").write_text(
+            json.dumps({"date": self._today(), "sent": []}), encoding="utf-8"
+        )
+        (self.root / "state_b.json").write_text(
+            json.dumps({"date": "2000-01-01", "sent": []}), encoding="utf-8"
+        )
+        ok, msg = health_check.check_state_date()
+        self.assertFalse(ok)
+        self.assertIn("[b]", msg)
+
     def test_log_missing(self):
         ok, _ = health_check.check_log_has_today()
         self.assertFalse(ok)

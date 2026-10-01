@@ -21,8 +21,9 @@ from pathlib import Path
 
 from playwright.sync_api import Browser, BrowserContext, Page, sync_playwright
 
-from .config import CHAT_URL, RUNTIME_DIR, load_env
+from logutil import log
 
+from .config import CHAT_URL, RUNTIME_DIR, load_env
 
 # playwright 在 aarch64（OrangePi 板子）可能无法自动下载 chromium, 需探测已装浏览器。
 _CHROMIUM_PATH = None
@@ -90,7 +91,7 @@ LOGIN_TEXT_MARKS = (
     "登录即代表同意用户协议",
 )
 
-# 仅登录后可达的路径前缀, 且需满足"无登录弹层"条件。
+# 仅登录后可达的路径前缀(现仅作诊断日志标注, 不参与登录判定)。
 LOGGED_URL_PREFIXES = ("/chat", "/messages", "/user", "/favorite", "/history")
 
 # douyin 会话 cookie 名称, 存在即视为有登录态。
@@ -99,8 +100,6 @@ SESSION_COOKIES = ("sessionid", "sessionid_ss", "uid_tt")
 
 def _log(msg: str) -> None:
     # 统一日志出口: 复用 logutil, 保留旧前缀风格
-    from logutil import log
-
     log(msg, prefix="login")
 
 
@@ -178,9 +177,11 @@ def is_logged_in(page: Page) -> bool:
     """判断当前 douyin.com 页面是否已登录.
 
     检测策略:
-    1. 页面出现登录弹层/二维码        -> 未登录
-    2. URL 处于 /chat 或 /user 等已登录路径且无登录弹层 -> 已登录
-    3. 出现用户头像等信息元素, 或 douyin 会话 cookie 存在 -> 已登录
+    1. 页面出现登录弹层/二维码/登录文案 -> 未登录
+    2. 出现用户头像等信息元素, 或 douyin 会话 cookie 存在 -> 已登录
+    3. 其余 -> 未登录
+    URL 处于 /chat 等路径(path)仅作诊断日志输出, 不参与判定
+    (旧「已登录路径」分支因与策略 2 条件重复永不可达, 2026-10-01 移除)。
     每轮输出 URL、选择器命中情况与文本片段, 便于调试。
     """
     # 页面骨架阶段 innerText 只有导航文案("开启读屏标签"等), 此时判定必然误判;
@@ -220,12 +221,6 @@ def is_logged_in(page: Page) -> bool:
 
     if user_hit or cookies:
         _log(f"[detect] 判定=已登录: 用户信息可见或会话 cookie={cookies}")
-        return True
-
-    if path_logged and (cookies or user_hit):
-        _log(
-            f"[detect] 判定=已登录: 处于已登录路径且无登录弹层, 且有会话依据 cookie={cookies}"
-        )
         return True
 
     _log(
@@ -559,8 +554,6 @@ def _write_login_state(state: dict) -> None:
         LOGIN_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
         tmp = LOGIN_STATE_FILE.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
-        import os
-
         os.replace(str(tmp), str(LOGIN_STATE_FILE))
     except Exception as exc:
         _log(f"[state] 写 login_state.json 失败: {exc}")
@@ -578,13 +571,11 @@ def auto_login(
     含风控退避: 距上次失败不足 AUTO_LOGIN_MIN_INTERVAL 秒时直接拒绝,
     避免频繁重试触发滑块/账号锁定。
     storage_path 为 None 时保存到默认 STORAGE_PATH。
+    严格同账号: 缺凭据直接拒绝, 绝不回退 .env —— 多账号下 .env 凭据
+    登入当前账号的 storage 文件即跨账号误登(2026-09-24 事故)。
     """
     if not account or not password:
-        account, password = load_env()
-    if not account or not password:
-        _log(
-            "[auto] 未提供账号密码(.env 中 DOUYIN_ACCOUNT/DOUYIN_PASSWORD), 无法自动重登"
-        )
+        _log("[auto] 未提供账号密码(不回退 .env, 防跨账号误登), 无法自动重登")
         return False
 
     st = _read_login_state()

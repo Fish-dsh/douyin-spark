@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import sys
+from urllib.parse import urlparse
 
 from playwright.sync_api import Browser, BrowserContext, Page
 
@@ -66,8 +67,6 @@ def block_resources(page: Page) -> None:
         if rtype in _BLOCKED_TYPES:
             route.abort()
             return
-        from urllib.parse import urlparse
-
         host = urlparse(url).hostname or ""
         if any(
             host == d or host.endswith("." + d) for d in _BLOCKED_DOMAINS

@@ -218,6 +218,8 @@ def _classify_icon(icon_src: str) -> str:
     s = icon_src.lower()
     if "gray" in s or "grey" in s:
         return "need"
+    if "active" not in s and "fire" not in s and "streak" not in s:
+        log(f"[warn] 未识别的火花图标: {icon_src.split('/')[-1]}, 按 active 处理")
     return "active"
 
 
