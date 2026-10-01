@@ -1,24 +1,5 @@
 {
   "providers": {
-    "zen": {
-      "baseUrl": "https://opencode.ai/zen/v1",
-      "api": "openai-completions",
-      "apiKey": "public",
-      "compat": {
-        "supportsDeveloperRole": false,
-        "supportsReasoningEffort": false
-      },
-      "models": [
-        {
-          "id": "deepseek-v4-flash-free",
-          "name": "DeepSeek V4 Flash Free",
-          "reasoning": false,
-          "input": ["text"],
-          "contextWindow": 128000,
-          "maxTokens": 16384
-        }
-      ]
-    },
     "glm": {
       "baseUrl": "https://open.bigmodel.cn/api/paas/v4",
       "api": "openai-completions",

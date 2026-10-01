@@ -63,7 +63,7 @@ exit 1
 - chromium **headless** 启动，禁用 GPU、静音，`--disable-dev-shm-usage`（详见 `spark.py` 的 `LAUNCH_ARGS`）。
 - 发送时专门注入 JS 拦截图片/视频资源、降低渲染负载。
 - 系统层建议 512M swap，进一步建议开启 zram 压缩内存以延长 eMMC 寿命。
-- 默认每好友独立浏览器实例串行处理（处理完即关闭，防 OOM）；内存紧张可开 `browser_reuse: true` 共享单浏览器（见 `docs/operations.md` 配置说明），开启前须板子真机验证 `[mem:*]` 记录。
+- 默认共享单个浏览器实例（`browser_reuse: true`），每好友仅新建 context/page，处理完按 `browser_recycle_mem_mb`（默认 300MB）查 `MemAvailable`，低于阈值才回收实例；内存紧张异常时可设 `browser_reuse: false` 回到每好友独立实例（见 `docs/operations.md` 配置说明），开启前须板子真机验证 `[mem:*]` 记录。
 
 ## 开发约定（与板子操作相关）
 

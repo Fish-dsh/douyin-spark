@@ -1,6 +1,6 @@
-"""自愈模块: 关键步骤异常时调用 pi(轻量 agent) + deepseek 模型修复代码.
+"""自愈模块: 关键步骤异常时调用 AI 引擎修复代码.
 
-替换原 opencode maintainer 方案(opencode 过重)。pi 以无头模式在项目目录内修复:
+pi 以无头模式在项目目录内修复:
 
     备份 → pi 修改代码 → 权威验证(py_compile + spark.py --dry-run) → 通过返回可重试 / 失败回滚。
 
@@ -260,14 +260,13 @@ class HealComponents:
 #   开思考后 reasoning_content 与 content 共用 max_tokens, 故 models.json 中该模型
 #   maxTokens=131072 必须保持足够大, 否则 content 会被挤成空串。
 # **限流**: 并发上限 2(第 3 个起 429); 另会返回业务码 `1305`("该模型当前访问量过大")。
-# 备选引擎: `config.json` 写 "self_heal_engine": "opencode"(Zen 免费) / "pi"(付费 deepseek)。
+# 备选引擎: `config.json` 写 "self_heal_engine": "pi"(付费 deepseek)。
 _ENGINE_GLM = "glm"
-_ENGINE_OPENCODE = "opencode"
 _ENGINE_PI = "pi"
 _ENGINE_AGNES = "agnes"  # AGNES AI 免费/快速模型
 
 # 引擎分档: 免费优先, 付费押尾(_run_agent 的 fallback 链据此排序)
-_FREE_ENGINES = (_ENGINE_GLM, _ENGINE_AGNES, _ENGINE_OPENCODE)
+_FREE_ENGINES = (_ENGINE_GLM, _ENGINE_AGNES)
 _PAID_ENGINES = (_ENGINE_PI,)
 
 # GLM(默认引擎, 经 pi 调用)
@@ -290,11 +289,6 @@ _GLM_THROTTLE_MARKERS = ("429", "1305", "访问量过大", "rate limit", "too ma
 # GLM 视觉诊断(裸 HTTP 直连, 免费)
 _GLM_VISION_URL = "https://open.bigmodel.cn/api/paas/v4/chat/completions"
 _GLM_VISION_MODEL = "glm-4.6v-flash"
-
-_OPENCODE_CMD = "opencode"
-_OPENCODE_MODEL = "opencode/big-pickle"  # Zen 免费模型(与原自愈同款)
-_OPENCODE_VISION_MODEL = "opencode/mimo-v2.6-flash-free"  # Zen 免费, 支持图像输入
-_OPENCODE_TIMEOUT_SEC = 900
 
 # AGNES AI 引擎(经 pi 驱动, 比 GLM 更快): 免费主力
 _AGNES_PROVIDER = "agnes"
@@ -409,9 +403,9 @@ def _config() -> dict:
 
 
 def _engine(cfg: dict | None = None) -> str:
-    """AI 引擎: 取 config.json 的 self_heal_engine ∈ {pi, glm, agnes, opencode}; 无配置兜底 GLM(免费)。"""
+    """AI 引擎: 取 config.json 的 self_heal_engine ∈ {pi, glm, agnes}; 无配置兜底 GLM(免费)。"""
     eng = str((cfg or _config()).get("self_heal_engine") or "").strip().lower()
-    if eng in (_ENGINE_AGNES, _ENGINE_PI, _ENGINE_OPENCODE):
+    if eng in (_ENGINE_AGNES, _ENGINE_PI):
         return eng
     return _ENGINE_GLM
 
@@ -421,7 +415,7 @@ def _self_heal_enabled() -> bool:
 
     - `SPARK_SELF_HEAL=1` / `=0` 强制开 / 关(便于人工排障);
     - `config.json` 的 `self_heal` 若显式给值, 以它为准;
-    - 都没配时: 引擎是 glm/opencode(均免费) → 启用; 是 pi(deepseek 付费) → 不启用。
+    - 都没配时: 引擎是 glm(免费) → 启用; 是 pi(deepseek 付费) → 不启用。
     关闭时只把错误写进日志、等人工处理, 不产生任何 API 费用。
     """
     env = os.environ.get("SPARK_SELF_HEAL", "")
@@ -535,8 +529,6 @@ def _vision_diagnose(screenshot_path: str) -> str:
     if not screenshot_path:
         return ""
     eng = _engine()
-    if eng == _ENGINE_OPENCODE:
-        return _vision_diagnose_opencode(screenshot_path)
     if eng == _ENGINE_GLM:
         return _vision_diagnose_glm(screenshot_path)
     if not _api_key(_VISION_PROVIDER):
@@ -709,61 +701,6 @@ def _vision_diagnose_glm(screenshot_path: str) -> str:
     text = (msg.get("content") or "").strip()
     if not text:
         text = (msg.get("reasoning") or msg.get("reasoning_content") or "").strip()
-    if not text:
-        log("[heal] 视觉诊断: 模型返回空内容, 跳过")
-        return ""
-    if len(text) > 2000:
-        text = text[:2000] + "\n...(诊断截断)"
-    log(f"[heal] 视觉诊断完成 ({len(text)} 字符)")
-    return text
-
-
-def _vision_diagnose_opencode(screenshot_path: str) -> str:
-    """免费路径: 用 OpenCode CLI 的 Zen 多模态模型诊断截图; 失败返回空串(降级为纯文本)。"""
-    path = Path(screenshot_path)
-    if not path.is_file():
-        log(f"[heal] 视觉诊断: 截图不存在 {screenshot_path}, 跳过")
-        return ""
-    try:
-        size = path.stat().st_size
-        if size > _VISION_MAX_IMAGE_BYTES:
-            log(f"[heal] 视觉诊断: 截图过大 {size} 字节, 跳过")
-            return ""
-    except Exception as exc:
-        log(f"[heal] 视觉诊断: 读取截图失败: {exc}")
-        return ""
-    try:
-        proc = subprocess.run(
-            [
-                _OPENCODE_CMD,
-                "run",
-                "--auto",
-                "--model",
-                _OPENCODE_VISION_MODEL,
-                "--dir",
-                str(_PROJECT_DIR),
-                _VISION_PROMPT,
-                "-f",
-                str(path),
-            ],
-            capture_output=True,
-            text=True,
-            timeout=_VISION_TIMEOUT_SEC,
-            cwd=_PROJECT_DIR,
-            start_new_session=True,
-            check=False,
-        )
-    except FileNotFoundError:
-        log("[heal] 视觉诊断: opencode 未安装, 降级为纯文本上下文")
-        return ""
-    except subprocess.TimeoutExpired:
-        log("[heal] 视觉诊断: opencode 调用超时, 降级为纯文本上下文")
-        return ""
-    if proc.returncode != 0:
-        tail = (proc.stderr or proc.stdout or "").strip()[:200]
-        log(f"[heal] 视觉诊断: opencode 退出码 {proc.returncode}: {tail}")
-        return ""
-    text = _strip_ansi(proc.stdout or "").strip()
     if not text:
         log("[heal] 视觉诊断: 模型返回空内容, 跳过")
         return ""
@@ -1029,58 +966,6 @@ def _run_pi_diag(
     return proc.stdout or "", ""
 
 
-def _run_opencode(bundle: str) -> str:
-    """无头调用 OpenCode 官方 CLI(Zen 免费模型)修复。返回 stdout(含结构化报告); 失败返回空串。
-
-    免费引擎不可用时**只记录并跳过**, 不回落付费引擎 —— 无人值守下不允许意外扣费。
-    """
-    try:
-        prompt_content = _PROMPT_FILE.read_text(encoding="utf-8")
-    except Exception as exc:
-        log(f"[heal] 读取提示词 {_PROMPT_FILE.name} 失败: {exc}")
-        return ""
-    task = f"{prompt_content}\n\n---\n\n{bundle}"
-    cmd = [
-        _OPENCODE_CMD,
-        "run",
-        "--auto",
-        "--model",
-        _OPENCODE_MODEL,
-        "--dir",
-        str(_PROJECT_DIR),
-        task,
-    ]
-    # proc 预声明: subprocess.run 抛 TimeoutExpired 时赋值未完成, 直接引用会 NameError
-    proc = None
-    try:
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=_budget_timeout(_OPENCODE_TIMEOUT_SEC),
-            cwd=_PROJECT_DIR,
-            start_new_session=True,
-            check=False,
-        )
-    except OSError as exc:
-        # WSL 的 PATH 含不可搜索目录时, 缺二进制可能报 PermissionError 而非 FileNotFoundError
-        log(
-            f"[heal] opencode 不可用({type(exc).__name__}: {exc}), "
-            "跳过 AI 自愈(免费引擎不可用, 不回落付费引擎)"
-        )
-        return ""
-    except subprocess.TimeoutExpired:
-        log(f"[heal] opencode 调用超时({_OPENCODE_TIMEOUT_SEC}s)")
-        if proc is not None:
-            _kill_proc_group(proc)
-        return ""
-    if proc.returncode != 0:
-        tail = (proc.stderr or proc.stdout or "")[:300]
-        log(f"[heal] opencode 退出码 {proc.returncode}: {tail}")
-        return ""
-    return _strip_ansi(proc.stdout or "")
-
-
 def _run_pi_engine(bundle: str) -> str:
     """
     占位文案由下方替换
@@ -1200,7 +1085,7 @@ def _run_agnes_parallel(bundle: str, max_workers: int = 2) -> str:
 def _run_agent(bundle: str) -> str:
     """免费引擎优先, 付费(deepseek)只作最后求助。
 
-    fallback 链 = 免费三兄弟(glm/agnes/opencode, 主引擎排第一) + 付费引擎押尾。
+    fallback 链 = 免费双引擎(glm/agnes, 主引擎排第一) + 付费引擎押尾。
     **免费全都修不了才求助 DeepSeek; 全部引擎都无产出才返回空串**(交由外层回滚)。
     这样既控住 API 成本, 又保住单点模型不可用(限流/余额/端点故障)时的兜底能力。
     """
@@ -1232,8 +1117,6 @@ def _run_engine(eng: str, bundle: str) -> str:
     """按引擎名分发到对应实现; agnes 先试并行子代理, 无产出再回退串行单代理。"""
     if eng == _ENGINE_PI:
         return _run_pi(bundle)
-    if eng == _ENGINE_OPENCODE:
-        return _run_opencode(bundle)
     if eng == _ENGINE_AGNES:
         out = _run_agnes_parallel(bundle)
         return out if out else _run_agnes(bundle)

@@ -3,7 +3,7 @@
   "auto_login": true,
   "block_resources": true,
   "engine": "chromium",
-  "browser_reuse": false,
+  "browser_reuse": true,
   "headless": true,
   "display": "",
   "accounts": [

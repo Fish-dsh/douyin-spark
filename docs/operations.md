@@ -7,7 +7,7 @@
 | `send_window` | object | `{ "start": "23:30", "end": "00:30" }` 允许发送时间段，跨天（如 `21:00–09:00`）也会正确处理；cron 在 00:00 运行必须保证该时刻在窗口内 |
 | `auto_login` | bool | `true` 时登录态失效会自动用 `.env` 账号密码重登 |
 | `block_resources` | bool | `true` 时屏蔽图片/视频等非关键资源，降低内存占用（默认 `true`） |
-| `browser_reuse` | bool | `true` 时所有待续好友共享单个浏览器实例，每好友仅新建 context/page，省冷启动；`false` 时每好友独立浏览器（默认 `false`，防内存累积崩溃） |
+| `browser_reuse` | bool | `true` 时所有待续好友共享单个浏览器实例，每好友仅新建 context/page，省冷启动；`false` 时每好友独立浏览器（默认 `true`；若内存累积严重可设 `false`，通过 `[mem:*]` 日志观察） |
 | `engine` | string | 固定 `"chromium"`（唯一支持的引擎） |
 | `friends` | array | **已废弃**，脚本固定自动发现，忽略此字段 |
 | `notify_cmd` | string | **可选**。健康检查（`health_check.py`）失败时执行的 shell 命令（如 webhook curl）。失败摘要通过环境变量 `HEALTH_FAIL_MSG` 传入；留空则不执行 |
@@ -57,7 +57,7 @@ cron 建议（板子，晚于 00:00 主任务）：
 | 找不到好友 | 未命中完整匹配时自动回退到模糊文本 / `title` / `data-name` 属性兜底；仍失败则该好友标记 fail 跳过，不中断其他好友 |
 | 火花状态误判 | 火花检测基于图标 class（灰=需续，正常=已续），若抖音改版导致误判，需更新 `spark_status.py` 的选择器；**置顶好友已强制续，不受该误判影响** |
 | 滑块验证 | 出现在密码自动登录时；脚本记录失败时间退避，下一次窗口重试 |
-| 内存不足 | 检查 swap/zram；确认 chromium 以 headless + 禁 GPU 启动；缩小 viewport；可试开 `browser_reuse: true` 共享浏览器减少并发进程（内存紧张时若出现页面累积，需观察 `runtime/spark.log` 的 `[mem:*]` 记录） |
+| 内存不足 | 检查 swap/zram；确认 chromium 以 headless + 禁 GPU 启动；缩小 viewport；默认已开 `browser_reuse: true` 共享浏览器，若仍不足可观察 `runtime/spark.log` 的 `[mem:*]` 记录判断是否需要降低 `browser_recycle_mem_mb` 阈值或设 `browser_reuse: false` |
 | 登录失效当天 | 自动重登失败当日不再重试（`runtime/login_state.json` 退避），记录 `last_fail`，次日窗口再试 |
 
 ## 维护
