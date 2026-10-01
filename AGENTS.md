@@ -21,6 +21,7 @@
 .venv/bin/python -m unittest discover -s tests -v   # 全量单测（254 项，已验证）
 ruff check .                                        # lint（配置见 ruff.toml，豁免项有注释）
 .venv/bin/python -m py_compile <file>               # 编译校验（自愈验证门禁用）
+.venv/bin/python tools/wlog.py check                # 记档对账：有状态类改动未记 WORKLOG 则退出 1
 .venv/bin/python src/health_check.py --quiet       # 健康检查：当日日志+state 校验，失败退出 1
 
 # 运行
@@ -63,6 +64,7 @@ ruff check .                                        # lint（配置见 ruff.toml
 - **cron 陷阱**：`run_cron.sh` 的 shell 逻辑承载了 cron 对 `%` 的解析规避；部署后必须 `chmod +x` 且属主 `orangepi:orangepi`（scp/覆盖会丢 x 位→cron 静默 Permission denied，无日志）。
 - **启动时机**：`send_window` 必须包住 cron 00:00 时刻；改运行时机配置要过「四方一致」（配置×代码×cron×文档）。
 - **板子操作**：`ssh orangepi "<命令>"` + `scp`——本机（Ubuntu WSL）`~/.ssh/config` 已配免密直连（Host orangepi，user@192.168.1.100，ControlPersist 复用）。需以 orangepi 身份写文件用 `runuser` 或事后 `chown`（root 无需 sudo）。板子 Python 3.11 vs 本机 3.14，版本相关改动需板子真机复验。**同步（本机 = 唯一正源，板子单向镜像）**：本机 commit 后 `git bundle create /tmp/spark-mirror.bundle --all && scp /tmp/spark-mirror.bundle orangepi:/tmp/` → 板子 `git -C /opt/douyin-spark fetch -q /tmp/spark-mirror.bundle "refs/heads/main:refs/remotes/localsrc/main" && git -C /opt/douyin-spark merge --ff-only refs/remotes/localsrc/main` → `ssh orangepi "chown -R orangepi:orangepi /opt/douyin-spark"`（cron 以 orangepi 跑，root 属主会挡住自愈改文件）。小改单文件也可直接 `scp <file> orangepi:/opt/douyin-spark/` 后同样 chown。板子离线时（ssh 超时）等板子上线后再同步。
+- **记档纪律（会话 32 立，机制而非自觉）**：动了**状态类文件**（`src/*.py`、根级 `.py`、`requirements.txt`、`config*.json`、`run_cron.sh`、`logrotate.conf`、`ruff.toml`）就必须在**同一轮**记 WORKLOG——`git commit` 后立刻 `.venv/bin/python tools/wlog.py add --session N --text "…"`。该工具做锚点唯一性校验 + 原子写，**禁止手搓 `text.replace()` 追加**（曾把相邻历史条目的尾句整段覆盖）。收尾前 `tools/wlog.py check` 须退出 0（1=有欠账，2=被拒/未配置）。动机查不真就 `tools/wlog.py stub` 留一行待补欠债，**不许编动机**。归因前先查 `%an/%cn` 与会话记录，别把改动推到别的 harness 头上。跨项目版本已做成 user-scoped skill `ai-project-memory-audit`（自带通用 `scripts/wlog.py`）——换项目用它审计+加固；**不用 git 钩子**（`.git/hooks` 不进仓库、跟着人走不了，且钩子会挡住无人值守的自愈提交）。
 
 ## 维护环境（pi）
 
@@ -71,9 +73,9 @@ ruff check .                                        # lint（配置见 ruff.toml
 | 操作 | 做法 |
 |---|---|
 | 板子执行命令 / 传文件 | `ssh orangepi "<命令>"`、`scp`（`~/.ssh/config` 免密直连；同步方式见上「板子操作」） |
-| 代码审查（完成前四问④） | 派 subagent 审查代理（给完整自包含 prompt），如会话 11b |
+| 代码审查（完成前五问④） | 派 subagent 审查代理（给完整自包含 prompt），如会话 11b |
 | 测试 / lint / 运行 | `.venv/bin/python ...`、`.venv/bin/ruff check .`（ruff 版本见 `requirements.txt`，已锁） |
-| 日志记录 | 按 WORKLOG 维护约定追加时间线条目 |
+| 日志记录 | **同轮**追加时间线条目：`.venv/bin/python tools/wlog.py add --session N --text "…"`（对账 `tools/wlog.py check`，补欠债 `stub`）；勿手搓字符串替换 |
 | 自愈 | `self_heal.py` 子进程调 **pi CLI**（本部署 `--provider deepseek --model deepseek-flash --thinking max`）；`"self_heal_engine"` 可切 glm/agnes 免费引擎。`SPARK_SELF_HEAL`/`self_heal` 可覆盖开关 |
 
 原则：**约定单一定义（板子免密直连、审查过门禁、时间口径北京时等），落地按环境选择工具**；WORKLOG 历史条目记录的是当时环境，操作提示以本表为准。
@@ -85,18 +87,19 @@ cp -r ~/projects/douyin-spark /tmp/spark-config-backup-$(date +%s)
 ls -dt /tmp/spark-config-backup-* | tail -n +6 | xargs rm -rf
 ```
 
-## 完成前四问（声称完成/请求部署前必过）
+## 完成前五问（声称完成/请求部署前必过）
 
 1. **配置/时机**：四方一致（配置×代码×cron×文档）？时机命中？
 2. **逆场景**：什么场景会绕过验证或门禁（如网络 TimeoutError 不进重试链 / 验证子进程触发同签名递归自愈 / 先重改后重试顺序错）？
 3. **文档**：需同步？是否与实现矛盾？
 4. **审查门槛**：>30 行 / 配置联动 / 关键路径 → 派 subagent 审查代理（给完整自包含 prompt），重点查「配置-代码联动」「逆场景绕过」盲区。
+5. **记档**：本轮动过状态类文件吗？已在同一轮落 WORKLOG 动机+结论？`tools/wlog.py check` 退出 0？（漏记的根因永远是「留到以后再写」）
 
 ## 本机（WSL）不做生产监控
 
 板子才是生产：本机无 cron，`runtime/state.json` 日期不会自动跟当天 → 在本机手动跑 `src/health_check.py` 会判 FAIL 并**真实执行 notify_cmd 推送告警**。健康检查只在板子跑；本机调试用 `--dry-run`/单测，勿在本机跑 `src/health_check.py`。
 
-**小改动（≤30 行、行为零变化）可逐项声明「不涉及①/②/③/④」替代；涉及四项任一必须显式给结论。**
+**小改动（≤30 行、行为零变化）可逐项声明「不涉及①/②/③/④」替代；但⑤记档不适用此豁免——动了状态类文件就必须同轮记档。涉及五项任一必须显式给结论。**
 
 ## 常见故障速查
 

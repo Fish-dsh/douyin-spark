@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -302,6 +303,38 @@ class TestXvfbCheck(unittest.TestCase):
             ok, msg = health_check.check_xvfb_display()
         self.assertFalse(ok)
         self.assertIn("xvfb", msg)
+
+
+class TestWorklogDriftCheck(unittest.TestCase):
+    """记档对账项: 默认关(板子开了会被自愈基线刷成天天误报)。"""
+
+    def test_disabled_by_default(self):
+        with patch.dict(os.environ, {}, clear=True):
+            ok, msg = health_check.check_worklog_drift()
+        self.assertTrue(ok)
+        self.assertIn("未启用", msg)
+
+    def test_enabled_but_tool_missing_skips(self):
+        with tempfile.TemporaryDirectory() as tmpd:
+            with (
+                patch.dict(os.environ, {"HEALTH_WORKLOG_DRIFT": "1"}),
+                patch("src.health_check.BASE_DIR", Path(tmpd)),
+            ):
+                ok, msg = health_check.check_worklog_drift()
+            self.assertTrue(ok)
+            self.assertIn("跳过", msg)
+
+    def test_enabled_reports_debt_as_fail(self):
+        proc = MagicMock(
+            returncode=1, stdout="", stderr="  - 2026-10-02 abc123 refactor: 换引擎"
+        )
+        with (
+            patch.dict(os.environ, {"HEALTH_WORKLOG_DRIFT": "1"}),
+            patch("src.health_check.subprocess.run", return_value=proc),
+        ):
+            ok, msg = health_check.check_worklog_drift()
+        self.assertFalse(ok)
+        self.assertIn("abc123", msg)
 
 
 if __name__ == "__main__":
