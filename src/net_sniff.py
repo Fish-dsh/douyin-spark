@@ -1,10 +1,14 @@
-"""网络层旁路嗅探：被动捕获抖音 IM 相关 JSON 响应与 WS 文本帧样本。
+"""网络层旁路嗅探：被动捕获抖音 IM 相关 JSON 响应与 WS 帧, 定位为诊断金丝雀。
 
 动机(2026-10-03 调研): 同类抓取项目里, 杀死链路的往往不是 DOM 改版而是私有
-API 轮换; 反过来, 我们 DOM 链路的唯一单点依赖(混淆类名)正可以用『读取站点
-自己拉取的结构化数据』来绕开——page.on("response")/websocket 监听零签名逆向、
-近零额外内存, 是业界 adopt 榜首位。本模块第一期为纯旁路采集(不改变任何现有
-行为), 样本落 runtime/network_samples/ 供离线分析与后续 network 提取策略开发。
+API 轮换; 反过来, 我们 DOM 链路的单点依赖(混淆类名)理论上可用『读取站点自拉的
+结构化数据』绕开。实盘判定(2026-10-03 板端两跑): 抖音 chat 的**实时会话列表+
+火花天数走 frontier-im WS 的二进制 protobuf**, HTTP 侧只有 im/user/info(身份,
+无火花态)与 im/strategy/config(静态资源)。故网络路径**不能**作为发现主策略
+(逆向 protobuf = 私有 API 军备竞赛, 1.5GB cron 盒维护成本高且 ToS 风险大, 正是
+调研中 IG/TikTok 抓取潮的死因); 抗改版主策略仍是 spark_status 的结构性 DOM+
+React fiber。本嗅探器保留为**诊断金丝雀**: 存下 IM bootstrap 样本+枚举 API 面,
+若抖音哪天把会话数据改回明文 JSON, 可第一时间察觉并升级。全被动, 异常吞掉。
 """
 
 from __future__ import annotations
@@ -20,13 +24,21 @@ from logutil import log
 from .config import RUNTIME_DIR
 
 # URL 信号: 只关心 IM/会话相关请求, 其余一概不看
+# 2026-10-03 实盘判定: 抖音 chat 的实时会话列表+火花天数走 frontier-im WS 的
+# 二进制 protobuf, HTTP 侧(imapi get_conversation_list / im/user/info)多为身份
+# 或静态资源。故本嗅探器定位为『诊断金丝雀』(存下 IM bootstrap, 若哪天改回
+# 明文 JSON 可第一时间察觉), 不作为发现主策略(逆向 protobuf = 私有 API 军备竞赛,
+# 1.5GB cron 盒不值得, 且 ToS 风险高)。
 _URL_PAT = re.compile(
-    r"(?i)(conversation|session_list|sessionlist|/im[/.-]|streak|spark|flame|friend)"
+    r"(?i)(conversation|session_list|sessionlist|/im[/.-]|imapi|/v1/message|"
+    r"streak|spark|flame|friend|/v1/stranger)"
 )
 # 端点枚举信号: 比 _URL_PAT 更宽, 用于观察期一次性摸清 API 面
-_ENDPOINT_PAT = re.compile(r"(?i)(/im/|/aweme/|conversation|session_list|message)")
+_ENDPOINT_PAT = re.compile(r"(?i)(/im/|/aweme/|imapi|/v1/|conversation|message)")
 # 响应体信号: 命中 URL 后再看正文前缀, 双保险防止误采无关 JSON
-_BODY_HINT = re.compile(r"(?i)(conversation|streak|spark|flame|nickname|session)")
+_BODY_HINT = re.compile(
+    r"(?i)(conversation|streak|spark|flame|nickname|session|core_data|remark_name)"
+)
 
 _MAX_BODY_BYTES = 256 * 1024  # 单条样本上限
 _MAX_PAYLOADS = 80  # 单会话采集条数上限
