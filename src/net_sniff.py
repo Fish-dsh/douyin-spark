@@ -13,6 +13,7 @@ import json
 import re
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import urlparse
 
 from logutil import log
 
@@ -22,6 +23,8 @@ from .config import RUNTIME_DIR
 _URL_PAT = re.compile(
     r"(?i)(conversation|session_list|sessionlist|/im[/.-]|streak|spark|flame|friend)"
 )
+# 端点枚举信号: 比 _URL_PAT 更宽, 用于观察期一次性摸清 API 面
+_ENDPOINT_PAT = re.compile(r"(?i)(/im/|/aweme/|conversation|session_list|message)")
 # 响应体信号: 命中 URL 后再看正文前缀, 双保险防止误采无关 JSON
 _BODY_HINT = re.compile(r"(?i)(conversation|streak|spark|flame|nickname|session)")
 
@@ -53,6 +56,11 @@ class NetSniffer:
         self.recorded = 0
         self.responses_seen = 0
         self.ws_frames_seen = 0
+        # 诊断: URL 命中但被过滤/失败的记录(去重, 封顶)与 WS 连接清单
+        self.misses: list[str] = []
+        self.ws_urls: list[str] = []
+        # 端点枚举: 所有 IM/aweme 相关 xhr/fetch 的 path(去 query), 供一次性摸清 API 面
+        self.endpoints: set[str] = set()
         self._parsed: list[dict] = []  # {url, kind, obj}
         self._file: Path | None = None
 
@@ -64,6 +72,10 @@ class NetSniffer:
         # 暴露给发现链路(spark_status)与调度器
         page._spark_sniffer = self
 
+    def _miss(self, reason: str, url: str) -> None:
+        if len(self.misses) < 40:
+            self.misses.append(f"{reason} {url[:120]}")
+
     # ---- 事件处理(全部防御式) ----
 
     def _on_response(self, resp) -> None:
@@ -71,16 +83,29 @@ class NetSniffer:
             if self.recorded >= _MAX_PAYLOADS:
                 return
             url = resp.url or ""
+            rt = resp.request.resource_type or ""
+            if rt not in ("xhr", "fetch", "document"):
+                return
+            if _ENDPOINT_PAT.search(url) and len(self.endpoints) < 60:
+                p = urlparse(url)
+                self.endpoints.add(f"{rt} {p.netloc}{p.path}")
             if not _URL_PAT.search(url):
                 return
-            if (resp.request.resource_type or "") not in ("xhr", "fetch", "document"):
-                return
             self.responses_seen += 1
-            body = resp.body()
-            if not body or len(body) > _MAX_BODY_BYTES:
+            try:
+                body = resp.body()
+            except Exception as exc:
+                self._miss(f"body失败({type(exc).__name__})", url)
+                return
+            if not body:
+                self._miss("空body", url)
+                return
+            if len(body) > _MAX_BODY_BYTES:
+                self._miss(f"超大body({len(body)}B)", url)
                 return
             text = body.decode("utf-8", "ignore")
             if not _BODY_HINT.search(text[:2000]):
+                self._miss("body无信号", url)
                 return
             self._record("resp", url, text)
         except Exception:
@@ -88,13 +113,18 @@ class NetSniffer:
 
     def _on_ws(self, ws) -> None:
         try:
+            if len(self.ws_urls) < 20 and ws.url not in self.ws_urls:
+                self.ws_urls.append(ws.url)
 
             def _frame(frame):
                 try:
                     if self.recorded >= _MAX_PAYLOADS:
                         return
                     self.ws_frames_seen += 1
-                    text = frame.text
+                    try:
+                        text = frame.text
+                    except Exception:
+                        return  # 二进制帧(protobuf), 文本嗅探不覆盖
                     if not text or len(text) > _MAX_BODY_BYTES:
                         return
                     if not _URL_PAT.search(ws.url or "") and not _BODY_HINT.search(
@@ -162,6 +192,13 @@ class NetSniffer:
             f"记录 {self.recorded} 条样本"
             + (f" -> {self._file.name}" if self._file else "(无样本落盘)")
         )
+
+    def diagnostics(self) -> list[str]:
+        """观察期专用: 端点清单 + WS 连接 + 过滤原因, 每类封顶若干行。"""
+        lines = [f"endpoint: {e}" for e in sorted(self.endpoints)[:40]]
+        lines += [f"ws: {u}" for u in self.ws_urls[:10]]
+        lines += [f"miss: {m}" for m in self.misses[:20]]
+        return lines
 
 
 def sniff_report(page) -> None:
