@@ -30,6 +30,7 @@ from .config import (
 from .debug import dump_page
 from .discovery import HealRetryFailed, RenderHangDetected, discover_pending_friends
 from .finder import page_render_state, wait_chat_list, wait_chat_ui
+from .net_sniff import sniff_report
 from .self_heal import self_heal
 from .sender import click_friend, confirm_send, send_message, send_sticker
 from .session import (
@@ -307,6 +308,7 @@ def _discover_with_hang_retry(
                     "(发现失败将走 AI 自愈)"
                 )
             pending = discover_pending_friends(page, cfg, state, today, force, dry_run)
+            sniff_report(page)
             if pending:
                 save_session_state(context, account, tag=" (发现阶段)")
             close_session(browser, context)
