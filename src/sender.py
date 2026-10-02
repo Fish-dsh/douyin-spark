@@ -40,9 +40,29 @@ _JS_BOX_EMPTY = """
 
 _JS_LAST_MSG = """
 () => {
-  const list = document.querySelector('[class*="messageMessageListlist"]');
+  let list = document.querySelector(
+    '[class*="messageMessageListlist"], [class*="messageMessageList"], [class*="MessageList"], [data-e2e*="message-list"]');
+  if (!list) {
+    // 结构兜底: 类名失效时取右侧最大滚动容器(消息区), 排除左侧会话栏
+    let best = null;
+    for (const d of document.querySelectorAll('div')) {
+      const st = window.getComputedStyle(d);
+      if (st.overflowY !== 'auto' && st.overflowY !== 'scroll') continue;
+      const r = d.getBoundingClientRect();
+      if (d.scrollHeight <= d.clientHeight + 50 || r.height < 200) continue;
+      if (r.left < window.innerWidth * 0.2) continue;
+      const score = d.scrollHeight * r.width;
+      if (!best || score > best.score) best = {el: d, score};
+    }
+    list = best ? best.el : null;
+  }
   if (!list) return '';
-  const boxes = list.querySelectorAll('[class*="messageMessageBoxmessageBox"]');
+  let boxes = list.querySelectorAll(
+    '[class*="messageMessageBoxmessageBox"], [class*="messageMessageBox"], [class*="MessageBox"], [class*="bubble"]');
+  if (!boxes.length) {
+    const kids = [...list.children].filter(e => (e.innerText || '').trim() || e.querySelector('img[alt], img[title]'));
+    if (kids.length) boxes = [kids[kids.length - 1]];
+  }
   if (!boxes.length) return '';
   const n = boxes[boxes.length - 1];
   const parts = [];
@@ -50,7 +70,8 @@ _JS_LAST_MSG = """
     const alt = el.getAttribute('alt') || el.getAttribute('title');
     if (alt) parts.push(alt);
   }
-  const txtEl = n.querySelector('[class*="TextMessageTexttextInnerContent"], [class*="MessageItemTextbubbleTextContent"]');
+  const txtEl = n.querySelector(
+    '[class*="TextMessageTexttextInnerContent"], [class*="MessageItemTextbubbleTextContent"], [class*="bubbleText"], [data-e2e*="message"]');
   if (txtEl && (txtEl.innerText || '').trim()) parts.push(txtEl.innerText.trim());
   const raw = (n.innerText || n.textContent || '').trim();
   if (raw && !parts.length) parts.push(raw);
@@ -267,24 +288,46 @@ def send_sticker(page: Page, sticker_name: str) -> tuple:
         const editable = document.querySelector('[contenteditable="true"]');
         if (!editable) return null;
         const ir = editable.getBoundingClientRect();
-        for (const svg of document.querySelectorAll('svg')) {
-            const r = svg.getBoundingClientRect();
-            if (Math.abs(r.y - ir.y) < 40 && r.x > ir.right - 5
-                && r.width > 15 && r.width < 40) {
-                const p = svg.parentElement;
-                const cls = p ? (p.className || '').toString() : '';
-                if (/upload|file/i.test(cls)) continue;
+        // 语义锚点优先: title/aria-label/data-e2e 比混淆类名与像素位置更抗改版
+        for (const el of document.querySelectorAll('[title], [aria-label], [data-e2e]')) {
+            const m = ((el.getAttribute('title') || '') + '|' +
+                       (el.getAttribute('aria-label') || '') + '|' +
+                       (el.getAttribute('data-e2e') || '')).toLowerCase();
+            if (!/表情|emoji/.test(m)) continue;
+            const r = el.getBoundingClientRect();
+            if (r.width > 0 && r.height > 0 && r.y > ir.y - 200) {
                 return {x: Math.round(r.x + r.width / 2),
                         y: Math.round(r.y + r.height / 2)};
+            }
+        }
+        // 像素启发兜底: 先 svg 后 img, 容忍度放宽
+        for (const sel of ['svg', 'img']) {
+            for (const el of document.querySelectorAll(sel)) {
+                const r = el.getBoundingClientRect();
+                if (Math.abs(r.y - ir.y) < 60 && r.x > ir.right - 5
+                    && r.width >= 12 && r.width <= 48) {
+                    const p = el.parentElement;
+                    const cls = p ? (p.className || '').toString() : '';
+                    if (/upload|file/i.test(cls)) continue;
+                    return {x: Math.round(r.x + r.width / 2),
+                            y: Math.round(r.y + r.height / 2)};
+                }
             }
         }
         return null;
     }"""
     JS_FIND_STICKER = """(name) => {
-        const panel = document.querySelector('[class*="emojiPanel"]');
-        if (!panel) return {error: 'panel_not_found'};
-        const items = panel.querySelectorAll(
-            '[class*="emojiItem"]:not([class*="Desc"])');
+        const panel = document.querySelector(
+            '[class*="emojiPanel"], [class*="stickerPanel"], [data-e2e*="emoji"]');
+        let items = [];
+        if (panel) {
+            items = panel.querySelectorAll('[class*="emojiItem"]:not([class*="Desc"])');
+        }
+        if (!items.length) {
+            // 面板类名失效: 全页搜索表情项(仅面板打开时才有可见尺寸)
+            items = document.querySelectorAll(
+                '[class*="emojiItem"]:not([class*="Desc"]), [class*="stickerItem"]');
+        }
         for (const item of items) {
             if ((item.innerText || '').trim().includes(name)) {
                 const r = item.getBoundingClientRect();
@@ -297,16 +340,30 @@ def send_sticker(page: Page, sticker_name: str) -> tuple:
         return {error: 'sticker_not_found'};
     }"""
     JS_PANEL_VISIBLE = """() => {
-        const p = document.querySelector('[class*="emojiPanel"]');
-        if (!p) return false;
-        const r = p.getBoundingClientRect();
-        return r.width > 100 && r.height > 100;
+        for (const p of document.querySelectorAll(
+            '[class*="emojiPanel"], [class*="stickerPanel"], [data-e2e*="emoji"]')) {
+            const r = p.getBoundingClientRect();
+            if (r.width > 100 && r.height > 100) return true;
+        }
+        let n = 0;
+        for (const it of document.querySelectorAll('[class*="emojiItem"], [class*="stickerItem"]')) {
+            const r = it.getBoundingClientRect();
+            if (r.width > 0 && r.height > 0 && ++n >= 8) return true;
+        }
+        return false;
     }"""
     JS_PANEL_CLOSED = """() => {
-        const p = document.querySelector('[class*="emojiPanel"]');
-        if (!p) return true;
-        const r = p.getBoundingClientRect();
-        return r.width < 10;
+        for (const p of document.querySelectorAll(
+            '[class*="emojiPanel"], [class*="stickerPanel"], [data-e2e*="emoji"]')) {
+            const r = p.getBoundingClientRect();
+            if (r.width >= 100 && r.height >= 100) return false;
+        }
+        let n = 0;
+        for (const it of document.querySelectorAll('[class*="emojiItem"], [class*="stickerItem"]')) {
+            const r = it.getBoundingClientRect();
+            if (r.width > 0 && r.height > 0 && ++n >= 8) return false;
+        }
+        return true;
     }"""
 
     try:
@@ -325,7 +382,7 @@ def send_sticker(page: Page, sticker_name: str) -> tuple:
 
         try:
             page.wait_for_selector(
-                '[class*="emojiItem"]:not([class*="Desc"])',
+                '[class*="emojiItem"]:not([class*="Desc"]), [class*="stickerItem"]',
                 state="visible",
                 timeout=5000,
             )

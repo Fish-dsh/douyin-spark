@@ -41,12 +41,13 @@ def _item(
     return d
 
 
-def _mock_eval(page, class_r=None, text_r=None, icon_r=None):
+def _mock_eval(page, class_r=None, text_r=None, icon_r=None, generic_r=None):
     """Route page.evaluate calls by detecting method marker in JS string."""
     from src.spark_status import (
         _JS_DISCOVER_BY_CLASS,
         _JS_DISCOVER_BY_ICON,
         _JS_DISCOVER_BY_TEXT,
+        _JS_DISCOVER_GENERIC,
     )
 
     def side(js):
@@ -56,6 +57,8 @@ def _mock_eval(page, class_r=None, text_r=None, icon_r=None):
             return text_r or []
         if js.strip() == _JS_DISCOVER_BY_ICON.strip():
             return icon_r or []
+        if js.strip() == _JS_DISCOVER_GENERIC.strip():
+            return generic_r or []
         if "commonStreakstreakContainer" in js and "length" in js:
             return 1
         return None
@@ -121,8 +124,6 @@ class TestRunDiscover(unittest.TestCase):
         n = [0]
 
         def side(js):
-            if "commonStreakstreakContainer" in js and "length" in js:
-                return 1
             if js.strip() == _JS_DISCOVER_BY_CLASS.strip():
                 n[0] += 1
                 raise RuntimeError("class DOM changed")
@@ -130,6 +131,8 @@ class TestRunDiscover(unittest.TestCase):
                 return [_item("T", method="text")]
             if js.strip() == _JS_DISCOVER_BY_ICON.strip():
                 return []
+            if "commonStreakstreakContainer" in js and "length" in js:
+                return 1
             return None
 
         self.page.evaluate.side_effect = side
@@ -157,6 +160,29 @@ class TestRunDiscover(unittest.TestCase):
         items = _run_discover(self.page)
         self.assertEqual(len(items), 1)
         self.assertEqual(items[0]["method"], "icon")
+
+    def test_generic_fills_when_class_names_dead(self):
+        # 类名整体失效时, 结构兜底策略必须仍能发现好友
+        _mock_eval(
+            self.page,
+            class_r=[],
+            text_r=[],
+            icon_r=[],
+            generic_r=[_item("G", method="generic")],
+        )
+        items = _run_discover(self.page)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["method"], "generic")
+
+    def test_class_wins_over_generic(self):
+        _mock_eval(
+            self.page,
+            class_r=[_item("X", method="class")],
+            generic_r=[_item("X", method="generic")],
+        )
+        items = _run_discover(self.page)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["method"], "class")
 
 
 class TestDiscoverFriendsWithSpark(unittest.TestCase):
@@ -236,6 +262,23 @@ class TestJsSelectorConsistency(unittest.TestCase):
 
         self.assertIn("closest", _JS_DISCOVER_BY_ICON)
         self.assertIn("conversationConversationItemwrapper", _JS_DISCOVER_BY_ICON)
+
+    def test_generic_js_free_of_obfuscated_class_names(self):
+        # 结构兜底策略的价值就在于不锚定混淆类名; 若引入即失去抗改版意义
+        from src.spark_status import _JS_DISCOVER_GENERIC
+
+        for banned in (
+            "conversationConversationItem",
+            "commonStreak",
+            "isStickOnTop",
+        ):
+            self.assertNotIn(banned, _JS_DISCOVER_GENERIC)
+
+    def test_generic_has_streak_keywords(self):
+        from src.spark_status import _JS_DISCOVER_GENERIC
+
+        for kw in ("flame", "fire", "streak", "spark"):
+            self.assertIn("'" + kw + "'", _JS_DISCOVER_GENERIC)
 
 
 if __name__ == "__main__":
