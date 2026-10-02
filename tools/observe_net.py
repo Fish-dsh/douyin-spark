@@ -79,6 +79,9 @@ def main() -> None:
             print(f"会话已开, 停留 {args.wait}s 采集流量…")
             page.wait_for_timeout(args.wait * 1000)
             print(f"[sniff] {sniffer.summary()}")
+            print("== 诊断 ==")
+            for d in sniffer.diagnostics():
+                print(f"  {d}")
             for item in sniffer.parsed_payloads():
                 url = item["url"]
                 hits = _walk(item["obj"])
