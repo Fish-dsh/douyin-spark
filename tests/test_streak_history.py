@@ -33,14 +33,18 @@ class TestCoverage(unittest.TestCase):
         hf.write_text(json.dumps(records, ensure_ascii=False), encoding="utf-8")
 
     def test_recent_renewed_only_discovered_and_sent(self):
+        from datetime import datetime, timedelta
+
+        d1 = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
+        d2 = (datetime.now() - timedelta(days=2)).strftime("%Y-%m-%d")
         self._write_history(
             {
-                "2026-09-29": {
+                d1: {
                     "discovered": ["甲", "乙"],
                     "sent": ["甲"],
                     "failed": ["乙"],
                 },
-                "2026-09-28": {
+                d2: {
                     "discovered": ["丙"],
                     "sent": ["丙"],
                     "failed": [],
@@ -48,7 +52,7 @@ class TestCoverage(unittest.TestCase):
             }
         )
         names = streak_history.recent_renewed_friends("main", days=3)
-        # 按日期升序(09-28 丙 在 09-29 甲 之前), 只 discovered∩sent, 已漏发的乙不算
+        # 按日期升序(d2 丙 在 d1 甲 之前), 只 discovered∩sent, 已漏发的乙不算
         self.assertEqual(names, ["丙", "甲"], "只 discovered∩sent, 已漏发的乙不算")
 
     def test_recent_renewed_excludes_today(self):
@@ -61,9 +65,12 @@ class TestCoverage(unittest.TestCase):
         self.assertEqual(streak_history.recent_renewed_friends("main", days=3), [])
 
     def test_check_recent_coverage_missing(self):
+        from datetime import datetime, timedelta
+
+        d1 = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
         self._write_history(
             {
-                "2026-09-29": {
+                d1: {
                     "discovered": ["甲", "乙"],
                     "sent": ["甲", "乙"],
                     "failed": [],
@@ -74,9 +81,10 @@ class TestCoverage(unittest.TestCase):
         self.assertEqual(missing, ["乙"])
 
     def test_check_recent_coverage_sent_today_not_missing(self):
-        self._write_history(
-            {"2026-09-29": {"discovered": ["甲"], "sent": ["甲"], "failed": []}}
-        )
+        from datetime import datetime, timedelta
+
+        d1 = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
+        self._write_history({d1: {"discovered": ["甲"], "sent": ["甲"], "failed": []}})
         # 今日已发送的也不算缺失(today_seen 传入含已发送名单)
         self.assertEqual(streak_history.check_recent_coverage("main", ["甲"]), [])
 
