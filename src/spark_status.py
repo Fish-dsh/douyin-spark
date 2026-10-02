@@ -6,6 +6,10 @@
   1. CSS 类名选择器 (conversationConversationItem + commonStreak*)
   2. 文本特征兜底 (火焰图标 src 关键词 + 数字徽标 + 名字定位)
   3. 通用火焰图标扫描 (任何 img/svg src 含 flame/fire/streak 等)
+  4. 结构性兜底 (不依赖任何混淆类名: 火焰 src 关键词 + 头像 img[alt] + 祖先遍历)
+
+注意: 策略 1-3 全部锚定 conversationConversationItemwrapper 等混淆类名,
+抖音一次类名重命名会同时打掉三条兜底; 策略 4 是类名失效时唯一存活的发现路径。
 
 对外接口:
     discover_friends_with_spark(page) -> list[dict]
@@ -19,7 +23,7 @@ from logutil import log
 
 
 class SparkDiscoveryError(Exception):
-    """火花发现的三条检测策略( CSS class / 文字特征 / 图标扫描 )全部未命中。
+    """火花发现的四条检测策略( CSS class / 文字特征 / 图标扫描 / 结构兜底 )全部未命中。
 
     用于向 spark.py 传递「疑似抖音页面改版导致选择器失效」的信号,
     从而触发 AI 自愈( self_heal )去更新选择器。
@@ -165,6 +169,78 @@ _JS_DISCOVER_BY_ICON = """
 }
 """
 
+_JS_DISCOVER_GENERIC = """
+() => {
+    // 结构性兜底策略: 不依赖任何混淆类名, 只锚定两类稳定信号——
+    //   a) 火焰图标的资源 URL 含 flame/fire/streak/spark 关键词
+    //   b) 会话行头像 img 的 alt 属性即好友昵称
+    // 从火焰图标向上遍历祖先找到包含头像的『行』, 提取 name/streakNum/isPinned。
+    // 名字取不到时补充 React fiber 遍历: 组件 props 里的昵称不依赖类名与 alt。
+    const KEYWORDS = ['flame', 'fire', 'streak', 'spark'];
+    const out = [];
+    const nameFromFiber = (row) => {
+        const keys = Object.keys(row);
+        let fk = null;
+        for (const k of keys) {
+            if (k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$')) { fk = k; break; }
+        }
+        if (!fk) return '';
+        let f = row[fk];
+        for (let i = 0; i < 12 && f; i++) {
+            const p = f.memoizedProps || {};
+            for (const key of ['nickname', 'nickName', 'title', 'remark', 'name']) {
+                const v = p[key];
+                if (typeof v === 'string' && v.trim() && v.length <= 30
+                    && !/^[0-9\\s]+$/.test(v) && !v.includes('火花')
+                    && !/^(头像|avatar|图片)$/i.test(v)) return v.trim();
+            }
+            f = f.return;
+        }
+        return '';
+    };
+    const urlOf = (el) =>
+        ((el.src && typeof el.src === 'string' ? el.src : '') ||
+         el.getAttribute('src') || el.getAttribute('href') || '').toLowerCase();
+    const icons = [];
+    for (const el of document.querySelectorAll('img, image, use')) {
+        const u = urlOf(el);
+        if (u && KEYWORDS.some(k => u.includes(k))) icons.push({el, u});
+    }
+    for (const item of icons) {
+        const icon = item.el;
+        const iconUrl = item.u;
+        let row = null;
+        let fiberRow = null;
+        let node = icon.parentElement;
+        for (let depth = 0; depth < 8 && node; depth++) {
+            if (node.querySelector('img[alt]')) { row = node; break; }
+            if (!fiberRow && Object.keys(node).some(k => k.startsWith('__react'))) fiberRow = node;
+            node = node.parentElement;
+        }
+        if (!row) row = fiberRow;
+        if (!row) continue;
+        let name = '';
+        for (const av of row.querySelectorAll('img[alt]')) {
+            const a = (av.alt || '').trim();
+            if (a && a.length <= 30 && !/^(头像|avatar|图片)$/i.test(a)) { name = a; break; }
+        }
+        if (!name) name = nameFromFiber(row);
+        if (!name) continue;
+        let streakNum = 0;
+        for (const el of row.querySelectorAll('*')) {
+            if (el.children.length) continue;
+            const t = (el.textContent || '').trim();
+            if (/^[0-9]{1,4}$/.test(t)) { streakNum = parseInt(t, 10); break; }
+        }
+        const cls = (row.className || '').toString();
+        const isPinned = /stick|pinned/i.test(cls);
+        out.push({name, hasStreak: true, iconSrc: iconUrl.split('/').pop(),
+                  streakNum, method: 'generic', isPinned});
+    }
+    return out;
+}
+"""
+
 _JS_SCROLL_LIST = """
 () => {
     const candidates = document.querySelectorAll(
@@ -190,7 +266,9 @@ _JS_SCROLL_LIST = """
 """
 
 _JS_STREAK_COUNT = (
-    "() => document.querySelectorAll('[class*=\"commonStreakstreakContainer\"]').length"
+    "() => document.querySelectorAll("
+    '\'[class*="commonStreakstreakContainer"], img[src*="flame"], '
+    'img[src*="fire"], img[src*="streak"], img[src*="spark"]\').length'
 )
 
 
@@ -223,48 +301,36 @@ def _classify_icon(icon_src: str) -> str:
     return "active"
 
 
+_DISCOVERY_STRATEGIES = [
+    ("class", _JS_DISCOVER_BY_CLASS),
+    ("text", _JS_DISCOVER_BY_TEXT),
+    ("icon", _JS_DISCOVER_BY_ICON),
+    ("generic", _JS_DISCOVER_GENERIC),
+]
+
+
 def _run_discover(page) -> list[dict]:
     seen: dict[str, dict] = {}
     methods_used: list[str] = []
 
-    try:
-        items = page.evaluate(_JS_DISCOVER_BY_CLASS)
-        if items:
-            methods_used.append("class")
-            for item in items:
-                if item.get("hasStreak") or item.get("isPinned"):
-                    seen[item["name"]] = item
-    except Exception:
-        pass
+    for method, js in _DISCOVERY_STRATEGIES:
+        try:
+            items = page.evaluate(js)
+        except Exception:
+            continue
+        if not items or not isinstance(items, list):
+            continue
+        methods_used.append(method)
+        for item in items:
+            if (item.get("hasStreak") or item.get("isPinned")) and item[
+                "name"
+            ] not in seen:
+                seen[item["name"]] = item
 
-    try:
-        items = page.evaluate(_JS_DISCOVER_BY_TEXT)
-        if items:
-            methods_used.append("text")
-            for item in items:
-                if (item.get("hasStreak") or item.get("isPinned")) and item[
-                    "name"
-                ] not in seen:
-                    seen[item["name"]] = item
-    except Exception:
-        pass
-
-    try:
-        items = page.evaluate(_JS_DISCOVER_BY_ICON)
-        if items:
-            methods_used.append("icon")
-            for item in items:
-                if (item.get("hasStreak") or item.get("isPinned")) and item[
-                    "name"
-                ] not in seen:
-                    seen[item["name"]] = item
-    except Exception:
-        pass
-
-    if not seen and not methods_used:
-        log("[spark] 所有检测策略均未找到火花 (CSS/文本/图标全部未命中)")
+    if not methods_used:
+        log("[spark] 所有检测策略均未找到火花 (CSS/文本/图标/结构 全部未命中)")
         raise SparkDiscoveryError(
-            "火花检测三策略( CSS class / 文字特征 / 图标扫描 )全部未命中, "
+            "火花检测四策略( CSS class / 文字特征 / 图标扫描 / 结构兜底 )全部未命中, "
             "疑似抖音页面改版导致选择器失效"
         )
 
