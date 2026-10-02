@@ -160,15 +160,30 @@ class TestHealableErrors(unittest.TestCase):
         self.assertIn(BrokenPipeError, _HEALABLE_ERRORS)
 
 
+def _guard_real_heal_side_effects(test: unittest.TestCase) -> None:
+    """打桩 process_account 收尾三条真实链路: streak_gap 触发、P5 覆盖门禁、历史写盘。
+
+    未打桩时测试会读写真实 runtime/, 覆盖缺失分支还会走真实 self_heal
+    并在本仓库打出 heal 基线脏提交(2026-09-30 / 2026-10-03 两次实测)。
+    """
+    for target, kwargs in (
+        (
+            "src.scheduler.streak_history.trigger_if_gap_detected",
+            {"return_value": False},
+        ),
+        ("src.scheduler.streak_history.check_recent_coverage", {"return_value": []}),
+        ("src.scheduler.streak_history.save_daily_record", {}),
+    ):
+        patcher = patch(target, **kwargs)
+        patcher.start()
+        test.addCleanup(patcher.stop)
+
+
 class TestRunArgumentParsing(unittest.TestCase):
     def setUp(self):
-        # 防真实自愈: 用例会走到 process_account 末尾 streak_gap 检查,
-        # 未打桩时会读真实 runtime 触发真实自愈(2026-09-30 实测打出脏提交)
-        patcher_gap = patch(
-            "src.scheduler.streak_history.trigger_if_gap_detected", return_value=False
-        )
-        patcher_gap.start()
-        self.addCleanup(patcher_gap.stop)
+        # 防真实自愈: 用例会走到 process_account 的 streak_gap/覆盖门禁/历史写盘,
+        # 未打桩时会读写真实 runtime 并打出脏提交(2026-09-30 与 2026-10-03 两次实测)
+        _guard_real_heal_side_effects(self)
 
     @patch("src.scheduler.sync_playwright")
     def test_force_flag(self, mock_playwright):
@@ -219,13 +234,9 @@ class TestRunBrowserReuse(unittest.TestCase):
         patcher_wait_list = patch("src.scheduler.wait_chat_list", return_value=True)
         patcher_wait_list.start()
         self.addCleanup(patcher_wait_list.stop)
-        # 防真实自愈: 用例会走到 process_account 末尾 streak_gap 检查,
-        # 未打桩时会读真实 runtime 触发真实自愈(2026-09-30 实测打出脏提交)
-        patcher_gap = patch(
-            "src.scheduler.streak_history.trigger_if_gap_detected", return_value=False
-        )
-        patcher_gap.start()
-        self.addCleanup(patcher_gap.stop)
+        # 防真实自愈: 用例会走到 process_account 的 streak_gap/覆盖门禁/历史写盘,
+        # 未打桩时会读写真实 runtime 并打出脏提交(2026-09-30 与 2026-10-03 两次实测)
+        _guard_real_heal_side_effects(self)
 
     @patch("src.scheduler.memory_report")
     @patch("src.scheduler.save_session_state")
@@ -409,13 +420,9 @@ class TestRunVerifySend(unittest.TestCase):
         patcher_wait_list = patch("src.scheduler.wait_chat_list", return_value=True)
         patcher_wait_list.start()
         self.addCleanup(patcher_wait_list.stop)
-        # 防真实自愈: 用例会走到 process_account 末尾 streak_gap 检查,
-        # 未打桩时会读真实 runtime 触发真实自愈(2026-09-30 实测打出脏提交)
-        patcher_gap = patch(
-            "src.scheduler.streak_history.trigger_if_gap_detected", return_value=False
-        )
-        patcher_gap.start()
-        self.addCleanup(patcher_gap.stop)
+        # 防真实自愈: 用例会走到 process_account 的 streak_gap/覆盖门禁/历史写盘,
+        # 未打桩时会读写真实 runtime 并打出脏提交(2026-09-30 与 2026-10-03 两次实测)
+        _guard_real_heal_side_effects(self)
 
     @patch("src.scheduler.in_window", return_value=True)
     @patch("src.scheduler.memory_report")
@@ -610,13 +617,9 @@ class TestRunDefaultBrowser(unittest.TestCase):
         patcher_wait_list = patch("src.scheduler.wait_chat_list", return_value=True)
         patcher_wait_list.start()
         self.addCleanup(patcher_wait_list.stop)
-        # 防真实自愈: 用例会走到 process_account 末尾 streak_gap 检查,
-        # 未打桩时会读真实 runtime 触发真实自愈(2026-09-30 实测打出脏提交)
-        patcher_gap = patch(
-            "src.scheduler.streak_history.trigger_if_gap_detected", return_value=False
-        )
-        patcher_gap.start()
-        self.addCleanup(patcher_gap.stop)
+        # 防真实自愈: 用例会走到 process_account 的 streak_gap/覆盖门禁/历史写盘,
+        # 未打桩时会读写真实 runtime 并打出脏提交(2026-09-30 与 2026-10-03 两次实测)
+        _guard_real_heal_side_effects(self)
 
     @patch("src.scheduler.memory_report")
     @patch("src.scheduler.save_session_state")
