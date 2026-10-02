@@ -23,6 +23,8 @@ ignore = [
 "src/scheduler.py" = ["DTZ005"]
 "src/config.py" = ["DTZ007"]
 "src/debug.py" = ["DTZ005"]
+# 嗅探样本文件名/时间戳按机器本地时: 与全项目时间口径一致(见 config.py 头注释)
+"src/net_sniff.py" = ["DTZ005"]
 "health_check.py" = ["DTZ005"]
 # 测试夹具用朴素时间构造, 无业务含义
 "tests/*.py" = ["DTZ001", "DTZ005", "DTZ007", "DTZ011"]

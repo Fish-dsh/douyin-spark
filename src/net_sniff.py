@@ -1,0 +1,174 @@
+"""网络层旁路嗅探：被动捕获抖音 IM 相关 JSON 响应与 WS 文本帧样本。
+
+动机(2026-10-03 调研): 同类抓取项目里, 杀死链路的往往不是 DOM 改版而是私有
+API 轮换; 反过来, 我们 DOM 链路的唯一单点依赖(混淆类名)正可以用『读取站点
+自己拉取的结构化数据』来绕开——page.on("response")/websocket 监听零签名逆向、
+近零额外内存, 是业界 adopt 榜首位。本模块第一期为纯旁路采集(不改变任何现有
+行为), 样本落 runtime/network_samples/ 供离线分析与后续 network 提取策略开发。
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from datetime import datetime
+from pathlib import Path
+
+from logutil import log
+
+from .config import RUNTIME_DIR
+
+# URL 信号: 只关心 IM/会话相关请求, 其余一概不看
+_URL_PAT = re.compile(
+    r"(?i)(conversation|session_list|sessionlist|/im[/.-]|streak|spark|flame|friend)"
+)
+# 响应体信号: 命中 URL 后再看正文前缀, 双保险防止误采无关 JSON
+_BODY_HINT = re.compile(r"(?i)(conversation|streak|spark|flame|nickname|session)")
+
+_MAX_BODY_BYTES = 256 * 1024  # 单条样本上限
+_MAX_PAYLOADS = 80  # 单会话采集条数上限
+_MAX_FILE_BYTES = 2 * 1024 * 1024  # 单样本文件上限
+_KEEP_FILES = 8  # 目录内保留最近文件数
+_MEM_KEEP = 6  # 内存中保留已解析对象数(供提取器用)
+
+_SAMPLES_DIR = RUNTIME_DIR / "network_samples"
+
+
+def _rotate_samples(samples_dir: Path) -> None:
+    """只保留最近 _KEEP_FILES 个样本文件, 其余删除。"""
+    try:
+        files = sorted(samples_dir.glob("net_*.jsonl"), key=lambda p: p.name)
+        for old in files[:-_KEEP_FILES]:
+            old.unlink(missing_ok=True)
+    except Exception as exc:
+        log(f"[sniff] 样本轮转失败: {exc}")
+
+
+class NetSniffer:
+    """挂在 Page 上的被动嗅探器; 所有异常一律吞掉, 绝不影响主链路。"""
+
+    def __init__(self, account_name: str = "default", samples_dir: Path | None = None):
+        self.account = re.sub(r"[^\w.-]", "_", account_name or "default")
+        self.dir = Path(samples_dir) if samples_dir else _SAMPLES_DIR
+        self.recorded = 0
+        self.responses_seen = 0
+        self.ws_frames_seen = 0
+        self._parsed: list[dict] = []  # {url, kind, obj}
+        self._file: Path | None = None
+
+    # ---- 挂载 ----
+
+    def attach(self, page) -> None:
+        page.on("response", self._on_response)
+        page.on("websocket", self._on_ws)
+        # 暴露给发现链路(spark_status)与调度器
+        page._spark_sniffer = self
+
+    # ---- 事件处理(全部防御式) ----
+
+    def _on_response(self, resp) -> None:
+        try:
+            if self.recorded >= _MAX_PAYLOADS:
+                return
+            url = resp.url or ""
+            if not _URL_PAT.search(url):
+                return
+            if (resp.request.resource_type or "") not in ("xhr", "fetch", "document"):
+                return
+            self.responses_seen += 1
+            body = resp.body()
+            if not body or len(body) > _MAX_BODY_BYTES:
+                return
+            text = body.decode("utf-8", "ignore")
+            if not _BODY_HINT.search(text[:2000]):
+                return
+            self._record("resp", url, text)
+        except Exception:
+            pass
+
+    def _on_ws(self, ws) -> None:
+        try:
+
+            def _frame(frame):
+                try:
+                    if self.recorded >= _MAX_PAYLOADS:
+                        return
+                    self.ws_frames_seen += 1
+                    text = frame.text
+                    if not text or len(text) > _MAX_BODY_BYTES:
+                        return
+                    if not _URL_PAT.search(ws.url or "") and not _BODY_HINT.search(
+                        text[:2000]
+                    ):
+                        return
+                    self._record("ws", ws.url or "", text)
+                except Exception:
+                    pass
+
+            ws.on("framereceived", _frame)
+        except Exception:
+            pass
+
+    # ---- 落盘 + 内存缓存 ----
+
+    def _record(self, kind: str, url: str, text: str) -> None:
+        obj = None
+        try:
+            obj = json.loads(text)
+        except Exception:
+            if kind != "ws":  # 响应以 JSON 为主, 解析失败多半是加密/压缩体
+                return
+        self.recorded += 1
+        self._write_sample(kind, url, text)
+        if obj is not None:
+            self._parsed.append({"url": url, "kind": kind, "obj": obj})
+            if len(self._parsed) > _MEM_KEEP:
+                self._parsed.pop(0)
+
+    def _write_sample(self, kind: str, url: str, text: str) -> None:
+        try:
+            self.dir.mkdir(parents=True, exist_ok=True)
+            if self._file is None:
+                stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+                self._file = self.dir / f"net_{stamp}_{self.account}.jsonl"
+                self._file.touch()
+                _rotate_samples(self.dir)
+            if self._file.exists() and self._file.stat().st_size > _MAX_FILE_BYTES:
+                return
+            with self._file.open("a", encoding="utf-8") as f:
+                f.write(
+                    json.dumps(
+                        {
+                            "ts": datetime.now().isoformat(timespec="seconds"),
+                            "kind": kind,
+                            "url": url,
+                            "body": text,
+                        },
+                        ensure_ascii=False,
+                    )
+                    + "\n"
+                )
+        except Exception as exc:
+            log(f"[sniff] 样本写入失败: {exc}")
+
+    # ---- 供上层使用 ----
+
+    def parsed_payloads(self) -> list[dict]:
+        return list(self._parsed)
+
+    def summary(self) -> str:
+        return (
+            f"响应命中 {self.responses_seen} 条/WS帧 {self.ws_frames_seen} 条, "
+            f"记录 {self.recorded} 条样本"
+            + (f" -> {self._file.name}" if self._file else "(无样本落盘)")
+        )
+
+
+def sniff_report(page) -> None:
+    """主链路安全调用点: 输出嗅探摘要; 任何异常吞掉。"""
+    try:
+        sniffer = getattr(page, "_spark_sniffer", None)
+        if sniffer is not None:
+            log(f"[sniff] {sniffer.summary()}")
+    except Exception:
+        pass

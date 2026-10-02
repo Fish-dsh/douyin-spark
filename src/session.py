@@ -19,6 +19,7 @@ from .login import (
     restore_state,
     save_state,
 )
+from .net_sniff import NetSniffer
 
 LAUNCH_ARGS = [
     "--disable-blink-features=AutomationControlled",
@@ -166,6 +167,13 @@ def open_session(
         page = context.new_page()
         if cfg.get("block_resources", True):
             block_resources(page)
+        # 被动嗅探: goto 之前挂载, 才能捕获首屏会话列表的 IM JSON/WS 流量。
+        # 纯旁路, 挂载失败不影响主链路。默认开启(cfg.net_sniff=false 可关)。
+        if cfg.get("net_sniff", True):
+            try:
+                NetSniffer(account.get("name", "default")).attach(page)
+            except Exception as exc:
+                log(f"[sniff] 嗅探器挂载失败(忽略): {exc}")
         page.goto(CHAT_URL, wait_until="commit", timeout=60000)
         page.wait_for_timeout(800)
         if not is_logged_in(page):
