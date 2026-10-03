@@ -214,10 +214,12 @@ def check_streak_history(account: str | None = None) -> tuple[list[str], str]:
 
     today_sent = set(today_record.get("sent", []))
     today_discovered = set(today_record.get("discovered", []))
+    prev_discovered = set(prev_record.get("discovered", []))
     prev_sent = set(prev_record.get("sent", []))
 
-    # 今日发现中, 昨日未被成功发送的好友 (可能是新增发现或昨日漏发)
-    missing_from_yesterday = today_discovered - prev_sent
+    # 今日发现且昨日也发现过, 但昨日未发送的好友 (= 真正的漏发)
+    # 昨日未出现的新发现好友不算漏发(只是今天才出现在联系人中)
+    missing_from_yesterday = (today_discovered & prev_discovered) - prev_sent
 
     missing = list(missing_from_yesterday)
     detail_parts = [
