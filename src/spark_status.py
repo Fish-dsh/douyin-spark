@@ -60,7 +60,7 @@ _JS_DISCOVER_BY_CLASS = """
         const streakEl = el.querySelector('[class*="commonStreakstreakContainer"]');
         const iconEl = el.querySelector('[class*="commonStreakicon"]');
         const numEl = el.querySelector('[class*="commonStreaknormalText"]');
-        const isPinned = cls.includes('isStickOnTop');
+        const isPinned = /stick|pinned/i.test(cls);
 
         if (!name || seen.has(name)) continue;
         seen.add(name);
@@ -120,7 +120,7 @@ _JS_DISCOVER_BY_TEXT = """
             if (numEl) streakNum = parseInt(numEl.innerText.trim(), 10) || 0;
         }
 
-        const isPinned = (el.className || '').toString().includes('isStickOnTop');
+        const isPinned = /stick|pinned/i.test((el.className || '').toString());
 
         if (hasStreak || isPinned) {
             out.push({name, hasStreak, iconSrc, streakNum, method: 'text', isPinned});
@@ -161,7 +161,7 @@ _JS_DISCOVER_BY_ICON = """
 
         const numEl = row.querySelector('[class*="commonStreaknormalText"]');
         const streakNum = numEl ? parseInt(numEl.innerText.trim(), 10) || 0 : 0;
-        const isPinned = (row.className || '').toString().includes('isStickOnTop');
+        const isPinned = /stick|pinned/i.test((row.className || '').toString());
 
         out.push({name, hasStreak: true, iconSrc: src.split('/').pop(), streakNum, method: 'icon', isPinned});
     }

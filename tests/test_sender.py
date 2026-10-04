@@ -124,28 +124,34 @@ class TestConfirmSend(unittest.TestCase):
         self.page = MagicMock()
 
     def test_confirm_success_empty_and_match(self):
-        self.page.evaluate.side_effect = [True, "续火花 7天"]
+        self.page.evaluate.side_effect = ['', "续火花 7天"]
         ok, detail = confirm_send(self.page, "续火花")
         self.assertTrue(ok)
         self.assertIn("确认成功", detail)
 
     def test_confirm_success_empty_only(self):
-        self.page.evaluate.side_effect = [True, ""]
+        self.page.evaluate.side_effect = ['', ""]
         ok, detail = confirm_send(self.page, "续火花")
         self.assertTrue(ok)
         self.assertIn("输入框已清空", detail)
 
     def test_confirm_success_match_only(self):
-        self.page.evaluate.side_effect = [False, "续火花 7天"]
+        self.page.evaluate.side_effect = ['filled', "续火花 7天"]
         ok, detail = confirm_send(self.page, "续火花")
         self.assertTrue(ok)
         self.assertIn("最新消息包含文案", detail)
 
     def test_confirm_fail(self):
-        self.page.evaluate.side_effect = itertools.cycle([False, "其他内容"])
+        self.page.evaluate.side_effect = itertools.cycle(['filled', "其他内容"])
         ok, detail = confirm_send(self.page, "续火花")
         self.assertFalse(ok)
         self.assertIn("未能确认发送", detail)
+
+    def test_confirm_no_box(self):
+        self.page.evaluate.side_effect = ['none', ""]
+        ok, detail = confirm_send(self.page, "续火花")
+        self.assertTrue(ok)
+        self.assertIn("输入框已关闭", detail)
 
     def test_confirm_exception(self):
         self.page.evaluate.side_effect = Exception("eval error")
