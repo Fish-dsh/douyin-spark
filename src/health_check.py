@@ -9,6 +9,8 @@
 时间口径: 与 spark.py 一致按「机器本地时」(板子 Asia/Shanghai), 不用 UTC。
 
 检查项(全部通过才算健康):
+0. 若主任务进程仍在: 仅当「业务心跳新鲜(≤30 分钟内有业务事件)」才豁免判定;
+   进程活着但心跳陈旧 = 疑似卡死, 不再静音告警, 继续走下面的检查
 1. runtime/state.json 存在且 date == 今天(本地时)
 2. runtime/spark.log 存在、含今天的日期标记, 且当日有「收尾」记录
    (正常完成统计 或 明确无待续好友 —— 而非中途退出/自愈链失败);
@@ -50,6 +52,7 @@ LOG_FILE = BASE_DIR / "runtime" / "spark.log"
 CONFIG_FILE = BASE_DIR / "config.json"
 FAIL_MARKER = BASE_DIR / "runtime" / ".health_failed"
 PID_FILE = BASE_DIR / "runtime" / ".spark.pid"
+HEARTBEAT_FILE = BASE_DIR / "runtime" / "heartbeat.json"
 # 抽成模块常量仅为可测: 单测把根目录指到临时区即可验证"活锁/陈旧锁"判定
 _PROC_ROOT = Path("/proc")
 
@@ -262,6 +265,29 @@ def _live_run_pid() -> int | None:
     return pid if "spark.py" in cmdline else None
 
 
+def _heartbeat_status(now_ts: float | None = None) -> tuple:
+    """读业务心跳 → (是否新鲜, 供告警用的位置描述)。
+
+    心跳由主流程在每个业务事件上敲(runtime/heartbeat.json)。返回的「新鲜」
+    用于把豁免判据从「进程活着」升级为「进程活着且业务在推进」; 位置描述
+    (iso/stage/account/friend)用于让挂死告警直接指出卡在哪一步。
+    无心跳文件(老版本/从未跑过)按不新鲜处理, 但位置注明缺失, 由既有检查项
+    兜底判定 —— 不因心跳缺失单独判失败(判据松紧: 只收紧豁免, 不新增失败源)。
+    """
+    try:
+        data = json.loads(HEARTBEAT_FILE.read_text(encoding="utf-8"))
+        age_min = (now_ts if now_ts is not None else time.time()) - float(
+            data["ts"]
+        )
+        age_min /= 60
+    except (OSError, ValueError, KeyError, TypeError):
+        return False, "heartbeat.json 缺失/不可读"
+    where = "/".join(
+        str(data.get(k) or "-") for k in ("iso", "stage", "account", "friend")
+    )
+    return age_min <= _HEARTBEAT_FRESH_MIN, f"{where} (心跳 {age_min:.0f} 分钟前)"
+
+
 def load_notify_cmd() -> str | None:
     try:
         cfg = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
@@ -377,6 +403,9 @@ def check_worklog_drift() -> tuple[bool, str]:
 
 # 主任务正常运行时长上限(90 分钟 timeout + 抖动 + 余量)。超过即视为挂死, 不再豁免判定。
 _MAX_LEGIT_RUN_MIN = 100
+# 心跳新鲜度阈值: 热路径业务事件间隔正常 <5 分钟(好友间停顿≤15s + 单好友≤3分钟),
+# 保守取 30 分钟, 只拦「进程活着但卡死」, 不误伤慢设备。
+_HEARTBEAT_FRESH_MIN = 30
 
 
 def main() -> int:
@@ -389,9 +418,11 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    # 任务还没跑完就别急着下结论: 判定过早 = 假告警, 而假告警会让人不再看真告警。
+    # 任务还没跑完就别急着下结论: 判定过早 = 假告警, 而假告警会让人从此忽略真告警。
     # 正常路径(cron 01:45 + timeout 90m → 最晚 01:30 结束)根本走不到这里,
     # 本项只兜住人工补跑/超时未触发这类时序交错; 陈旧锁不算运行中。
+    # 豁免判据(2026-10-06 升级): 「进程活着」→「进程活着且业务心跳新鲜」——
+    # 活着但卡死的进程会持有锁、静音整晚告警, 心跳不新鲜即视同挂死继续判定。
     running = _live_run_pid()
     if running is not None:
         age_min = None
@@ -399,15 +430,19 @@ def main() -> int:
             age_min = (time.time() - PID_FILE.stat().st_mtime) / 60
         except OSError:
             pass
-        if age_min is None or age_min < _MAX_LEGIT_RUN_MIN:
+        fresh, where = _heartbeat_status()
+        if age_min is not None and fresh and age_min < _MAX_LEGIT_RUN_MIN:
             print(
-                f"[health] 主任务仍在运行(PID {running}), 本次不判定也不改失败标记",
+                f"[health] 主任务运行中(PID {running})且业务心跳新鲜, 本次不判定也不改失败标记"
+                f" (卡于: {where})",
                 file=sys.stderr,
             )
             return 0
         print(
-            f"[health] 主任务(PID {running})已运行 {age_min:.0f} 分钟"
-            f"(超过 {_MAX_LEGIT_RUN_MIN} 分钟上限), 视为挂死, 继续判定",
+            f"[health] 主任务(PID {running})存活但豁免条件不满足"
+            f"(进程龄 {f'{age_min:.0f}' if age_min is not None else '?'} 分钟"
+            f"/上限 {_MAX_LEGIT_RUN_MIN}, 心跳{'新鲜' if fresh else f'不新鲜: {where}'}),"
+            " 视为疑似挂死, 继续判定",
             file=sys.stderr,
         )
 
