@@ -501,7 +501,12 @@ def send_sticker(page: Page, sticker_name: str) -> tuple:
         log(f"[表情] 表情按钮: ({btn['x']},{btn['y']})")
         page.mouse.click(btn["x"], btn["y"])
 
-        for _ in range(6):
+        # 面板打开等待: 循环内一检测到即 break, 故加大上限只影响「本会失败」的场景,
+        # 对正常好友(<3s 打开)零延迟。2026-10-06 好友A实测: 经 synthetic_click_row
+        # 抢救刚挂载的面板, 其工具栏初始化更慢, 表情面板在点击后 >3s 才渲染出
+        # (截图证实最终打开且 续火花 表情可见), 旧 6×500ms 窗口过早判失败退到文字兜底,
+        # 而兜底又因面板此时刚弹出发起 Enter 被拦截 → 假发送。放宽到 12×500ms=6s。
+        for _ in range(12):
             page.wait_for_timeout(500)
             if page.evaluate(JS_PANEL_VISIBLE):
                 break
