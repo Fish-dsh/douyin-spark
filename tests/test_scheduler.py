@@ -120,6 +120,31 @@ class TestProcessFriend(unittest.TestCase):
     @patch("src.scheduler.wait_chat_ui")
     @patch("src.scheduler.wait_chat_list")
     @patch("src.scheduler.click_friend")
+    @patch("src.scheduler.verify_chat_opened")
+    @patch("src.scheduler.send_sticker")
+    def test_process_friend_identity_mismatch_blocks_send(
+        self,
+        mock_sticker,
+        mock_verify,
+        mock_click,
+        mock_wait_list,
+        mock_wait_ui,
+    ):
+        """身份核对冲突时必须拦截, 不进发送链路(假发送闸门)。"""
+        mock_wait_ui.return_value = True
+        mock_click.return_value = MagicMock()
+        mock_verify.return_value = (False, "身份核对冲突: 右侧面板未出现目标")
+
+        with patch("src.login.is_logged_in", return_value=True):
+            status, sent = process_friend(self.page, self.cfg, "好友J", False)
+
+        self.assertEqual(status, "fail")
+        self.assertFalse(sent)
+        mock_sticker.assert_not_called()
+
+    @patch("src.scheduler.wait_chat_ui")
+    @patch("src.scheduler.wait_chat_list")
+    @patch("src.scheduler.click_friend")
     @patch("src.scheduler.send_sticker")
     @patch("src.scheduler.send_message")
     @patch("src.scheduler.confirm_send")

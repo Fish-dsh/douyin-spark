@@ -13,6 +13,7 @@ from src.sender import (
     send_message,
     send_sticker,
     try_send_button_or_enter,
+    verify_chat_opened,
     xpath_text_literal,
 )
 
@@ -275,6 +276,53 @@ class TestSendSticker(unittest.TestCase):
 
         self.assertFalse(sent)
         self.assertIn("表情发送异常", method)
+
+
+class TestVerifyChatOpened(unittest.TestCase):
+    """发送前身份核对三态: 确认/冲突拦截/读不懂放行。"""
+
+    def setUp(self):
+        self.page = MagicMock()
+
+    def test_name_in_right_panel_passes(self):
+        self.page.evaluate.return_value = {
+            "box": True,
+            "hits": 2,
+            "right_len": 500,
+            "top_texts": ["好友J"],
+        }
+        ok, detail = verify_chat_opened(self.page, "好友J")
+        self.assertTrue(ok)
+        self.assertIn("确认", detail)
+
+    def test_panel_rendered_without_name_blocks(self):
+        self.page.evaluate.return_value = {
+            "box": True,
+            "hits": 0,
+            "right_len": 500,
+            "top_texts": ["另一个好友", "对方正在输入"],
+        }
+        ok, detail = verify_chat_opened(self.page, "好友J")
+        self.assertFalse(ok)
+        self.assertIn("冲突", detail)
+        self.assertIn("另一个好友", detail)
+
+    def test_unreadable_panel_passes(self):
+        self.page.evaluate.return_value = {
+            "box": False,
+            "hits": 0,
+            "right_len": 0,
+            "top_texts": [],
+        }
+        ok, detail = verify_chat_opened(self.page, "好友J")
+        self.assertTrue(ok)
+        self.assertIn("放行", detail)
+
+    def test_js_exception_passes(self):
+        self.page.evaluate.side_effect = Exception("boom")
+        ok, detail = verify_chat_opened(self.page, "好友J")
+        self.assertTrue(ok)
+        self.assertIn("放行", detail)
 
 
 if __name__ == "__main__":

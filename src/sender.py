@@ -265,9 +265,7 @@ def _vision_click_friend(page: Page, name: str):
     except Exception as exc:
         log(f"[定位] 视觉兜底点击『{name}』失败: {exc}")
         return None
-    log(
-        f"[定位] 视觉兜底: DOM 校验昵称『{name}』一致, 点击 ({row['x']},{row['y']})"
-    )
+    log(f"[定位] 视觉兜底: DOM 校验昵称『{name}』一致, 点击 ({row['x']},{row['y']})")
     return row
 
 
@@ -308,6 +306,53 @@ def click_friend(page: Page, name: str, rounds: int = 4, round_wait_ms: int = 25
         return clicked
     dump_page(page)
     return None
+
+
+# 2026-10-06 (ChatGPT 评审 #1/#3 落地): 发送前核对「打开的确实是目标会话」。
+# 三态: 名字出现在右侧面板=确认; 右侧面板已渲染但找不到名字=冲突(拦截,
+# 假发送/点错行的最后闸门); 面板读不懂(改版/未渲染)=不改变现状, 放行。
+_JS_CHAT_IDENTITY = """(name) => {
+    const out = {box: false, hits: 0, right_len: 0, top_texts: []};
+    try {
+        const ed = document.querySelector('[contenteditable="true"]');
+        out.box = !!(ed && ed.getBoundingClientRect().width > 0);
+        let scanned = 0;
+        for (const el of document.querySelectorAll('body *')) {
+            if (++scanned > 4000) break;
+            let r;
+            try { r = el.getBoundingClientRect(); } catch (e) { continue; }
+            if (r.width <= 0 || r.height <= 0 || r.x < 380) continue;
+            const t = (el.innerText || '').trim();
+            if (!t) continue;
+            if (el.children.length === 0) {
+                if (t.includes(name)) out.hits++;
+                if (r.y < 140 && t.length < 40 && out.top_texts.length < 3)
+                    out.top_texts.push(t.slice(0, 40));
+            }
+            out.right_len += t.length;
+        }
+    } catch (e) {}
+    return out;
+}"""
+
+
+def verify_chat_opened(page: Page, name: str) -> tuple:
+    """点击会话后、发送前的身份核对。返回 (是否放行, 说明)。"""
+    try:
+        r = page.evaluate(_JS_CHAT_IDENTITY, name)
+    except Exception as exc:
+        return True, f"身份核对不可用({type(exc).__name__}), 放行"
+    if not isinstance(r, dict):
+        return True, "身份核对返回异常, 放行"
+    if r.get("hits", 0) > 0:
+        return True, f"身份核对: 目标『{name}』在右侧面板确认"
+    if r.get("box") and r.get("right_len", 0) > 0:
+        tops = " / ".join(r.get("top_texts", [])) or "(无文本)"
+        return (
+            False,
+            f"身份核对冲突: 右侧面板未出现『{name}』, 顶部文本=『{tops}』, 拦截发送",
+        )
+    return True, "身份核对: 面板未渲染或读不到文本, 无法判定, 放行"
 
 
 def send_sticker(page: Page, sticker_name: str) -> tuple:
