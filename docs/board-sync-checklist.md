@@ -33,8 +33,9 @@
 ## 4. cron
 
 - [ ] 主任务保留：`0 0 * * * /opt/douyin-spark/run_cron.sh`
-- [ ] 新增健康检查（晚于主任务，堵静默失败）：
-      `15 1 * * * /opt/douyin-spark/.venv/bin/python /opt/douyin-spark/src/health_check.py --quiet --notify-only-on-change`
+- [ ] 新增健康检查（**晚于主任务最晚可能的收尾**，堵静默失败）：
+      `45 1 * * * /opt/douyin-spark/.venv/bin/python /opt/douyin-spark/src/health_check.py --quiet --notify-only-on-change`
+      （01:15 → **01:45**：`run_cron.sh` 有硬截止 `_HARD_STOP_MIN=95`（01:35）——距它不足 20 分钟不再起新一轮，每轮 timeout 按剩余时间收窄，所以 01:45 一定判得到这一晚。**没有硬截止时这句话是假的**：rc=3 的重跑能从 00:23 跑到 01:53，而 health_check 见"主任务还在跑"会直接退 0，那一晚谁都没判过）
 - [ ] `crontab -l` 复核两条；**不要在 crontab 里写 `%`**（Debian cron 把未转义 `%` 当换行，静默失败）
 
 ## 5. 板子真机验证
@@ -44,7 +45,7 @@
 - [ ] 健康检查手动跑一次：`.venv/bin/python src/health_check.py`
       → 主任务当日未跑时应 FAIL（退出码 1、stderr 有诊断），确认不是误报
 - [ ] 今晚 00:00（北京时间）后复核：
-      - `tail -5 runtime/spark.log` 有 `==== 完成:` 收尾
+      - `tail -5 runtime/spark.log` 有 `==== 完成:` 收尾，**且 `config.accounts` 里每个账号各有一条**（缺谁谁就是没跑完）
       - `cat runtime/state.json` 的 `date` == 今天（北京时间）
       - `.venv/bin/python src/health_check.py --quiet` 转 OK（退出码 0）
 - [ ] 自愈链路抽查（可选）：`ls runtime/heal_backups/ | tail` 与 `git -C /opt/douyin-spark log --oneline | head`

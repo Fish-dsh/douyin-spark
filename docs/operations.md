@@ -37,7 +37,7 @@
 .venv/bin/python src/health_check.py --notify-only-on-change  # 状态翻转才提醒
 ```
 
-检查项：① `runtime/state.json` 的 `date` 等于今天（本地时）；② `runtime/spark.log` 含今天的日期且有**收尾记录**（`==== 完成:` 或 `今日没有需要续火花的好友`，而非中途退出/自愈链失败）。任一不满足即失败：打印诊断到 stderr、执行 `notify_cmd`（若配置）、退出码 1。
+检查项：① `runtime/state.json` 的 `date` 等于今天（本地时）；② `runtime/spark.log` 含今天的日期，且 **`config.accounts` 里每个账号**都有当日收尾（`==== 账号 X 完成:`、`今日…没有需要续火花的好友, 账号 X 结束` 或明确的 `【账号 X … 跳过】`；跳过=该账号今日没续火花，同样判失败）。任一不满足即失败：打印诊断到 stderr、执行 `notify_cmd`（若配置）、退出码 1。**2026-10-04 修正**：老口径只统计"出现过完成行"的账号，于是账号 A 正常收尾就足以让整轮判健康——账号 B 被 `timeout` 杀在半路、5 人漏发也毫无告警。**任务还在跑时不判定**：`runtime/.spark.pid` 指向活的 `spark.py` 时直接退出 0 且不改 `.health_failed`（判定过早=假告警；陈旧锁/PID 复用不算运行中）。
 
 cron 建议（板子，晚于 00:00 主任务）：
 
@@ -61,7 +61,8 @@ cron 建议（板子，晚于 00:00 主任务）：
 | 火花状态误判 | 火花检测基于图标 class（灰=需续，正常=已续），若抖音改版导致误判，需更新 `spark_status.py` 的选择器；**置顶好友已强制续，不受该误判影响** |
 | 滑块验证 | 出现在密码自动登录时；脚本记录失败时间退避，下一次窗口重试 |
 | 内存不足 | 检查 swap/zram；确认禁 GPU 与 `block_resources: true`（**不要改成 headless**——有头跑在 Xvfb 上是为了绕开抖音拦截，改 headless 会渲染挂死漏发）；缩小 viewport；默认已开 `browser_reuse: true` 共享浏览器，若仍不足可观察 `runtime/spark.log` 的 `[mem:*]` 记录判断是否需要降低 `browser_recycle_mem_mb` 阈值或设 `browser_reuse: false` |
-| 连续出现 `rc=4` | `run_cron.sh` 记的「未获得 PID 锁」：正常只该在两个实例重叠时偶发；**连续多天**说明有进程挂死没释放锁 → 查 `runtime/.spark.pid` 里的 PID 是否存活（`ps -p`），必要时手工 kill 并删该文件（外圈已有 `timeout 45m` 兜底，长持锁会被杀成 rc=124） |
+| 连续出现 `rc=4` | `run_cron.sh` 记的「未获得 PID 锁」：正常只该在两个实例重叠时偶发；**连续多天**说明有进程挂死没释放锁 → 查 `runtime/.spark.pid` 里的 PID 是否存活（`ps -p`），必要时手工 kill 并删该文件（外圈已有 `timeout 90m` 兜底，长持锁会被杀成 rc=124） |
+| `rc=124` / 日志有「主进程被信号/超时杀掉」 | 进程跑满 timeout 仍没收尾——通常是自愈把发送挤没了（现由**整晚**总闸 `_HEAL_RUN_BUDGET_SEC=1200s` 约束，消耗记 `runtime/.heal_budget`，冷启动重跑接着算）或浏览器真挂死；同日 01:45 健康检查会逐账号报「无收尾记录」。**日志里若出现「按硬截止收窄 timeout」或「不再起第 N 轮」**，说明这一晚已经烧过至少一轮，`run_cron.sh` 的正是不让它越过 01:35 硬截止 |
 | 自愈日志「AI 引擎未产出有效输出」 | 免费引擎（GLM/AGNES）当轮全挂或全被限流：付费档不入链，所以**不会**花钱兜底，改动已回滚并通过 `notify_cmd` 告警。手工确认免费通道可用后 `python spark.py --force` 补跑当天 |
 | 手工跑验证子进程被锁挡住 | 主任务持锁期间手工跑 `spark.py --dry-run/--verify-send` 会以 rc=4 跳过 → 需要 `SPARK_SKIP_PID_LOCK=1 .venv/bin/python spark.py --dry-run --no-jitter`（自愈流程已自动带此位） |
 | 登录失效当天 | 自动重登失败当日不再重试（`runtime/login_state.json` 退避），记录 `last_fail`，次日窗口再试 |

@@ -23,7 +23,7 @@
 3. 准备 `config.json`（`engine: chromium`、自动发现、`send_window` 对齐 cron）。
 4. **git 兜底**：项目已是 git 仓库（自愈前后自动 commit）。scp 整目录会带上 `.git`；若只传代码文件，板子上执行 `git init && git add -A && git commit -m "chore: board import"`。自愈的自动提交对 git 缺失/非仓库静默降级，不影响功能。
 5. 板子上配 cron：`crontab -e` 写入 `0 0 * * * /opt/douyin-spark/run_cron.sh`，并确保脚本可执行：`chmod +x /opt/douyin-spark/run_cron.sh && chown -R orangepi:orangepi /opt/douyin-spark`（**scp/覆盖更新脚本会丢 x 位，cron 调用将 Permission denied 且无日志，务必校验**）。
-6. **健康检查 cron**（堵静默失败，晚于主任务）：`15 1 * * * /opt/douyin-spark/.venv/bin/python /opt/douyin-spark/src/health_check.py --quiet --notify-only-on-change`（如需告警，先在 `config.json` 配 `notify_cmd`，见 `docs/operations.md`）。
+6. **健康检查 cron**（堵静默失败，**晚于主任务最晚可能的收尾时刻**）：`45 1 * * * /opt/douyin-spark/.venv/bin/python /opt/douyin-spark/src/health_check.py --quiet --notify-only-on-change`（如需告警，先在 `config.json` 配 `notify_cmd`，见 `docs/operations.md`）。原为 `15 1`，2026-10-04 随 `timeout 45m → 90m` 推迟到 **01:45**。**"最晚 01:30 收尾"这个前提现在由 `run_cron.sh` 的硬截止 `_HARD_STOP_MIN=95`（01:35）保证**：距 01:35 不足 20 分钟不再起新一轮，每轮 timeout 也按剩余时间收窄（00:00 起的第一轮仍是完整 90m）。否则 rc=3 的重跑能跑到 01:53，而 health_check 见"主任务还在跑"会**不判定地退 0**——那一晚等于没人检查过。
 7. 建议配 512M swap 或 zram，保证 chromium 内存余量。
 
 ## cron 行为
@@ -38,7 +38,7 @@ cron 每天 00:00 调用包装脚本 `run_cron.sh`：
 # 脚本内容不在本文档复制(此前已与实际 run_cron.sh 漂移)，正源就是仓库根那份文件。
 # 它负责: cd 失败告警 / export PATH=/usr/local/bin:$PATH(cron 默认 PATH 没有 pi+node,
 # 缺了自愈直接 FileNotFoundError) / export DISPLAY=${SPARK_DISPLAY:-:99}(Xvfb 有头) /
-# timeout 45m 外圈兜底(防进程挂死长驻持 PID 锁) / 退出码分流。
+# timeout 90m 外圈兜底(防进程挂死长驻持 PID 锁; 45m → 90m 见下) / 退出码分流。
 ```
 
 退出码语义（`run_cron.sh` 分流，`spark.py` 侧勿改）：
@@ -50,9 +50,12 @@ cron 每天 00:00 调用包装脚本 `run_cron.sh`：
 | 2 | 未登录 | 直接退出，不重试（提示走 `login.py`） |
 | 3 | 自愈成功但本进程重试仍失败 | 冷却 180s 冷启动重跑，≤3 次 |
 | 4 | 未获得 PID 互斥锁（另一实例持锁） | 记录并退出 4，**不计成功**（2026-10-01 新增；此前裸 return 得 rc=0，锁被挂死实例长持时 cron 天天"成功"、静默断火） |
-| 124 | 被 `timeout 45m` 杀掉的挂死进程 | 直接退出，显式可见 |
+| 124 | 被 `timeout 90m` 杀掉的挂死进程 | 直接退出，显式可见；**同时回收无主的自愈子代理**（见下） |
 | 130 | 人工 Ctrl+C | 不重跑 |
 
+- **`timeout 90m`（原 45m，2026-10-04 重排）**：两账号串行发送实测需 **~60 分钟**（逐好友 1.3~3.5 分钟），再叠加 ±5 分钟抖动与自愈，45 分钟在**无故障的正常夜里**都不够——10-04 就是发到第 4/8 个被 timeout 杀掉（rc=124，且 run_cron 对 124 不重试）→ 后 5 个好友漏发。预算账：抖动 5 + 运行级自愈上限 20 + 发送 ~60 = 85 分钟，90m 仍有余量。发送窗口只约束**开始时刻**，跑到凌晨一点不违规；健康检查 cron 因此定在 01:45。
+- **硬截止 `_HARD_STOP_MIN=95`（01:35，2026-10-04 评审补上）**：90m 的额度只给"从 00:00 起的第一轮"。rc=3 冷启动重跑若发生在 00:16，一轮 90m 就到 01:46，**越过 01:45 的检查点** → health_check 撞上"主任务还在跑"直接退 0 → 整晚没人判定。所以：距 01:35 不足 20 分钟不再起新一轮（日志「不再起第 N 轮」），起得了的轮次 timeout 收窄到剩余分钟数（日志「按硬截止收窄 timeout」）。**被收窄的只是已经烧过一轮的晚上**，正常一晚不受影响——这条与"45m 砍死正常夜"是相反方向的教训，两者一起才把时间预算钉住。
+- **孤儿自愈子代理回收（rc=124/被信号杀死时）**：自愈用 `start_new_session=True` 派生 pi 子代理，主进程被 `timeout` 杀掉时它们会变孤儿继续在项目目录里活动（2026-10-04 实测：rc=124 之后 25 秒，孤儿把单测跑进了**生产** `runtime/spark.log`，写下 42 条伪造的「账号 main 完成」行）。spark.py 已经没了 ⇒ 此刻还活着的自愈子代理必然已无主，按本项目自愈子代理特有的 `--tools read,write,edit,bash,grep,find,ls` 精确 `pkill`。
 - `spark.py` 自带 ±5 分钟抖动，无需在 cron 里额外 sleep。
 - 窗口（`send_window`）只约束**开始时刻**：启动时一次性判定是否在窗口内，发送循环不强制截止，实际可能发到窗口结束后一小段时间（允许晚发）。
 - **陷阱**：不要在 crontab 命令里写 `$(( RANDOM % 600 ))`。Debian cron 会把未转义的 `%` 当作换行符（须转义为 `\%`），导致整条命令语法错误、静默失败。shell 逻辑放进 wrapper 脚本即可绕开。

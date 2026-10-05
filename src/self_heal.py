@@ -246,15 +246,73 @@ _DRY_RUN_TIMEOUT_SEC = 600
 #   20 分钟, 并把预算**分段** —— 修复阶段最多用掉 (总额 - 验证预留), 剩下的 `_HEAL_VERIFY_
 #   RESERVE_SEC` 专供 py_compile + dry-run + verify-send。此前两段共用一个裸 deadline, 才会
 #   出现"修复重试把验证饿死"; 单次子进程另有 `_PER_CALL_BUDGET_SEC` 封顶, 防一个挂死的子
-#   进程吃掉整段。外圈还有 run_cron.sh 的 `timeout 45m` 兜底。
+#   进程吃掉整段。外圈还有 run_cron.sh 的 `timeout 90m` 兜底。
 # 超预算路径: **先回滚备份再标 inconclusive**(不能沿用「inconclusive 保留改动」语义,
 #   否则未经验证的 AI 改动会滞留工作区, 下一次 cron 带着它跑发送)。
-_HEAL_BUDGET_SEC = 1200  # 总额(原 480s)
+_HEAL_BUDGET_SEC = 1200  # **单次调用**总额(原 480s)
 _PER_CALL_BUDGET_SEC = 300  # 单次子进程调用上限(原 180s), 防止单次耗尽全部预算
 # 验证预留按公式而非魔数: 两次子进程(dry-run + verify-send)各吃满单段上限 + 编译/回滚余量。
 # 这样调大 `_PER_CALL_BUDGET_SEC` 时预留自动跟着长, 不会出现"修复用完后验证只跑到一半被杀"。
 _HEAL_VERIFY_RESERVE_SEC = 2 * _PER_CALL_BUDGET_SEC + 60  # = 660s, 修复阶段实得 540s
+
+# ── 运行级自愈总闸(2026-10-04 事故) ──────────────────────────────────────
+# `_HEAL_BUDGET_SEC` 是**每次调用各享一份**, 而自愈跑在**发送主链路里**, 一晚能被触发
+# 4~5 次(discover / process_friend / streak_gap / 覆盖门禁)。免费引擎夜间普遍 429,
+# 每次都白烧 5~10 分钟 —— 2026-10-04 合计烧掉 16 分钟, 把 run_cron 外圈的 timeout
+# 吃穿, 账号 13800000002 发到第 4/8 个被杀(rc=124, run_cron 对 124 不重试),
+# 后续 5 个好友漏发; health_check 当时又只统计"出现过完成行"的账号, 把这轮漏发
+# 判成健康 —— 三层同时失守才造成静默断火。
+# 原则: 修复层永远不能把发送层挤出局。整个进程内所有自愈**共享**一份总额,
+# 用完(或剩余不足以走完「修复+验证」)就直接跳过, 时间优先留给发送。
+_HEAL_RUN_BUDGET_SEC = 1200  # 运行级总额 = 20 分钟(全部自愈调用共享)
+_HEAL_FIX_FLOOR_SEC = 180  # 修复阶段至少要有的净时间
+# 启动下限 = 验证预留 + 修复地板(公式化, 调 `_PER_CALL_BUDGET_SEC` 时自动跟着长)。
+# 低于它启动必然白跑一轮: 修复阶段立刻让位 → 无产出 → 回滚, 只烧时间不产生成果。
+_HEAL_MIN_USEFUL_SEC = _HEAL_VERIFY_RESERVE_SEC + _HEAL_FIX_FLOOR_SEC  # = 840s
+_heal_run_used_sec = 0.0  # 本进程累计已消耗的自愈时长(秒)
 _budget_deadline: float | None = None  # monotonic 时间戳; None = 未启用预算
+# 总闸必须管**整晚**而不是管一个进程: `run_cron.sh` 在 rc=3 时会冷却后**冷启动重跑**,
+# 新进程的 `_heal_run_used_sec` 从 0 开始 → 每次重跑又拿到整整 20 分钟, 那晚的
+# "16 分钟被烧穿"就能重演 3 遍。所以消耗量额外落一份按自然日的账本, 进程重启接着算。
+_HEAL_LEDGER_FILE = _PROJECT_DIR / "runtime" / ".heal_budget"
+
+
+def _ledger_used_today() -> float:
+    """账本里今日已消耗的自愈秒数。
+
+    读不出来一律按 0 算 —— 一个坏掉的账本应该让自愈**照常工作**, 而不是把整晚的
+    修复能力静音掉(那才是最坏的一种"状态不说谎": 看起来一切正常, 其实再也不会修了)。
+    """
+    try:
+        data = json.loads(_HEAL_LEDGER_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return 0.0
+    if not isinstance(data, dict) or data.get("day") != _today():
+        return 0.0
+    try:
+        return float(data.get("used_sec") or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _ledger_add(sec: float) -> None:
+    """把本次消耗累加进今日账本(先写 tmp 再 replace, 与 ctl/ 的原子写同一套路)。
+
+    写失败只影响下一个进程看到的额度, 不值得打断自愈主流程, 故静默。
+    """
+    try:
+        payload = {
+            "day": _today(),
+            # 三位小数: 账本要能记下秒级以下的消耗, 否则测试与短调用都会写成 0.0
+            "used_sec": round(_ledger_used_today() + sec, 3),
+            "ts": time.time(),
+        }
+        _HEAL_LEDGER_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = _HEAL_LEDGER_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(payload), encoding="utf-8")
+        tmp.replace(_HEAL_LEDGER_FILE)
+    except Exception:
+        pass
 
 
 def _budget_timeout(default_sec: int) -> int:
@@ -1167,7 +1225,18 @@ def _run_spark_validation(mode: str) -> str:
     # 自愈是在**已持 PID 锁的主进程内**触发的: 验证子进程若照常争锁, 会看到父 PID 存活 →
     # 走跳过分支 → rc=0 但日志无正向证据 → 判 noevidence → 每次 AI 修复都被误回滚。
     # 故这里显式豁免互斥(见 scheduler._acquire_pid_lock 的 SPARK_SKIP_PID_LOCK)。
-    child_env = {**os.environ, "SPARK_SKIP_PID_LOCK": "1"}
+    #
+    # **同时必须把日志改道**: 验证子进程是正常入口(`python spark.py --dry-run`),
+    # `_under_test()` 为 False, 于是它照常写**生产** runtime/spark.log —— 而它走的正是
+    # 真实调度代码, 会写下 `==== 账号 X 完成: 发送 N / 失败 M ====`。health_check 现在
+    # 按账号逐个点名判收尾, 这样一行足以把"今晚真漏发"的账号判成健康(与 2026-10-04
+    # 孤儿跑单测污染生产日志同一类事故, 只是这次的写入者是自愈自己、且每天都发生)。
+    # 正向证据取的是子进程 stdout/stderr(capture_output), 与落盘文件无关, 改道不影响门禁。
+    child_env = {
+        **os.environ,
+        "SPARK_SKIP_PID_LOCK": "1",
+        "SPARK_LOG_FILE": str(_PROJECT_DIR / "runtime" / "heal_verify.log"),
+    }
     proc = None  # 预声明: 超时时赋值未完成, 直接引用会 NameError
     for attempt in (1, 2):
         # 超时值先取定再复用: 超时发生时预算已耗尽, 事后重算会恒得 1s(日志失真)
@@ -1232,7 +1301,10 @@ def self_heal(
     """尝试 AI 自愈。返回 True 表示修复成功且验证通过, 建议重试。
 
     防护: 相同错误签名 24h 内返回缓存结果(避免重复烧 API); 同自然日不重复
-    触发(冷却)。pi 预热仅在引擎为 pi 时于模块导入时执行(见文件末尾)。
+    触发(冷却); **运行级总闸** —— **整晚**所有自愈共享 `_HEAL_RUN_BUDGET_SEC`
+    (消耗记在 `runtime/.heal_budget`, rc=3 冷启动重跑的新进程接着算),
+    剩余不足 `_HEAL_MIN_USEFUL_SEC` 时直接跳过(零 API 消耗), 保证发送主链路
+    拿得到时间(2026-10-04 事故)。pi 预热仅在引擎为 pi 时于模块导入时执行(见文件末尾)。
     """
     if not _self_heal_enabled():
         log(
@@ -1250,14 +1322,36 @@ def self_heal(
         log(f"[heal] 同类错误 {sig} 今日已尝试过 AI 修复, 跳过")
         return False
 
-    log(f"[heal] 启动 AI 自愈: type={error_type} sig={sig}")
+    # ── 运行级总闸: 剩余预算不足以走完「修复 + 验证」就别启动 ────────────
+    # 见 `_HEAL_RUN_BUDGET_SEC` 注释(2026-10-04 事故)。这里只拦"启动",
+    # 已经在跑的那次调用由 `_budget_deadline` 自己收口。
+    # 口径是**整晚**(账本)而不是**本进程**: 冷启动重跑的新进程不重新拿一份额度。
+    global _heal_run_used_sec, _budget_deadline
+    _heal_run_used_sec = max(_heal_run_used_sec, _ledger_used_today())
+    _run_left = _HEAL_RUN_BUDGET_SEC - _heal_run_used_sec
+    if _run_left < _HEAL_MIN_USEFUL_SEC:
+        log(
+            f"[heal] 运行级自愈预算已用 {_heal_run_used_sec:.0f}s/"
+            f"{_HEAL_RUN_BUDGET_SEC}s, 剩余 {max(_run_left, 0):.0f}s 低于启动下限 "
+            f"{_HEAL_MIN_USEFUL_SEC}s, 跳过 AI 自愈(时间优先留给发送, 见健康检查告警)"
+        )
+        return False
 
-    global _budget_deadline
-    _budget_deadline = time.monotonic() + _HEAL_BUDGET_SEC
+    log(
+        f"[heal] 启动 AI 自愈: type={error_type} sig={sig} "
+        f"(本次预算 {min(_HEAL_BUDGET_SEC, _run_left):.0f}s, 运行级剩余 {_run_left:.0f}s)"
+    )
+
+    _budget_deadline = time.monotonic() + min(_HEAL_BUDGET_SEC, _run_left)
+    _started = time.monotonic()
     try:
         return _self_heal_impl(error_type, error_msg, extra, screenshot_path, sig)
     finally:
         _budget_deadline = None  # 防止预算泄漏到下一次调用
+        # 累计口径: 包含视觉诊断/备份/修复/验证/回滚的全程墙钟时间
+        _spent = time.monotonic() - _started
+        _heal_run_used_sec += _spent
+        _ledger_add(_spent)
 
 
 def _notify_engine_exhausted(error_type: str, sig: str) -> None:

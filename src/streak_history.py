@@ -197,11 +197,14 @@ def get_previous_record(account: str | None = None) -> dict[str, Any] | None:
 
 
 def check_streak_history(account: str | None = None) -> tuple[list[str], str]:
-    """比对今日发现与昨日发送记录, 检测漏发。
+    """比对「昨日待续名单」与「昨日实际发送」, 检测昨天的漏发。
+
+    注意比对口径: 必须是昨天的 discovered − 昨天的 sent。用今日名单去比昨日发送
+    会把新形成的火花误判成漏发(见函数内注释)。
 
     Returns:
         (missing_friends, detail):
-        - missing_friends: 应该续但昨日未发送的好友列表
+        - missing_friends: 昨日该续但没发出去的好友列表(空 = 昨天没漏)
         - detail: 详细信息字符串
     """
     today_record = get_latest_record(account)
@@ -214,18 +217,22 @@ def check_streak_history(account: str | None = None) -> tuple[list[str], str]:
 
     today_sent = set(today_record.get("sent", []))
     today_discovered = set(today_record.get("discovered", []))
+    prev_discovered = set(prev_record.get("discovered", []))
     prev_sent = set(prev_record.get("sent", []))
 
-    # 今日发现中, 昨日未被成功发送的好友 (可能是新增发现或昨日漏发)
-    missing_from_yesterday = today_discovered - prev_sent
-
-    missing = list(missing_from_yesterday)
+    # 判据是**昨天自己有没有发漏**, 不是"今天新出现的火花昨天发过没"。
+    # 老写法 `today_discovered - prev_sent` 会把「今天新形成的火花」(昨天压根不在
+    # 待续名单里, 自然也不在昨天的 sent 里)一律判成漏发 → 每天必然误报一次,
+    # 每次都白烧一整轮 AI 自愈(2026-10-04: 丹/依旧/再過一個世紀 三个新火花触发
+    # streak_gap, 叠加引擎 429 共烧掉 16 分钟, 把账号 13800000002 挤出发送窗口)。
+    # 昨天的 discovered(待续名单) − 昨天的 sent(实际发出) 才是真漏发。
+    missing = list(prev_discovered - prev_sent)
     detail_parts = [
         f"今日发现{len(today_discovered)}个, 已发送{len(today_sent)}个",
-        f"昨日发送{len(prev_sent)}个",
+        f"昨日发现{len(prev_discovered)}个, 发送{len(prev_sent)}个",
     ]
     if missing:
-        detail_parts.append(f"漏发:{', '.join(missing)}")
+        detail_parts.append(f"昨日漏发:{', '.join(missing)}")
     else:
         detail_parts.append("无漏发")
 
@@ -260,15 +267,15 @@ def trigger_if_gap_detected(
 
     if self_heal_fn:
         log(
-            f"[streak-history] 触发 AI 自愈: 今日发现{len(missing)}个待续好友"
-            f"但昨日未发送 ({', '.join(missing)})"
+            f"[streak-history] 触发 AI 自愈: 昨日 {len(missing)} 个待续好友未发出 "
+            f"({', '.join(missing)})"
         )
         try:
             # 注意: self_heal 签名无 account 参数, 此处不可传 account=account
             # (旧写法 TypeError 被 except 吞掉, 自愈从未真正触发)
             self_heal_fn(
                 "streak_gap",
-                f"今日发现{len(missing)}个待续好友未发送(账号 {account}): "
+                f"昨日 {len(missing)} 个待续好友未发送(账号 {account}): "
                 f"{', '.join(missing)}",
             )
             return True

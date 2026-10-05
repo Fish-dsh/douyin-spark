@@ -105,5 +105,102 @@ class TestCoverage(unittest.TestCase):
         self.assertFalse(streak_history.coverage_heal_on_cooldown("qyf"))
 
 
+class TestCheckStreakHistory(unittest.TestCase):
+    """漏发判定口径(2026-10-04 事故)。
+
+    老口径 `今日discovered − 昨日sent` 会把**今天新形成的火花**判成漏发 ——
+    新火花昨天不在待续名单里, 自然也不在昨天的 sent 里, 于是每天必然误报一次,
+    每次都白烧一整轮 AI 自愈。正确口径是 `昨日discovered − 昨日sent`。
+    """
+
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmpdir.name)
+        self._old = streak_history.HISTORY_FILE
+        streak_history.HISTORY_FILE = self.root / "runtime" / "streak_history.json"
+
+    def tearDown(self):
+        streak_history.HISTORY_FILE = self._old
+        self.tmpdir.cleanup()
+
+    def _write_history(self, records: dict):
+        hf = streak_history._history_file("main")
+        hf.parent.mkdir(parents=True, exist_ok=True)
+        hf.write_text(json.dumps(records, ensure_ascii=False), encoding="utf-8")
+
+    @staticmethod
+    def _days():
+        from datetime import datetime, timedelta
+
+        today = datetime.now().strftime("%Y-%m-%d")
+        prev = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
+        return today, prev
+
+    def test_new_spark_today_is_not_a_miss(self):
+        """回归: 今天新出现的火花不是昨天漏发 —— 这是 10-04 白烧自愈的直接成因。"""
+        today, prev = self._days()
+        self._write_history(
+            {
+                prev: {"discovered": ["甲"], "sent": ["甲"], "failed": []},
+                today: {"discovered": ["甲", "丹", "依旧"], "sent": [], "failed": []},
+            }
+        )
+        missing, detail = streak_history.check_streak_history("main")
+        self.assertEqual(missing, [], f"新火花不该被判漏发: {detail}")
+        self.assertIn("无漏发", detail)
+
+    def test_yesterday_discovered_but_not_sent_is_a_real_miss(self):
+        today, prev = self._days()
+        self._write_history(
+            {
+                prev: {
+                    "discovered": ["甲", "乙"],
+                    "sent": ["甲"],
+                    "failed": ["乙"],
+                },
+                today: {"discovered": ["甲", "乙"], "sent": [], "failed": []},
+            }
+        )
+        missing, detail = streak_history.check_streak_history("main")
+        self.assertEqual(missing, ["乙"])
+        self.assertIn("昨日漏发", detail)
+
+    def test_no_previous_record_skips_comparison(self):
+        today = self._days()[0]
+        self._write_history({today: {"discovered": ["甲"], "sent": [], "failed": []}})
+        missing, detail = streak_history.check_streak_history("main")
+        self.assertEqual(missing, [])
+        self.assertIn("无昨日记录", detail)
+
+    def test_no_records_at_all(self):
+        missing, detail = streak_history.check_streak_history("main")
+        self.assertEqual(missing, [])
+        self.assertIn("无今日记录", detail)
+
+    def test_trigger_only_fires_self_heal_on_real_miss(self):
+        """误报不能触发自愈: 新火花场景下 self_heal 一次都不该被调。"""
+        from unittest.mock import Mock
+
+        today, prev = self._days()
+        self._write_history(
+            {
+                prev: {"discovered": ["甲"], "sent": ["甲"], "failed": []},
+                today: {"discovered": ["甲", "丹"], "sent": [], "failed": []},
+            }
+        )
+        fn = Mock(return_value=True)
+        self.assertFalse(streak_history.trigger_if_gap_detected("main", fn))
+        fn.assert_not_called()
+
+        self._write_history(
+            {
+                prev: {"discovered": ["甲", "乙"], "sent": ["甲"], "failed": ["乙"]},
+                today: {"discovered": ["甲", "乙"], "sent": [], "failed": []},
+            }
+        )
+        self.assertTrue(streak_history.trigger_if_gap_detected("main", fn))
+        fn.assert_called_once()
+
+
 if __name__ == "__main__":
     unittest.main()
