@@ -215,16 +215,10 @@ class TestSendSticker(unittest.TestCase):
         self.assertEqual(method, "未找到表情按钮")
 
     def test_panel_not_opened(self):
-        # First call: find emoji button, next 6: panel visible check
+        # First call: find emoji button, next 12: panel visible check (range(12))
         self.page.evaluate.side_effect = [
             {"x": 100, "y": 200},  # emoji button
-            False,
-            False,
-            False,
-            False,
-            False,
-            False,  # panel visible check x6
-        ]
+        ] + [False] * 12  # panel visible check x12 (放宽后的等待窗口)
 
         sent, method = send_sticker(self.page, "续火花")
 
