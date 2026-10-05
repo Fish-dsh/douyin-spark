@@ -284,11 +284,11 @@ class TestVerifyChatOpened(unittest.TestCase):
     def setUp(self):
         self.page = MagicMock()
 
-    def test_name_in_right_panel_passes(self):
+    def test_name_in_panel_passes(self):
         self.page.evaluate.return_value = {
             "box": True,
             "hits": 2,
-            "right_len": 500,
+            "panel_len": 500,
             "top_texts": ["好友J"],
         }
         ok, detail = verify_chat_opened(self.page, "好友J")
@@ -299,7 +299,7 @@ class TestVerifyChatOpened(unittest.TestCase):
         self.page.evaluate.return_value = {
             "box": True,
             "hits": 0,
-            "right_len": 500,
+            "panel_len": 500,
             "top_texts": ["另一个好友", "对方正在输入"],
         }
         ok, detail = verify_chat_opened(self.page, "好友J")
@@ -311,7 +311,7 @@ class TestVerifyChatOpened(unittest.TestCase):
         self.page.evaluate.return_value = {
             "box": False,
             "hits": 0,
-            "right_len": 0,
+            "panel_len": 0,
             "top_texts": [],
         }
         ok, detail = verify_chat_opened(self.page, "好友J")
