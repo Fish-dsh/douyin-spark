@@ -27,7 +27,11 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
-from logutil import LOG_FILE, log
+from logutil import (
+    LOG_FILE,
+    _under_test,
+    log,
+)  # 与测试日志改道同一判据: 自愈账本也不能落进生产 runtime
 
 _PROJECT_DIR = Path(__file__).resolve().parent.parent
 _COOLDOWN_FILE = _PROJECT_DIR / "runtime" / ".heal_cooldown"
@@ -274,7 +278,16 @@ _budget_deadline: float | None = None  # monotonic 时间戳; None = 未启用�
 # 总闸必须管**整晚**而不是管一个进程: `run_cron.sh` 在 rc=3 时会冷却后**冷启动重跑**,
 # 新进程的 `_heal_run_used_sec` 从 0 开始 → 每次重跑又拿到整整 20 分钟, 那晚的
 # "16 分钟被烧穿"就能重演 3 遍。所以消耗量额外落一份按自然日的账本, 进程重启接着算。
-_HEAL_LEDGER_FILE = _PROJECT_DIR / "runtime" / ".heal_budget"
+# **账本必须和生产隔离**: 单测里跑的是真的 `self_heal()` 门面, 一旦落到
+# `runtime/.heal_budget`, 就等于每晚测试都给次日的自愈扣掉一笔真实预算(与
+# `logutil._under_test()` 把测试日志改道 `spark.test.log` 同一个理由, 2026-10-05
+# 实测板子上被本地单测写下过 `used_sec: 0.016`)。
+_HEAL_LEDGER_FILE = Path(
+    os.environ.get("SPARK_HEAL_LEDGER")
+    or _PROJECT_DIR
+    / "runtime"
+    / (".heal_budget.test" if _under_test() else ".heal_budget")
+)
 
 
 def _ledger_used_today() -> float:
