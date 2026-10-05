@@ -32,7 +32,13 @@ from .discovery import HealRetryFailed, RenderHangDetected, discover_pending_fri
 from .finder import page_render_state, wait_chat_list, wait_chat_ui
 from .net_sniff import sniff_report
 from .self_heal import self_heal
-from .sender import click_friend, confirm_send, send_message, send_sticker
+from .sender import (
+    click_friend,
+    confirm_send,
+    send_message,
+    send_sticker,
+    verify_chat_opened,
+)
 from .session import (
     available_mb,
     close_session,
@@ -285,6 +291,15 @@ def process_friend(page, account: dict, name: str, dry_run: bool) -> tuple[str, 
         )
     except Exception:
         log("[warn] 等待会话输入框超时(15s), 仍尝试发送")
+
+    ok_id, id_detail = verify_chat_opened(page, name)
+    log(f"[核对] {id_detail}")
+    if not ok_id:
+        log(f"[失败] 『{name}』发送前身份核对未通过, 跳过(不盲发)")
+        log(
+            f"[timing] process_friend({name}) 耗时 {_fmt_duration(time.monotonic() - _t0)}"
+        )
+        return "fail", False
 
     # 固定发送"续火花": 优先表情包, 失败以文字兜底。
     log(f"[发送] 模式: 表情包 ({SEND_STICKER})")
