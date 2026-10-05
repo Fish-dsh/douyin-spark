@@ -12,6 +12,7 @@ from src.sender import (
     press_enter,
     send_message,
     send_sticker,
+    synthetic_click_row,
     try_send_button_or_enter,
     verify_chat_opened,
     xpath_text_literal,
@@ -276,6 +277,28 @@ class TestSendSticker(unittest.TestCase):
 
         self.assertFalse(sent)
         self.assertIn("表情发送异常", method)
+
+
+class TestSyntheticClickRow(unittest.TestCase):
+    def test_returns_hit_from_evaluate(self):
+        page = MagicMock()
+        page.evaluate.return_value = {"x": 185, "y": 562}
+        self.assertEqual(
+            synthetic_click_row(page, "某某"), {"x": 185, "y": 562}
+        )
+        args = page.evaluate.call_args[0]
+        self.assertIn("pointerdown", args[0])
+        self.assertEqual(args[1], "某某")
+
+    def test_missing_name_returns_none(self):
+        page = MagicMock()
+        page.evaluate.return_value = None
+        self.assertIsNone(synthetic_click_row(page, "某某"))
+
+    def test_evaluate_exception_returns_none(self):
+        page = MagicMock()
+        page.evaluate.side_effect = Exception("boom")
+        self.assertIsNone(synthetic_click_row(page, "某某"))
 
 
 class TestVerifyChatOpened(unittest.TestCase):
