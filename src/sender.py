@@ -9,6 +9,11 @@ from logutil import log
 from .debug import dump_page
 from .finder import find
 
+try:
+    from . import vision
+except ImportError:  # 以顶层模块方式加载时(src/ 在 sys.path 上)
+    import vision  # type: ignore[no-redef]
+
 INPUT_SELECTORS = [
     "[contenteditable='true']",
     "div[contenteditable]:not([contenteditable='false'])",
@@ -244,12 +249,35 @@ def _scroll_conversation_list(page: Page) -> None:
         pass
 
 
+def _vision_click_friend(page: Page, name: str):
+    """文本策略全失败时的视觉兜底: 视觉粗定位 + DOM 昵称核对, 一致才点击。
+
+    只点「DOM 现场读出的真实昵称 == name」的那一行, 故坐标偏一行也只会落到相邻的
+    真实好友上并被昵称核对挡下 —— **不会点错好友**。未启用/未命中返回 None。
+    """
+    if not vision.vision_enabled():
+        return None
+    row = vision.find_row(page, name)
+    if not row:
+        return None
+    try:
+        page.mouse.click(row["x"], row["y"])
+    except Exception as exc:
+        log(f"[定位] 视觉兜底点击『{name}』失败: {exc}")
+        return None
+    log(
+        f"[定位] 视觉兜底: DOM 校验昵称『{name}』一致, 点击 ({row['x']},{row['y']})"
+    )
+    return row
+
+
 def click_friend(page: Page, name: str, rounds: int = 4, round_wait_ms: int = 2500):
     """按昵称定位并点击好友; 返回点击到的 locator, 失败返回 None。
 
     三策略: locator("text=") 精确文本 / xpath contains(text()) 模糊文本 /
     title·data 属性兜底。会话列表为渐进渲染, 目标条目(尤其排在深处时)
     可能晚于首条数秒甚至数十秒才挂载, 故整组策略轮询多轮, 轮间滚动列表。
+    三策略全失败后再走一次视觉兜底(取版式变化时的最后活路)。
     """
     strategies = [
         ("get_by_text(exact)", page.get_by_text(name, exact=True).first),
@@ -275,6 +303,9 @@ def click_friend(page: Page, name: str, rounds: int = 4, round_wait_ms: int = 25
         if rnd < rounds:
             _scroll_conversation_list(page)
             page.wait_for_timeout(round_wait_ms)
+    clicked = _vision_click_friend(page, name)
+    if clicked is not None:
+        return clicked
     dump_page(page)
     return None
 

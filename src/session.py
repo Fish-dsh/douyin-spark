@@ -39,10 +39,12 @@ LAUNCH_ARGS = [
     "--renderer-process-limit=1",
 ]
 
-# 拦截 image/font: 发现/发送策略只用 DOM class/innerText, 不依赖图片与字体
-# 渲染(2026-09-30 实测板子内存峰值 ~1.2GB, available 仅剩 231MB, 贴近 415MB
-# 崩溃线; 图片资源是软渲染下的大头, 拦掉可显著降 RSS)
-_BLOCKED_TYPES = {"media", "image", "font"}
+# 2026-10-05 板子实测修订: 原先连 image/font 一起拦, 依据是"图片是软渲染下的
+# 内存大头"。实测证伪 —— A=现状全拦 / B=放行抖音自家 / C=完全不拦, 三档峰值
+# 1276/1281/1281 MB, 而同一档重跑波动就有 ±70MB: 拦图对 RSS 毫无影响(真正吃
+# 1.2GB 的是 chromium 自身)。但"一张图都不加载"是极强的机器人特征, 故改为只
+# 拦 media, 图片/字体一律放行。
+_BLOCKED_TYPES = {"media"}
 
 # 无物理 GPU 的虚拟显示(Xvfb)下 headed 模式必需: 保留软件光栅器 + 固定
 # SwiftShader GL, 否则重型页面(抖音/chat)合成器挂死、body 仅留 a11y 标签、
@@ -55,15 +57,12 @@ _SOFTWARE_GL_ARGS = [
     "--disable-gpu-compositing",
 ]
 
+# 只拦第三方广告: 抖音看不到"这些请求有没有发出去", 拦掉不改变它眼中的会话形态。
+# 抖音自家的埋点/风控/SSO 域(mon.snssdk.com、log.snssdk.com、sso.toutiao.com)
+# 一律放行 —— 拦自家埋点等于告诉抖音"这个会话没有风控心跳", 是自证机器人。
 _BLOCKED_DOMAINS = {
-    "mon.snssdk.com",
-    "monitor",
-    "analytics",
-    "beacon",
-    "log.snssdk.com",
-    "frontier.tiktokv.com",
     "ad.toutiao.com",
-    "sso.toutiao.com",
+    "frontier.tiktokv.com",
 }
 
 

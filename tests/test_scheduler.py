@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from datetime import datetime
 from pathlib import Path
@@ -72,6 +73,49 @@ class TestProcessFriend(unittest.TestCase):
 
         self.assertEqual(status, "ok")
         self.assertTrue(sent)
+
+    @patch("src.scheduler.wait_chat_ui")
+    @patch("src.scheduler.wait_chat_list")
+    @patch("src.scheduler.click_friend")
+    @patch("src.scheduler.send_sticker")
+    @patch("src.scheduler.confirm_send")
+    def test_process_friend_waits_for_input_box_before_send(
+        self, mock_confirm, mock_sticker, mock_click, mock_wait_list, mock_wait_ui
+    ):
+        """2026-10-06 好友A事故回归: 点击后必须先等消息输入框挂载再发送。"""
+        mock_wait_ui.return_value = True
+        mock_click.return_value = MagicMock()
+        mock_sticker.return_value = (True, "表情已发送")
+        mock_confirm.return_value = (True, "确认成功")
+
+        with patch("src.login.is_logged_in", return_value=True):
+            process_friend(self.page, self.cfg, "好友J", False)
+
+        self.page.wait_for_selector.assert_called_once()
+        args, kwargs = self.page.wait_for_selector.call_args
+        self.assertEqual(args[0], '[contenteditable="true"]')
+        self.assertEqual(kwargs.get("state"), "visible")
+
+    @patch("src.scheduler.wait_chat_ui")
+    @patch("src.scheduler.wait_chat_list")
+    @patch("src.scheduler.click_friend")
+    @patch("src.scheduler.send_sticker")
+    @patch("src.scheduler.confirm_send")
+    def test_process_friend_input_box_timeout_still_sends(
+        self, mock_confirm, mock_sticker, mock_click, mock_wait_list, mock_wait_ui
+    ):
+        mock_wait_ui.return_value = True
+        mock_click.return_value = MagicMock()
+        self.page.wait_for_selector.side_effect = TimeoutError("boom")
+        mock_sticker.return_value = (True, "表情已发送")
+        mock_confirm.return_value = (True, "确认成功")
+
+        with patch("src.login.is_logged_in", return_value=True):
+            status, sent = process_friend(self.page, self.cfg, "好友J", False)
+
+        self.assertEqual(status, "ok")
+        self.assertTrue(sent)
+        mock_sticker.assert_called_once()
 
     @patch("src.scheduler.wait_chat_ui")
     @patch("src.scheduler.wait_chat_list")
@@ -787,6 +831,64 @@ class TestSilentFailureHealRetry(unittest.TestCase):
         self.assertEqual((ok, fail, failed, skipped), (0, 1, ["A"], []))
 
 
+class TestSendPacing(unittest.TestCase):
+    """好友之间必须有随机停顿(拟人化节奏), 避免"零间隔连发"的机器人特征。"""
+
+    def test_random_gap_between_friends(self):
+        state = {"date": "2026-10-05", "sent": []}
+        process = MagicMock(return_value=("ok", True))
+        with (
+            patch("src.scheduler.open_session") as mock_open,
+            patch("src.scheduler.process_friend", process),
+            patch("src.scheduler.save_session_state"),
+            patch("src.scheduler.close_session"),
+            patch("src.scheduler.free_page_memory"),
+            patch("src.scheduler.memory_report"),
+            patch("src.scheduler.available_mb", return_value=2048),
+            patch("src.scheduler.write_state"),
+            patch("src.scheduler.random.uniform", return_value=7.0) as mock_uniform,
+            patch("src.scheduler.time.sleep") as mock_sleep,
+        ):
+            mock_open.return_value = (MagicMock(), MagicMock(), MagicMock())
+            _send_phase(
+                None,
+                {"browser_reuse": False},
+                {"name": "main"},
+                state,
+                ["A", "B"],
+                False,
+            )
+
+        self.assertEqual(mock_uniform.call_count, 1, "仅第 2 个好友前需要停顿")
+        self.assertIn(7.0, [c.args[0] for c in mock_sleep.call_args_list])
+
+    def test_no_gap_in_dry_run(self):
+        state = {"date": "2026-10-05", "sent": []}
+        process = MagicMock(return_value=("ok", True))
+        with (
+            patch("src.scheduler.open_session") as mock_open,
+            patch("src.scheduler.process_friend", process),
+            patch("src.scheduler.save_session_state"),
+            patch("src.scheduler.close_session"),
+            patch("src.scheduler.free_page_memory"),
+            patch("src.scheduler.memory_report"),
+            patch("src.scheduler.available_mb", return_value=2048),
+            patch("src.scheduler.write_state"),
+            patch("src.scheduler.random.uniform", return_value=7.0) as mock_uniform,
+        ):
+            mock_open.return_value = (MagicMock(), MagicMock(), MagicMock())
+            _send_phase(
+                None,
+                {"browser_reuse": False},
+                {"name": "main"},
+                state,
+                ["A", "B"],
+                True,
+            )
+
+        self.assertEqual(mock_uniform.call_count, 0, "dry_run 不应引入停顿")
+
+
 class TestDiscoverWithHangRetry(unittest.TestCase):
     """P3 三态判别: 渲染挂死(body 空)重开重试, 不触发 AI 自愈(2026-09-30 事故)。"""
 
@@ -990,6 +1092,9 @@ class TestPidLockExemption(unittest.TestCase):
             with (
                 patch.object(_scheduler_mod, "__file__", self._fake_file(proj)),
                 patch.object(_scheduler_mod, "_PID_FILE", None),
+                # 新语义(2026-10-04): 锁里的 PID 存活还不够, 必须 cmdline 含 spark.py
+                # 才算"另一实例"。这里显式模拟"持锁者确实是 spark.py"。
+                patch.object(_scheduler_mod, "_pid_is_spark", return_value=True),
                 patch.dict(os.environ),
             ):
                 os.environ.pop("SPARK_SKIP_PID_LOCK", None)
@@ -999,6 +1104,40 @@ class TestPidLockExemption(unittest.TestCase):
                 str(os.getpid()),
                 "获锁失败方不得覆盖别人的锁",
             )
+
+    def test_reused_pid_of_unrelated_process_is_reclaimed(self):
+        """锁里是存活但非 spark.py 的 PID(本测试进程) → 视为陈旧锁接管并覆盖。"""
+        with tempfile.TemporaryDirectory() as tmpd:
+            proj = self._mk_proj(tmpd)
+            lock = self._lock_file(proj)
+            lock.parent.mkdir(parents=True, exist_ok=True)
+            lock.write_text(str(os.getpid()), encoding="utf-8")
+            with (
+                patch.object(_scheduler_mod, "__file__", self._fake_file(proj)),
+                patch.object(_scheduler_mod, "_PID_FILE", None),
+                patch.dict(os.environ),
+            ):
+                os.environ.pop("SPARK_SKIP_PID_LOCK", None)
+                self.assertTrue(_acquire_pid_lock())
+            self.assertEqual(lock.read_text(encoding="utf-8"), str(os.getpid()))
+
+    def test_stale_by_age_is_reclaimed(self):
+        """锁里是存活 PID, 但锁文件年龄超过 _PID_STALE_SEC → 直接接管(兜住 PID 复用)。"""
+        with tempfile.TemporaryDirectory() as tmpd:
+            proj = self._mk_proj(tmpd)
+            lock = self._lock_file(proj)
+            lock.parent.mkdir(parents=True, exist_ok=True)
+            lock.write_text(str(os.getpid()), encoding="utf-8")
+            old = time.time() - (_scheduler_mod._PID_STALE_SEC + 3600)  # 4 小时前
+            os.utime(lock, (old, old))
+            with (
+                patch.object(_scheduler_mod, "__file__", self._fake_file(proj)),
+                patch.object(_scheduler_mod, "_PID_FILE", None),
+                patch.dict(os.environ),
+            ):
+                os.environ.pop("SPARK_SKIP_PID_LOCK", None)
+                self.assertTrue(_acquire_pid_lock())
+            self.assertEqual(lock.read_text(encoding="utf-8"), str(os.getpid()))
 
     def test_stale_lock_is_reclaimed(self):
         # 用一个"肯定不存在"的 PID 模拟挂死实例留下的陈旧锁。
@@ -1069,15 +1208,45 @@ class TestPidLockExemption(unittest.TestCase):
         self.assertEqual(len(verdicts), 1, f"取不到唯一判定行: {proc.stdout[:400]}")
         return verdicts[0]
 
+    @staticmethod
+    def _spawn_spark_holder(tmpd: Path):
+        """启动一个真实的 spark.py 辅助进程(内容 sleep), 用于模拟"持锁者确实是 spark.py"。
+
+        新语义下锁里的 PID 必须 cmdline 含 spark.py 才算"另一实例", 故不能再拿
+        测试进程自身的 PID 充当活持锁者。
+        """
+        helper = tmpd / "spark.py"
+        helper.write_text("import time\ntime.sleep(120)\n", encoding="utf-8")
+        proc = subprocess.Popen(
+            [sys.executable, str(helper)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        for _ in range(200):  # 等 /proc 条目出现, 确保写锁时该 PID 一定存活
+            if Path(f"/proc/{proc.pid}/cmdline").exists():
+                break
+            time.sleep(0.02)
+        return proc
+
     def test_child_process_is_blocked_by_parent_lock(self):
-        """跨进程复现原缺陷前提: 父进程持锁时, 未豁免的子进程确实争锁失败。"""
+        """跨进程复现原缺陷前提: 持锁者是**真正的 spark.py** 时, 未豁免的子进程确实争锁失败。
+
+        语义变化(2026-10-04): 原先用测试进程自身 PID 持锁即可阻断; 现在锁里 PID
+        还要求 cmdline 含 spark.py, 否则视为 PID 复用并接管。故改用真实 spark.py
+        辅助进程持锁。
+        """
         with tempfile.TemporaryDirectory() as tmpd:
             proj = self._mk_proj(tmpd)
             lock = self._lock_file(proj)
             lock.parent.mkdir(parents=True, exist_ok=True)
-            lock.write_text(str(os.getpid()), encoding="utf-8")
-            self.assertEqual(self._child_acquire(proj, exempt=False), "ACQ=False")
-            self.assertEqual(lock.read_text(encoding="utf-8"), str(os.getpid()))
+            holder = self._spawn_spark_holder(Path(tmpd))
+            try:
+                lock.write_text(str(holder.pid), encoding="utf-8")
+                self.assertEqual(self._child_acquire(proj, exempt=False), "ACQ=False")
+                self.assertEqual(lock.read_text(encoding="utf-8"), str(holder.pid))
+            finally:
+                holder.terminate()
+                holder.wait(timeout=10)
 
     def test_exempt_child_proceeds_despite_parent_lock(self):
         """P0-1 回归: 豁免子进程照常获锁(才能产出正向证据), 且不破坏父进程的锁。"""

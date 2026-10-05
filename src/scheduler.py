@@ -44,6 +44,11 @@ from .session import (
 
 _HEALABLE_ERRORS = (TimeoutError, OSError, ConnectionError, BrokenPipeError)
 
+# 拟人化节奏(2026-10-05): 原先好友之间零间隔连发、整轮只在开头抖 0-5 分钟,
+# 是"定时批量任务"的强特征。改为好友间随机停顿, 起始抖动放宽到 30 分钟。
+_SEND_GAP_RANGE = (3.0, 15.0)  # 好友之间的随机停顿(秒)
+_START_JITTER_MAX = 1800  # 每轮起始随机抖动上限(秒)
+
 _PID_FILE = None  # type: ignore[assignment]
 
 
@@ -52,6 +57,18 @@ def _check_clock_sanity() -> None:
     now = datetime.now()
     if now.year < 2026:
         log(f"[warn] 系统时钟异常({now:%Y-%m-%d %H:%M}), RTC 可能未同步")
+
+
+_PID_STALE_SEC = 3 * 3600  # PID 文件超过该年龄一律视为陈旧锁(兜住 PID 复用/无权限读取)
+
+
+def _pid_is_spark(pid: int) -> bool:
+    """该 PID 是否确实是 spark.py 主任务(而非被复用的无关进程)。"""
+    try:
+        cmdline = Path(f"/proc/{pid}/cmdline").read_bytes().decode("utf-8", "replace")
+    except OSError:
+        return False
+    return "spark.py" in cmdline
 
 
 def _acquire_pid_lock() -> bool:
@@ -77,13 +94,32 @@ def _acquire_pid_lock() -> bool:
     try:
         os.makedirs(os.path.dirname(_PID_FILE), exist_ok=True)
         if os.path.isfile(_PID_FILE):
+            stale = False
             try:
-                old_pid = int(Path(_PID_FILE).read_text(encoding="utf-8").strip())
-                os.kill(old_pid, 0)
-                log(f"[warn] 另一实例运行中(PID {old_pid}), 退出")
-                return False
-            except (ValueError, OSError):
+                age = time.time() - os.path.getmtime(_PID_FILE)
+                if age > _PID_STALE_SEC:
+                    stale = True
+                    log(
+                        f"[warn] PID 文件已存在 {age / 3600:.1f}h"
+                        f"(超过 {_PID_STALE_SEC / 3600:.0f}h 上限), 视为陈旧锁并接管"
+                    )
+            except OSError:
                 pass
+            if not stale:
+                old_pid = None
+                try:
+                    old_pid = int(Path(_PID_FILE).read_text(encoding="utf-8").strip())
+                    os.kill(old_pid, 0)
+                except (ValueError, OSError):
+                    old_pid = None
+                if old_pid is not None:
+                    if _pid_is_spark(old_pid):
+                        log(f"[warn] 另一实例运行中(PID {old_pid}), 退出")
+                        return False
+                    log(
+                        f"[warn] PID {old_pid} 存活但 cmdline 非 spark.py"
+                        "(疑似 PID 复用), 视为陈旧锁并接管"
+                    )
         with open(_PID_FILE, "w", encoding="utf-8") as f:
             f.write(str(os.getpid()))
         return True
@@ -239,6 +275,16 @@ def process_friend(page, account: dict, name: str, dry_run: bool) -> tuple[str, 
             f"[timing] process_friend({name}) 耗时 {_fmt_duration(time.monotonic() - _t0)}"
         )
         return "ok", False
+
+    # 2026-10-06 好友A事故: 点击列表项同秒即返回, 会话面板(含消息输入框)可能尚未
+    # 挂载; 直接发送会误把顶部搜索框 input[type=text] 当输入框, 字打进搜索框假发送。
+    # 故先等消息输入框(唯一的 contenteditable)可见再走发送链路。
+    try:
+        page.wait_for_selector(
+            '[contenteditable="true"]', state="visible", timeout=15000
+        )
+    except Exception:
+        log("[warn] 等待会话输入框超时(15s), 仍尝试发送")
 
     # 固定发送"续火花": 优先表情包, 失败以文字兜底。
     log(f"[发送] 模式: 表情包 ({SEND_STICKER})")
@@ -446,7 +492,11 @@ def _send_phase(p2, cfg, account, state: dict, pending: list[str], dry_run: bool
     skipped_names: list[str] = []
     _t0 = time.monotonic()
     log(f"[debug] 开始发送阶段, pending={pending}, state.sent={state['sent']}")
-    for fname in pending:
+    for idx, fname in enumerate(pending):
+        if idx and not dry_run:
+            gap = random.uniform(*_SEND_GAP_RANGE)
+            log(f"[pace] 好友间随机停顿 {gap:.1f}s(拟人化节奏)")
+            time.sleep(gap)
         log(f"[debug] 处理好友: {fname}, 已发送={state['sent']}")
         if fname in state.get("sent", []):
             log(f"【{fname}】已在 state.json(可能由 verify-send 门禁发送), 跳过")
@@ -752,7 +802,7 @@ def run() -> None:
         if args.force or args.no_jitter:
             log("[jitter] 跳过随机抖动 (--force/--no-jitter)")
         else:
-            jitter_sec = rng.randint(0, 300)
+            jitter_sec = rng.randint(0, _START_JITTER_MAX)
             if jitter_sec > 0:
                 log(f"[jitter] 随机延迟 {jitter_sec // 60}分{jitter_sec % 60}秒")
                 time.sleep(jitter_sec)
@@ -761,6 +811,7 @@ def run() -> None:
 
         # 逐账号处理
         _t0_run = time.monotonic()
+        worst_rc = 0
         for idx, account in enumerate(accounts):
             if (
                 account.get("password")
@@ -779,12 +830,22 @@ def run() -> None:
                     args.verify_send,
                 )
                 # verify-send 为一次性门禁: 只对第一个账号执行后即退出
-                if args.verify_send or rc != 0:
+                if args.verify_send:
                     sys.exit(rc)
+                if rc != 0:
+                    # 单个账号失败不再掐断整轮(2026-10-04 评审): 否则 main 一挂,
+                    # 后面的副账号当晚根本不会跑。记下最差 rc, 继续处理后续账号。
+                    log(
+                        f"[账号 {account.get('name', idx)}] 返回码 {rc}, "
+                        "记录并继续处理后续账号"
+                    )
+                    worst_rc = rc
             else:
                 log(
                     f"【账号 {account.get('name', idx)} 未配置 account/password 且无登录态, 跳过】"
                 )
         log(f"[timing] 本次运行总耗时 {_fmt_duration(time.monotonic() - _t0_run)}")
+        if worst_rc:
+            sys.exit(worst_rc)
     finally:
         _release_pid_lock()

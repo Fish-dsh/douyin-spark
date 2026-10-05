@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -322,6 +323,66 @@ class TestHealthCheck(unittest.TestCase):
     def test_notify_cmd_missing_returns_none(self):
         self.assertIsNone(health_check.load_notify_cmd())
 
+    # ---- notify 送达确认(2026-10-04: 告警链路不再静默失败) ----
+
+    def test_notify_confirms_delivery_on_zero_exit(self):
+        health_check.CONFIG_FILE.write_text(
+            json.dumps({"notify_cmd": "true"}), encoding="utf-8"
+        )
+        with patch(
+            "src.health_check.subprocess.run",
+            return_value=MagicMock(returncode=0),
+        ):
+            self.assertTrue(health_check.notify("boom"))
+
+    def test_notify_false_on_nonzero_exit(self):
+        health_check.CONFIG_FILE.write_text(
+            json.dumps({"notify_cmd": "false"}), encoding="utf-8"
+        )
+        with patch(
+            "src.health_check.subprocess.run",
+            return_value=MagicMock(returncode=1),
+        ):
+            self.assertFalse(health_check.notify("boom"))
+
+    def test_notify_false_on_exception(self):
+        health_check.CONFIG_FILE.write_text(
+            json.dumps({"notify_cmd": "boom"}), encoding="utf-8"
+        )
+        with patch("src.health_check.subprocess.run", side_effect=RuntimeError("no sh")):
+            self.assertFalse(health_check.notify("boom"))
+
+    def test_notify_false_when_unconfigured(self):
+        self.assertFalse(health_check.notify("boom"))
+
+    def test_main_no_marker_when_notify_not_confirmed(self):
+        """告警未确认送达时不得写 FAIL_MARKER, 否则下一晚会被永久静音。"""
+        self._write_state(day="2000-01-01")
+        self._write_log()
+        with (
+            patch("sys.argv", ["health_check.py", "--quiet"]),
+            patch("src.health_check.notify", return_value=False),
+        ):
+            self.assertEqual(health_check.main(), 1)
+        self.assertFalse(
+            health_check.FAIL_MARKER.is_file(), "告警未送达不得写已提醒标记"
+        )
+
+    def test_notify_only_on_change_retries_when_not_confirmed(self):
+        """notify 未确认送达 → 不写标记 → 下一次仍会尝试告警(不静音)。"""
+        self._write_state(day="2000-01-01")
+        self._write_log()
+        with (
+            patch(
+                "sys.argv", ["health_check.py", "--quiet", "--notify-only-on-change"]
+            ),
+            patch("src.health_check.notify", return_value=False) as mock_notify,
+        ):
+            self.assertEqual(health_check.main(), 1)
+            self.assertFalse(health_check.FAIL_MARKER.is_file())
+            self.assertEqual(health_check.main(), 1)
+            self.assertEqual(mock_notify.call_count, 2, "未送达应每次都重试告警")
+
 
 class TestHeadedConfigCheck(unittest.TestCase):
     """P1: 有头模式配置断言(2026-09-30 事故: 板子 config.json 丢两键)。"""
@@ -496,6 +557,25 @@ class TestRunInProgressGate(unittest.TestCase):
                 (self.root / ".health_failed").is_file(), "运行中不得改失败标记"
             )
             mock_notify.assert_not_called()
+
+    def test_long_running_spark_is_not_exempt(self):
+        """PID 仍活且确为 spark.py, 但锁文件年龄超过 _MAX_LEGIT_RUN_MIN → 视为挂死, 继续判定。"""
+        pid_file = health_check.PID_FILE
+        pid_file.write_text("4242", encoding="utf-8")
+        self._write_proc(4242, "python\x00spark.py\x00")
+        old = time.time() - (health_check._MAX_LEGIT_RUN_MIN + 50) * 60
+        os.utime(pid_file, (old, old))
+        with (
+            patch("sys.argv", ["health_check.py", "--quiet"]),
+            patch("src.health_check.notify") as mock_notify,
+            patch.object(health_check, "STATE_FILE", self.root / "state.json"),
+            patch.object(health_check, "LOG_FILE", self.root / "spark.log"),
+            patch.object(health_check, "CONFIG_FILE", self.root / "config.json"),
+            patch.object(health_check, "FAIL_MARKER", self.root / ".health_failed"),
+        ):
+            # 状态/日志全缺 → 豁免解除后必须继续判定并 FAIL, 且真的告警
+            self.assertEqual(health_check.main(), 1)
+            mock_notify.assert_called_once()
 
 
 if __name__ == "__main__":
