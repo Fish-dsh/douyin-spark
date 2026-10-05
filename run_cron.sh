@@ -4,15 +4,12 @@ cd /opt/douyin-spark 2>>/tmp/run_cron.err || {
     exit 1
 }
 mkdir -p runtime
-# cron 默认 PATH 只有 /usr/bin:/bin, 找不到 /usr/local/bin 下的 pi 与 node(v22):
-# 自愈 AI 通过 _PI_CMD="pi" 调用, PATH 缺失会直接 FileNotFoundError。
-export PATH="/usr/local/bin:$PATH"
 # 有头 chromium 跑在 Xvfb 虚拟显示上(规避抖音 headless 拦截, 2026-09-24)
 # Xvfb 由 xvfb.service 常驻 :99; 可用 SPARK_DISPLAY 覆盖
 export DISPLAY="${SPARK_DISPLAY:-:99}"
 # 退出码语义:
 #   0 = 成功/无待续好友/窗口外
-#   3 = 自愈成功但本进程重试失败(代码已修复) → 冷却180s冷启动重跑, 最多3次
+#   3 = 本进程内重试仍失败 → 冷却180s冷启动重跑, 最多3次
 #   1 = 一般异常 → 重试 1 次(2026-09-30 事故: main 失败后 qyf 根本没跑;
 #       但 rc=1 重试前必须检查剩余窗口, 00:20 后不重试, 避免耗尽整窗)
 #   2 = 未登录 → 直接退出, 不重试
@@ -21,11 +18,10 @@ export DISPLAY="${SPARK_DISPLAY:-:99}"
 # 124 = timeout 包裹杀掉的挂死进程(同 rc=4 思路: 显式可见, 不静默)
 # 130(Ctrl+C)人工中断, 不重跑
 #
-# 时间预算(2026-10-04 事故重排, 详见 src/self_heal.py `_HEAL_RUN_BUDGET_SEC` 注释):
+# 时间预算(2026-10-04 事故重排):
 #   45m → **90m**。两账号实测串行发送需 ~60 分钟(单账号发现 40s + 逐好友 1.3~3.5min),
-#   再叠加 ±5min 抖动与自愈, 45 分钟**在无故障的正常夜里都不够** —— 10-04 就是
-#   发到第 4/8 个被 timeout 杀掉(rc=124)、后 5 个好友漏发。90m 保证:
-#   抖动 5 + 运行级自愈上限 20 + 发送 ~60 = 85 分钟仍有余量。
+#   再叠加 ±5min 抖动, 45 分钟**在无故障的正常夜里都不够** —— 10-04 就是
+#   发到第 4/8 个被 timeout 杀掉(rc=124)、后 5 个好友漏发。90m 留足余量。
 #   发送窗口只约束**开始时刻**(23:30-00:30), 跑到凌晨一点不违规。
 #
 # 硬截止(2026-10-04 评审补上, 这才是"90m 够用"能成立的前提):
@@ -60,16 +56,6 @@ for attempt in 1 2 3; do
     # timeout 兜住"进程挂死长驻持锁": 无上限时一次挂死会让后续每天的 cron 都撞锁退出
     timeout ${_tmo}m .venv/bin/python spark.py >/dev/null 2>>runtime/spark.log
     rc=$?
-    # 进程被外圈杀掉/被 OOM 干掉时, 自愈用 start_new_session 派生的 pi 子代理会变成
-    # 孤儿继续在项目目录里活动 —— 2026-10-04 实测: rc=124 之后 25 秒, 孤儿把单测
-    # 跑进了**生产** runtime/spark.log, 写下 42 条伪造的「账号 main 完成」行,
-    # 足以让 health_check 对真实的漏发判 OK。spark.py 已经没了 ⇒ 此刻还活着的
-    # 自愈子代理必然已无主, 按本项目自愈子代理特有的 --tools 串精确回收。
-    if [ "$rc" -eq 124 ] || [ "$rc" -ge 128 ]; then
-        pkill -u "$(id -un)" -f -- '--tools read,write,edit,bash,grep,find,ls' \
-            >/dev/null 2>&1 || true
-        echo "$(date '+%F %T') [run_cron] 主进程被信号/超时杀掉(rc=${rc}), 已回收无主的自愈子代理" >> runtime/spark.log
-    fi
     if [ "$rc" -eq 130 ]; then
         exit 130
     fi
@@ -100,7 +86,7 @@ for attempt in 1 2 3; do
         echo "$(date '+%F %T') [run_cron] 运行失败(rc=1), 冷却 60s 后重试 1/1 次" >> runtime/spark.log
         sleep 60
     else
-        echo "$(date '+%F %T') [run_cron] 自愈后重试失败(rc=3), ${attempt}/3 次, 冷却 180s 后冷启动重跑" >> runtime/spark.log
+        echo "$(date '+%F %T') [run_cron] 本进程重试失败(rc=3), ${attempt}/3 次, 冷却 180s 后冷启动重跑" >> runtime/spark.log
         sleep 180
     fi
 done

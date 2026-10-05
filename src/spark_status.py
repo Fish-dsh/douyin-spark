@@ -26,7 +26,7 @@ class SparkDiscoveryError(Exception):
     """火花发现的四条检测策略( CSS class / 文字特征 / 图标扫描 / 结构兜底 )全部未命中。
 
     用于向 spark.py 传递「疑似抖音页面改版导致选择器失效」的信号,
-    从而触发 AI 自愈( self_heal )去更新选择器。
+    从而触发本地恢复策略/告警( self_heal )。
     """
 
 

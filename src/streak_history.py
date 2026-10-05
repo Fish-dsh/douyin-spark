@@ -6,7 +6,7 @@
   - save_daily_record: 每次运行后保存今日发现/发送/失败列表
   - load_daily_record: 加载历史某日的记录
   - check_streak_history: 比对今日发现与昨日发送，返回漏发好友列表
-  - trigger_if_gap_detected: 若发现异常自动触发 AI 自愈
+  - trigger_if_gap_detected: 若发现异常触发本地恢复/告警
 """
 
 from __future__ import annotations
@@ -223,7 +223,7 @@ def check_streak_history(account: str | None = None) -> tuple[list[str], str]:
     # 判据是**昨天自己有没有发漏**, 不是"今天新出现的火花昨天发过没"。
     # 老写法 `today_discovered - prev_sent` 会把「今天新形成的火花」(昨天压根不在
     # 待续名单里, 自然也不在昨天的 sent 里)一律判成漏发 → 每天必然误报一次,
-    # 每次都白烧一整轮 AI 自愈(2026-10-04: 丹/依旧/再過一個世紀 三个新火花触发
+    # 每次都白烧一整轮旧 AI 自愈(2026-10-04: 丹/依旧/再過一個世紀 三个新火花触发
     # streak_gap, 叠加引擎 429 共烧掉 16 分钟, 把账号 13800000002 挤出发送窗口)。
     # 昨天的 discovered(待续名单) − 昨天的 sent(实际发出) 才是真漏发。
     missing = list(prev_discovered - prev_sent)
@@ -243,7 +243,7 @@ def trigger_if_gap_detected(
     account: str | None = None,
     self_heal_fn=None,
 ) -> bool:
-    """检测历史记录差异并自动触发 AI 自愈。
+    """检测历史记录差异并触发本地恢复判定(漏发无本地手段 → 告警)。
 
     Args:
         account:       账号名(None 表示默认账号)
@@ -267,7 +267,7 @@ def trigger_if_gap_detected(
 
     if self_heal_fn:
         log(
-            f"[streak-history] 触发 AI 自愈: 昨日 {len(missing)} 个待续好友未发出 "
+            f"[streak-history] 触发本地恢复策略: 昨日 {len(missing)} 个待续好友未发出 "
             f"({', '.join(missing)})"
         )
         try:

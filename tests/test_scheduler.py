@@ -774,7 +774,7 @@ class TestSilentFailureHealRetry(unittest.TestCase):
             patch("src.scheduler.write_state"),
         ):
             mock_open.return_value = (MagicMock(), MagicMock(), MagicMock())
-            ok, fail, failed = _send_phase(
+            ok, fail, failed, skipped = _send_phase(
                 None, {"browser_reuse": False}, {"name": "main"}, state, ["A"], False
             )
 
@@ -783,7 +783,8 @@ class TestSilentFailureHealRetry(unittest.TestCase):
         )
         self.assertEqual(mock_heal.call_count, 1, "同一好友同轮不重复烧 API")
         self.assertEqual(mock_open.call_count, 2)
-        self.assertEqual((ok, fail, failed), (0, 1, ["A"]))
+        # 静默失败(无异常)按本地策略归入 transient → 值得补扫, 不进 skip
+        self.assertEqual((ok, fail, failed, skipped), (0, 1, ["A"], []))
 
 
 class TestDiscoverWithHangRetry(unittest.TestCase):

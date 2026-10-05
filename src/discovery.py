@@ -24,11 +24,11 @@ class HealRetryFailed(Exception):
 
 
 class RenderHangDetected(Exception):
-    """页面 body 全空(渲染挂死): 瞬时环境问题, 应重开会话而非触发 AI 自愈。
+    """页面 body 全空(渲染挂死): 瞬时环境问题, 应重开会话而非触发自愈。
 
     2026-09-30 事故: headless 渲染挂死 → 发现策略全未命中 → 抛 SparkDiscoveryError
-    → 误触发 AI 自愈(GLM 429 重试 35 分钟, 根因错判)。本异常用于在三态判别中
-    把「渲染挂死」从「选择器失效」里剥离出来。
+    → 误触发旧 AI 自愈(GLM 429 重试 35 分钟, 根因错判; 该链已于 2026-10-05 删除)。
+    本异常用于在三态判别中把「渲染挂死」从「选择器失效」里剥离出来。
     """
 
 
@@ -46,14 +46,14 @@ def discover_pending_friends(
     try:
         discovered = discover_friends_with_spark(page)
     except SparkDiscoveryError as exc:
-        # 三态判别: body 全空 = 渲染挂死(瞬时, 重开会话即可, 不烧 AI);
-        # body 有内容但策略全未命中 = 疑似选择器失效(才走 AI 自愈)。
+        # 三态判别: body 全空 = 渲染挂死(瞬时, 重开会话即可);
+        # body 有内容但策略全未命中 = 疑似选择器失效(才走本地恢复策略)。
         if page_render_state(page) == "blank":
             raise RenderHangDetected(
                 f"发现策略全未命中且页面 body 全空(渲染挂死, 非选择器问题): {exc}"
             ) from exc
         log(
-            f"[heal] 火花发现策略全失效(页面有内容, 疑似选择器失效), 触发 AI 自愈: {exc}"
+            f"[heal] 火花发现策略全失效(页面有内容, 疑似选择器失效), 触发本地恢复策略: {exc}"
         )
         shot = dump_page(page)
         if self_heal(
