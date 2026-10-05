@@ -311,25 +311,38 @@ def click_friend(page: Page, name: str, rounds: int = 4, round_wait_ms: int = 25
 # 2026-10-06 (ChatGPT 评审 #1/#3 落地): 发送前核对「打开的确实是目标会话」。
 # 三态: 名字出现在右侧面板=确认; 右侧面板已渲染但找不到名字=冲突(拦截,
 # 假发送/点错行的最后闸门); 面板读不懂(改版/未渲染)=不改变现状, 放行。
+# 2026-10-06 评审: 不用屏幕坐标(x>=380 这类, 列表宽度一变即失效), 改用
+# DOM 包含关系——「当前会话面板」定义为消息输入框向上找到的第一个宽祖先,
+# 目标昵称只需出现在该祖先内。祖先取宽不取窄, 判读偏差只会倒向放行而非误拦。
 _JS_CHAT_IDENTITY = """(name) => {
-    const out = {box: false, hits: 0, right_len: 0, top_texts: []};
+    const out = {box: false, hits: 0, panel_len: 0, top_texts: []};
     try {
         const ed = document.querySelector('[contenteditable="true"]');
-        out.box = !!(ed && ed.getBoundingClientRect().width > 0);
+        if (!ed) return out;
+        const er = ed.getBoundingClientRect();
+        out.box = er.width > 0 && er.height > 0;
+        if (!out.box) return out;
+        let root = null;
+        let p = ed;
+        for (let i = 0; i < 10; i++) {
+            p = p.parentElement;
+            if (!p) break;
+            const r = p.getBoundingClientRect();
+            if (r.width >= window.innerWidth * 0.4) { root = p; break; }
+        }
+        if (!root) return out;
         let scanned = 0;
-        for (const el of document.querySelectorAll('body *')) {
-            if (++scanned > 4000) break;
-            let r;
-            try { r = el.getBoundingClientRect(); } catch (e) { continue; }
-            if (r.width <= 0 || r.height <= 0 || r.x < 380) continue;
+        for (const el of root.querySelectorAll('*')) {
+            if (++scanned > 3000) break;
+            if (el.children.length > 0) continue;
             const t = (el.innerText || '').trim();
             if (!t) continue;
-            if (el.children.length === 0) {
-                if (t.includes(name)) out.hits++;
-                if (r.y < 140 && t.length < 40 && out.top_texts.length < 3)
-                    out.top_texts.push(t.slice(0, 40));
-            }
-            out.right_len += t.length;
+            const r = el.getBoundingClientRect();
+            if (r.width <= 0 || r.height <= 0) continue;
+            out.panel_len += t.length;
+            if (t.includes(name)) out.hits++;
+            if (out.top_texts.length < 3 && t.length < 40)
+                out.top_texts.push(t.slice(0, 40));
         }
     } catch (e) {}
     return out;
@@ -345,12 +358,12 @@ def verify_chat_opened(page: Page, name: str) -> tuple:
     if not isinstance(r, dict):
         return True, "身份核对返回异常, 放行"
     if r.get("hits", 0) > 0:
-        return True, f"身份核对: 目标『{name}』在右侧面板确认"
-    if r.get("box") and r.get("right_len", 0) > 0:
+        return True, f"身份核对: 目标『{name}』在当前会话面板确认"
+    if r.get("box") and r.get("panel_len", 0) > 0:
         tops = " / ".join(r.get("top_texts", [])) or "(无文本)"
         return (
             False,
-            f"身份核对冲突: 右侧面板未出现『{name}』, 顶部文本=『{tops}』, 拦截发送",
+            f"身份核对冲突: 当前会话面板未出现『{name}』, 面板文本=『{tops}』, 拦截发送",
         )
     return True, "身份核对: 面板未渲染或读不到文本, 无法判定, 放行"
 
