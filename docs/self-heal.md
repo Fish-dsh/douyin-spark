@@ -1,28 +1,73 @@
 # 自愈机制（无人值守）
 
-程序出错时自动尝试修复，全程无需人工。两层配合：
+程序出错时自动恢复，全程无需人工。两层配合：
 
-1. **运行时自愈（进程内，无 AI）**：浏览器崩溃自动重启会话重试、登录失效自动重登、页面加载失败重载（`spark.py` 内部）。
-2. **AI 修复（`src/self_heal.py`，默认 GLM 免费）**：运行时自愈仍失败时，通过 pi 驱动 **智谱 GLM** 免费模型（`glm-4.7-flash`）修复代码。**付费档已退出自动链（2026-10-01 决策）**：`config.json` 即便写 `"self_heal_engine": "pi"`（deepseek 付费），自动修复链也一律从免费引擎起步且**只在免费引擎之间回落**（`_PAID_ENGINES` 恒空）——无人值守不允许产生 API 费用。原「免费全挂才求助付费」的兜底，改为三件事替代：① **运行级总闸 `_HEAL_RUN_BUDGET_SEC=1200s`**（**整晚**共享一份：消耗记在 `runtime/.heal_budget`（`{day, used_sec}`，按自然日），所以 `run_cron.sh` rc=3 冷启动重跑的新进程**接着算**而不是重新拿一份额度；剩余 < `_HEAL_MIN_USEFUL_SEC`(=验证预留 660 + 修复地板 180 = 840s) 就直接跳过、零 API 消耗——自愈跑在**发送主链路里**，修复层永远不能把发送层挤出局，2026-10-04 事故即"每次调用各享 1200s、一晚叠加 5 次烧 16 分钟吃穿 timeout 致 5 人漏发"；账本读不出来按 0 算——宁可多修一次，也不让一个坏文件把整晚的自愈能力静音）+ 单次预算 `_HEAL_BUDGET_SEC=1200s` 并按段划分（验证预留 = 2×单次上限 + 60 = 660s，修复阶段实得 540s）；② GLM 重试 `_GLM_MAX_ATTEMPTS=7`，且**连续**限流 2 次即判定该模型当下不可用、立刻让位下一个免费引擎（避免重演 2026-09-30「429 原地硬等 35 分钟」）；③ 整条免费链跑空后休息 45s **复跑一轮**（`_AGENT_ROUNDS=2`，前提是剩余预算仍够验证）。两轮全空 → 回滚 + **复用 `health_check.notify_cmd` 通道确定性告警**（`_notify_engine_exhausted`），不再静默。付费引擎实现（`_run_pi`）保留为人工排障入口，需手工调用。**开关**：优先级 env `SPARK_SELF_HEAL=1/0` > `config.json` 的 `self_heal` > 默认（**免费引擎=开、付费引擎=关**，后者是给"配置里还写着 pi"的旧机器的双保险）；关闭时只记日志、等人工处理（第 1 层运行时自愈与第 3 层保底重跑不受影响）。**前置**：pi 须在 PATH；引擎不可用（未装/不可执行）时只跳过、**不回落付费引擎**。
+1. **运行时自愈（进程内，无 AI）**：浏览器崩溃自动重启会话重试、渲染挂死重开会话、页面加载失败 reload（`spark.py` 内部）。
+2. **本地恢复策略表（`src/self_heal.py` + `src/recovery.py`）**：把错误**分类**成故障类别，查表得到确定性恢复动作；没有本地手段时**告警**。
 
-## 流程
+## 2026-10-05 降级（重要背景）
 
-- **触发场景**：`process_friend` 关键异常（超时/连接/EPIPE/Target closed）——先免费重启浏览器重试一次，仍失败才 AI 修；火花发现三策略全部未命中（疑似抖音改版选择器失效，抛 `SparkDiscoveryError`）。
-- **流程**：**备份** → **git 提交修复前基线**（2026-08-15 起，项目已是 git 仓库，自愈前后自动 commit；非 git 仓库静默降级）→ pi 无头修复（`pi -p --append-system-prompt .pi/maintainer.md`）→ 立即冷却（防验证子进程嵌套递归）→ **权威验证**（`py_compile` 全量 + `spark.py --dry-run` 真实执行，并对本次运行日志做**正向证据复核**；发送路径故障时额外 `spark.py --verify-send` 真实发送**全部待续好友**（含置顶强制续）验证**发送链路**，成功会写 `state.json` 防主流程重发）→ 通过则 git 提交修复结果并重试；失败自动重试一次排除瞬时抖动，仍失败则回滚备份并 git 提交回滚结果；若失败疑似内存压力导致（验证子进程 OOM/浏览器崩溃），**保留修复不回滚**（交由重试/次日 cron 复核）。**验证子进程必须带 `SPARK_SKIP_PID_LOCK=1`**（2026-10-01 修复 P0-1）：自愈是在**已持 PID 互斥锁的主进程内部**触发的，子进程若照常争锁会看到父 PID 存活 → 走「另一实例运行中」分支裸 return → **rc=0 但日志无正向证据** → 判 `noevidence` → 每一次 AI 修复都被误回滚（即无人值守自愈从未真正生效）。豁免位由 `_run_spark_validation` 注入，置位进程不写锁文件，因此也不会误删父进程的锁。**同一个 `child_env` 还必须注入 `SPARK_LOG_FILE=runtime/heal_verify.log`**（2026-10-04 评审）：验证子进程走的是 `python spark.py --dry-run` 这个**正常入口**，`_under_test()` 判不出它是验证，于是它会用真实调度代码往**生产** `runtime/spark.log` 写 `==== 账号 X 完成: 发送 N / 失败 M ====`——health_check 现在逐账号判收尾，这一行足以把"今晚真漏发"判成健康（与 2026-10-04 那次"孤儿跑单测污染生产日志"同一类事故，只是这次写入者是自愈自己、且每晚都可能发生）。正向证据取子进程 stdout/stderr（`capture_output`），与落盘文件无关，改道不伤门禁。
-- **视觉诊断**：触发自愈时 `_dump_page` 先保存页面截图到 `runtime/heal_screenshots/`，`self_heal` 调多模态模型判断页面结构/选择器失效根因，结论并入故障报告给 AI 参考。**唯一路径 = GLM 免费多模态 `glm-4.6v-flash`（裸 HTTP 直连），与所选修复引擎无关**；原「`self_heal_engine: "pi"` 时走 deepseek 付费视觉」的分支已于 2026-10-01 删除（它会让 agnes 引擎下的"免费自愈"暗中扣费）。无 key/调用失败/超时/截图不可用一律降级为纯文本上下文，不阻塞自愈。
-- **验证**：由 `self_heal.py` 本地执行，不信任 AI 自证；**仅退出码 0 不算通过**——`dry-run` 还须本次日志出现「待发送 N≥1」（防选择器退化静默发现 0 好友白过门禁），`verify-send` 还须出现「发送成功」（防发送链路退化）；验证因登录态失效（非代码问题）时降级为仅 py_compile（`--verify-send` 同规则）。
-- **已知边界（2026-09-06 审查记录，暂不处理，功能可能后续再做）**：① 多账号下 `--verify-send` 只覆盖 `accounts[0]`（首个账号后退出），故障落在其他账号时日志证据可能"代过门禁"或误回滚——现生产单账号、多账号暂停，启用前需先处理；② 窗口外 `--verify-send` 退出码 0 且无证据 → 判 `noevidence` 会回滚本有效的修复——自愈只在窗口内 cron 触发，属理论边界（2026-10-01 注：该边界原先还有第二个成因——验证子进程被 PID 锁挡住而裸 return，同样表现为"rc=0 无证据"，已由 `SPARK_SKIP_PID_LOCK` 豁免修掉；剩下的只有真·窗口外这一种）。
-- **冷却**：同一错误签名每自然日最多修复 1 次，防死循环；失败当日不再重试。
-- **常驻性**：AI 引擎不常驻内存，仅在故障时通过 pi CLI 拉起。
-- **安全**：故障报告与 AI 输出均不含 `.env` / `runtime/storage.json` / `runtime/state.json` 内容（脱敏）。
-- **保底重跑**：自愈成功后进程内 reload/冷开重试仍失败时，`spark.py` 返回退出码 3，`run_cron.sh` 冷却 180s 后**冷启动重跑**（最多 3 次）——新进程选择器已修复，直接续上火花，避免「修复成功但当天发不出」。**重跑不重新拿一份自愈额度**：总闸账本在 `runtime/.heal_budget`（按自然日），新进程启动即接着算；**重跑也不越过 01:35 硬截止**（`_HARD_STOP_MIN`：不足 20 分钟不起新一轮、够起也把 timeout 收窄到剩余分钟数），否则 01:45 的健康检查会撞上"主任务还在跑"而不判定。外圈另有 `timeout` 包裹：进程挂死长驻持锁会被杀（rc=124 显式可见；124/被信号杀死时还会 `pkill` 回收无主的自愈子代理——`start_new_session` 派生的 pi 子进程不随主进程退出，2026-10-04 实测它在主进程死后又往生产 `spark.log` 写了 42 条伪造完成行）。原为 45m，2026-10-04 放宽：两账号串行实测需 ~60 分钟，45 分钟在无故障的正常夜里都不够。**退出码 4** = 未获得 PID 锁（另一实例持锁）→ 本次跳过、不重试、**不计成功**（此前裸 return 得 rc=0，锁被挂死实例长期持有时 cron 视角天天"成功"、静默断火）。
+此前第 2 层是「AI 改源码」：通过 pi 驱动 GLM/AGNES 在运行时修改 `src/` 代码。板子审计结论是它**从未成功过一次**（git 里只有 5 条 `heal: 修复前基线` + 1 条 `heal: 回滚(验证未通过)`，没有一条"修复完成"；`.heal_cache` 三个签名全 `failed`）。
+
+根因不是引擎不好，而是**工具与问题错配**：真实故障形态（选择器失效 / 渲染挂死 / 限流 / OOM / 登录过期）**没有一个是源码 bug**；而每次触发最多要烧 20 分钟预算，还会把发送窗口挤爆（2026-10-04 事故：一晚烧穿 `timeout` → 5 个好友漏发）。
+
+同类无人值守项目（Playwright 自愈库 / 运维 watchdog）的共识做法是「错误分类 → 确定性恢复动作 → 告警」，故照此降级。**现在零 API 调用、毫秒级返回、完全可预测。**
+
+## 分类 → 策略（`src/recovery.py`，纯函数）
+
+| 故障类别 | 命中特征（示例） | 恢复动作 | 门面返回 |
+|---|---|---|---|
+| `render_hang` | 渲染挂死 / body 全空 / blank | 重开会话后重试 | True |
+| `login` | 未登录 / 登录态 / logged_out | 跳过 + **告警** | False |
+| `resource` | out of memory / 内存不足 | 重开会话后重试 | True |
+| `transient` | timeout / target closed / econnreset / **发送未确认** | 原样重试 | True |
+| `selector` | 未命中 / 选择器 / 失效 / 覆盖缺失 / 改版 | reload 后重试 | True |
+| `unknown` | 认不出的一律归此 | 跳过 + **告警** | False |
+
+判定顺序即优先级（`render_hang` → `login` → `resource` → `transient` → `selector` → `unknown`），越"具体/危险"的越先判，避免 OOM 日志里恰好出现"未找到"就被误判为选择器。策略表就是"运维策略"——调它不需要碰业务代码。
+
+## 对外接口（未变）
+
+```python
+self_heal(error_type, error_msg, extra="", screenshot_path="") -> bool
+# True  = 建议调用方按策略重试；False = 跳过，别浪费发送窗口
+```
+
+调用方自己执行动作（只有它手里有页面与会话句柄）：
+
+- `src/discovery.py`：发现阶段选择器失效 → `self_heal` 返回 True → reload 重试一次，仍失败冷开页面再试，再失败抛 `HealRetryFailed`（rc=3，交 `run_cron.sh` 冷启动重跑）。
+- `src/scheduler.py` `_send_phase`：瞬时故障先重启浏览器重试一次；静默失败（`发送未确认`）走 `_heal_after_send_failure` 判定；渲染挂死抛 `RenderHangDetected` → 重开会话。
+- `src/scheduler.py` `_coverage_gate`：发现覆盖缺失 → 分类为 `selector` → 重试成功则 rc=3 冷启动补发（`coverage_heal_on_cooldown` 有 24h 冷却）。
+- `src/streak_history.py`：历史漏发（`streak_gap`）→ 未知类 → 告警。
+
+## skip-and-continue（2026-10-05 一并做的）
+
+`_send_phase` 现在按本地策略给失败好友分流：
+
+- `should_retry` 为真（transient / selector / render_hang / resource）→ 进入**补扫**阶段换新会话重试；
+- 为假（unknown / login）→ 记入 `skipped_names`，**不再补扫**，日志 `[skip]` 一行，继续下一个好友。
+
+一个救不回的好友不该继续吃掉后面好友的时间（抄自同类项目的 `continue_on_failure`）。跳过的名单会并入当日 `save_daily_record` 的 `failed`。
+
+## 告警（无人值守的安全网）
+
+`login` / `unknown` 两类本地无手段，通过 `self_heal._alert` **复用 `health_check.notify_cmd` 通道**确定性告警。同一错误签名**每自然日最多告警一次**（账本 `runtime/.heal_alerted`），防告警疲劳；未配置 `notify_cmd` 或执行失败都只记日志，不影响主流程。
+
+无人值守最坏的结果不是没修好，而是**没人知道没修好**——这是付费兜底退出后必须补上的一环。
+
+## 开关
+
+优先级：env `SPARK_SELF_HEAL=1/0` > `config.json` 的 `self_heal` > 默认**开**。关闭时只把错误写进日志、等人工处理；第 1 层运行时自愈与 `run_cron.sh` 重跑不受影响。
+
+## 保底重跑（未变）
+
+自愈后进程内 reload/冷开重试仍失败时，`spark.py` 返回退出码 3，`run_cron.sh` 冷却 180s 后**冷启动重跑**（最多 3 次）——新进程选择器若已人工修好，直接续上火花。整晚有硬截止 `_HARD_STOP_MIN=95`（01:35），超时 90m；详见 `docs/deployment.md`。
 
 ## 已知局限（无人值守下接受）
 
-- pi 修复耗时波动大（数分钟～单进程 300s 上限）；整轮自愈受**运行级总闸 `_HEAL_RUN_BUDGET_SEC`** 与单次 `_HEAL_BUDGET_SEC` 总预算约束，超预算一律「先回滚再标 inconclusive」。
-- free 模型对「最小修改」遵从不稳定，可能做过度修改（如新增兜底策略），但只要通过验证门禁即视为修复成功。
-- **免费引擎全挂 = 当天不修**（付费档不入链）：靠「重试 + 复跑 + 告警」而非花钱兜底，所以 GLM/AGNES 同时不可用时只回滚并通知人工，火花靠 `run_cron.sh` 重跑与人工补跑兜。引擎不可用（`OSError`：未安装/不可执行/调用超时）时**跳过自愈且不回落付费引擎**。
+- `selector` 类（抖音改版）本地**修不好**，只能靠 reload 重试扛过瞬时抖动 + 告警等人工更新 `src/spark_status.py` 的选择器。这是刻意的：改选择器需要人判断新版页面结构，AI 猜测的风险高于收益。
+- 多账号下 `--verify-send` 只覆盖 `accounts[0]`（现生产单账号，启用多账号前需处理）。
 
 ## 设计文档
 
-架构决策、组件拆分、验证门禁三态等历史设计见 `docs/decisions/2026-08-09-self-heal-pi-design.md`；pi 的提示词约束见 `.pi/maintainer.md`。
+历史设计（pi 修复架构、验证门禁三态、预算账本）见 `docs/decisions/2026-08-09-self-heal-pi-design.md` 与 `WORKLOG.md`；`.pi/maintainer.md` 为历史 pi 提示词约束（已不参与自动链）。

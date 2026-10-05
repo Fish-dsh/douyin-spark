@@ -6,7 +6,6 @@
   "headless": false,
   "display": ":99",
   "self_heal": true,
-  "self_heal_engine": "glm",
   "accounts": [
     {
       "name": "main",

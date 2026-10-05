@@ -35,7 +35,8 @@ douyin-spark/
 │   ├── config.py          # 配置/state/窗口判定/.env
 │   ├── debug.py           # 截图 dump（runtime/heal_screenshots/）
 │   ├── login.py           # 登录逻辑（登录态存取、auto_login 密码重登）
-│   ├── self_heal.py       # 自愈：pi 驱动 GLM/AGNES 免费模型修代码（付费档不入自动链；前后自动 git commit）
+│   ├── self_heal.py       # 自愈门面：错误分类 → 本地恢复策略 → 告警（零 API、不改源码）
+│   ├── recovery.py        # 纯函数分类/恢复策略表（自愈的决策表，零依赖）
 │   ├── health_check.py    # 健康检查：state 日期+当日日志收尾校验
 │   └── streak_history.py  # 火花历史检测（覆盖门禁：近 3 天已续好友应再现今日发现名单）
 ├── logutil.py             # 日志（控制台 + 持久文件句柄，轮转友好）
@@ -60,17 +61,6 @@ douyin-spark/
 
 ```bash
 cd douyin-spark
-
-# 0. 安装自愈 AI 引擎（默认免费：pi + 智谱 GLM 免费模型）
-npm install -g --ignore-scripts @earendil-works/pi-coding-agent
-#    然后在 ~/.pi/agent/models.json 配 glm provider，并在 ~/.pi/agent/auth.json 写 glm 的 api_key
-#    （或设环境变量 ZHIPU_API_KEY）；详见 AGENTS.md「核心模块」的 self_heal.py 条。
-#    可选引擎（config.json 的 self_heal_engine）：
-#      "glm"      = 智谱 GLM 免费模型（默认，也是当前部署值）
-#      "agnes"    = AGNES AI 免费模型（经 pi 驱动）
-#      "pi"       = 付费 deepseek —— 2026-10-01 起**不进入自动修复链**（无人值守不产生
-#                   API 费用）：写这个值也只会从免费引擎起步、只在免费引擎间回落，
-#                   免费全挂时改为「重试 + 整链复跑 + notify_cmd 告警」并回滚等人工。
 
 # 1. 创建虚拟环境并安装依赖
 python3 -m venv .venv
@@ -103,6 +93,6 @@ chmod 600 .env                       # 权限收紧，保护账号密码
 | [AGENTS.md](AGENTS.md) | AI agent 操作手册（命令、约定、坑、破坏性操作前检查） |
 | [docs/deployment.md](docs/deployment.md) | 部署到 OrangePi、cron 配置、内存优化、ssh 免密直连操作约定 |
 | [docs/operations.md](docs/operations.md) | config.json 配置、登录管理、常见问题、日常维护 |
-| [docs/self-heal.md](docs/self-heal.md) | 自愈机制（运行时自愈 + AI 修复 + 视觉诊断 + 保底重跑） |
+| [docs/self-heal.md](docs/self-heal.md) | 自愈机制（运行时自愈 + 本地恢复策略表 + 告警 + 保底重跑） |
 | [docs/decisions/2026-08-09-self-heal-pi-design.md](docs/decisions/2026-08-09-self-heal-pi-design.md) | 自愈重写架构决策（ADR） |
 | [WORKLOG.md](WORKLOG.md) | 项目工作日志：会话时间线、事故复盘、关键决策 |

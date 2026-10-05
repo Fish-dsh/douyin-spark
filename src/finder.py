@@ -56,7 +56,7 @@ def page_render_state(page: Page) -> str:
     """检测页面渲染状态: 返回 'blank'(渲染挂死) 或 'content'(有实质内容)。
 
     2026-09-30 事故: headless 下渲染挂死, body 全空, 发现策略全部未命中,
-    被误判为「选择器失效」触发 AI 自愈(根因错判, 白烧 35 分钟 API)。
+    被误判为「选择器失效」触发自愈(根因错判, 白烧 35 分钟 API)。
     body 全空 = 瞬时渲染问题, 重开会话即可; 有内容但列表超时才疑似选择器失效。
     阈值 50 字符: 正常聊天页有导航/标题/会话文本, 远超此值; 挂死页 body 为空。
     """
@@ -96,6 +96,6 @@ def wait_chat_list(page: Page, tries: int = 30, interval_ms: int = 5000) -> bool
         f"[ERROR] 等待会话列表内容超时({tries * interval_ms // 1000}s): "
         "会话列表始终未渲染出内容。可能原因: ①页面渲染挂死(body 空, 应重开会话) "
         "②选择器失效(页面有内容但结构变了) ③确无任何会话。"
-        "请结合 page_render_state 判别, 勿直接触发 AI 自愈"
+        "请结合 page_render_state 判别, 勿直接触发恢复策略"
     )
     return False

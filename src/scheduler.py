@@ -15,7 +15,7 @@ from playwright.sync_api import sync_playwright
 
 from logutil import log
 
-from . import streak_history
+from . import recovery, streak_history
 from .config import (
     CHAT_URL,
     DEFAULT_BROWSER_RECYCLE_MB,
@@ -57,11 +57,11 @@ def _check_clock_sanity() -> None:
 def _acquire_pid_lock() -> bool:
     """PID 文件互斥: 防止 cron 重叠导致双实例争抢 512MB 内存。返回 True = 获锁成功。
 
-    **豁免位 `SPARK_SKIP_PID_LOCK=1`**(自愈验证子进程专用): 自愈是在已持锁的主进程**内部**
-    触发的, 它派生的 `spark.py --dry-run/--verify-send` 子进程若照常争锁, 会看见父 PID 存活
-    → 走"另一实例运行中"分支 → 裸 return → **rc=0 且日志无「待发送≥1」** → `_log_evidence`
-    判 `noevidence` → 每一次 AI 修复都被误判失败并回滚(2026-10-01 评审发现)。置位后本进程
-    不写 PID 文件, 因此也不会在退出时误删父进程的锁。
+    **豁免位 `SPARK_SKIP_PID_LOCK=1`**(持锁期间手工跑验证子进程专用): 主任务持锁期间想手工跑
+    `spark.py --dry-run/--verify-send` 时, 子进程若照常争锁, 会看见父 PID 存活 → 走
+    "另一实例运行中"分支 → 裸 return → **rc=0 且日志无「待发送≥1」** → `_log_evidence`
+    判定无证据(2026-10-01 评审发现)。置位后本进程不写 PID 文件, 因此也不会在退出时误删
+    父进程的锁。
     """
     global _PID_FILE
     if os.environ.get("SPARK_SKIP_PID_LOCK", "").strip().lower() in (
@@ -109,11 +109,11 @@ def _fmt_duration(sec: float) -> str:
 
 
 def _heal_after_send_failure(fname: str, ai_healed: bool, page=None) -> bool:
-    """发送/确认链路失败(返回 fail 而非抛异常)时补一次 AI 自愈。
+    """发送/确认链路失败(返回 fail 而非抛异常)时补一次本地恢复判定。
 
-    这是 except 分支自愈的盲区: 抖音改版若导致"点了没发出去""发到错的地方"等
-    静默失败, 不会抛异常, 于是永远不会触发自愈, 只会静默地没续上火花。
-    自愈内部有同日冷却(同错误签名每自然日 1 次), 不会重复烧 API。
+    这是 except 分支的盲区: 抖音改版若导致"点了没发出去""发到错的地方"等
+    静默失败, 不会抛异常, 于是永远不会走恢复链路, 只会静默地没续上火花。
+    这里把它显式送进 `self_heal` 分类(静默失败 → transient → 重试一次)。
 
     page: 仍在使用的页面对象(必须在关闭前传入)。调用方要保证此处在关页之前,
     否则拿不到截图 —— 而截图是"页面改版"场景下视觉诊断的关键输入。
@@ -126,7 +126,7 @@ def _heal_after_send_failure(fname: str, ai_healed: bool, page=None) -> bool:
             shot = dump_page(page)
         except Exception as exc:
             log(f"【{fname}】发送失败后截图失败(继续无截图自愈): {exc}")
-    log(f"【{fname}】发送未确认(非异常路径), 触发 AI 自愈")
+    log(f"【{fname}】发送未确认(非异常路径), 触发本地恢复判定")
     return bool(
         self_heal(
             "process_friend",
@@ -134,6 +134,17 @@ def _heal_after_send_failure(fname: str, ai_healed: bool, page=None) -> bool:
             f"friend={fname}",
             screenshot_path=shot,
         )
+    )
+
+
+def _worth_local_retry(failure_msg: str) -> bool:
+    """本地策略判定: 该失败是否值得进补扫(纯函数, 与 self_heal 共用同一张策略表)。
+
+    抄自同类无人值守项目的 continue_on_failure: 一个本地判定"救不回"的好友
+    (未知错误 / 登录类)不该继续吃掉后面好友的时间, 直接跳过。
+    """
+    return recovery.should_retry(
+        recovery.policy(recovery.classify("process_friend", failure_msg))
     )
 
 
@@ -198,7 +209,7 @@ def process_friend(page, account: dict, name: str, dry_run: bool) -> tuple[str, 
         if page_render_state(page) == "blank":
             # 渲染挂死(body 全空)是瞬时环境问题, 与发现阶段同策: 抛给调用方重开会话
             # 重试, 绝不在这张残缺页面上硬撑 —— 硬撑必然「未找到表情按钮」→文字兜底
-            # →确认失败, 再白烧一轮 AI 自愈(2026-10-01 事故: 好友在 150s 空页上判失败)。
+            # →确认失败。硬撑只会白烧这一晚的发送窗口(2026-10-01 事故: 好友在 150s 空页上判失败)。
             raise RenderHangDetected(
                 f"好友『{name}』会话列表超时且页面 body 全空(渲染挂死)"
             )
@@ -282,8 +293,8 @@ def _discover_with_hang_retry(
 ) -> tuple[list[str], int]:
     """发现阶段(含渲染挂死重开重试)。
 
-    渲染挂死(body 全空)是瞬时环境问题: 重开会话重试 1-2 次, 不触发 AI 自愈
-    (2026-09-30 事故: 渲染挂死被误判为选择器失效, 白烧 35 分钟 API)。
+    渲染挂死(body 全空)是瞬时环境问题: 重开会话重试 1-2 次, 不走恢复策略
+    (2026-09-30 事故: 渲染挂死被误判为选择器失效, 白烧 35 分钟 API(旧 AI 链))。
 
     返回 (pending, 退出码): 退出码 0 = 发现成功(pending 可为空);
     1 = 渲染挂死重开仍空白/一般异常; 3 = 自愈后重试仍失败(需冷启动重跑)。
@@ -305,7 +316,7 @@ def _discover_with_hang_retry(
                 # 超时但页面有内容: 不谎报「已就绪」, 交由发现策略判定是否选择器失效
                 log(
                     "[warn] 等待会话列表超时但页面有内容, 按疑似选择器失效继续发现"
-                    "(发现失败将走 AI 自愈)"
+                    "(发现失败将走本地恢复策略)"
                 )
             pending = discover_pending_friends(page, cfg, state, today, force, dry_run)
             sniff_report(page)
@@ -323,7 +334,7 @@ def _discover_with_hang_retry(
             if hang_retries > _HANG_RETRIES:
                 log(
                     f"[ERROR] 渲染挂死重开 {_HANG_RETRIES} 次仍空白, 放弃本账号"
-                    f"(瞬时环境问题, 不触发 AI 自愈): {exc}"
+                    f"(瞬时环境问题, 不触发本地恢复): {exc}"
                 )
                 log(f"[timing] 发现阶段耗时 {_fmt_duration(time.monotonic() - _t0)}")
                 return [], 1
@@ -360,7 +371,7 @@ def _coverage_gate(account_name: str, pending: list[str], state: dict) -> int:
         log("[streak-history] 覆盖缺失自愈 24h 冷却中, 仅告警不重触")
         return 0
     streak_history.record_coverage_heal(account_name)
-    log("[heal] 发现覆盖缺失, 触发 AI 自愈(现有发现自愈链路)")
+    log("[heal] 发现覆盖缺失, 触发本地恢复策略(发现链路)")
     try:
         healed = self_heal(
             "discover",
@@ -419,15 +430,20 @@ def _verify_send_phase(p2, cfg, account, state: dict, pending: list[str]) -> int
 
 
 def _send_phase(p2, cfg, account, state: dict, pending: list[str], dry_run: bool):
-    """发送阶段: 逐好友发送, 含瞬时故障重试/AI自愈/渲染挂死处理。
+    """发送阶段: 逐好友发送, 含瞬时故障重试/本地恢复/渲染挂死处理。
 
-    返回 (ok_count, fail_count, failed_names)。
+    返回 (ok_count, fail_count, failed_names, skipped_names)。
+
+    `skipped_names`: 本地策略判定"不值得再试"的失败好友(未知错误 / 登录类) ——
+    不进入补扫。抄自同类无人值守项目的 continue_on_failure: 一个救不回的好友
+    不该继续吃掉后面好友的时间。
     """
     shared_browser = None
     reuse = cfg.get("browser_reuse", DEFAULT_BROWSER_REUSE)
     recycle_mb = cfg.get("browser_recycle_mem_mb", DEFAULT_BROWSER_RECYCLE_MB)
     ok_count = fail_count = 0
     failed_names: list[str] = []
+    skipped_names: list[str] = []
     _t0 = time.monotonic()
     log(f"[debug] 开始发送阶段, pending={pending}, state.sent={state['sent']}")
     for fname in pending:
@@ -438,6 +454,7 @@ def _send_phase(p2, cfg, account, state: dict, pending: list[str], dry_run: bool
             continue
         retried = False
         ai_healed = False
+        reason = ""  # 最后一次失败的摘要, 供本地策略分类
         while True:
             fb = fctx = fpage = None
             try:
@@ -454,12 +471,13 @@ def _send_phase(p2, cfg, account, state: dict, pending: list[str], dry_run: bool
                     and _heal_after_send_failure(fname, ai_healed, fpage)
                 ):
                     ai_healed = True
-                    log(f"【{fname}】发送失败后 AI 自愈完成, 重启浏览器重试")
+                    log(f"【{fname}】本地恢复策略建议重试, 重启浏览器重试")
                     continue
             except KeyboardInterrupt:
                 raise
             except Exception as exc:
                 log(f"【{fname}】处理异常: {exc}")
+                reason = str(exc)
                 is_hang = isinstance(exc, RenderHangDetected)
                 is_critical = isinstance(
                     exc, _HEALABLE_ERRORS
@@ -489,7 +507,7 @@ def _send_phase(p2, cfg, account, state: dict, pending: list[str], dry_run: bool
                         screenshot_path=shot,
                     )
                 ):
-                    log(f"【{fname}】AI 修复完成, 重启浏览器重试")
+                    log(f"【{fname}】本地恢复完成, 重启浏览器重试")
                     if reuse:
                         _discard_shared_browser(shared_browser, fctx)
                         fctx = None
@@ -531,15 +549,23 @@ def _send_phase(p2, cfg, account, state: dict, pending: list[str], dry_run: bool
             log(f"【{fname}】定位链路通过(未真正发送)")
         else:
             fail_count += 1
-            failed_names.append(fname)
-            log(f"【{fname}】处理失败(不中断其他好友)")
+            if not reason:
+                reason = (
+                    f"发送未确认: {fname}" if status == "fail" else f"处理失败: {fname}"
+                )
+            if _worth_local_retry(reason):
+                failed_names.append(fname)
+                log(f"【{fname}】处理失败(本地策略: 重试), 转入补扫")
+            else:
+                skipped_names.append(fname)
+                log(f"【{fname}】处理失败(本地策略: 跳过, 不再补扫, 继续下一个好友)")
 
     if reuse and shared_browser is not None:
         close_session(shared_browser, None)
         memory_report("session-closed")
 
     log(f"[timing] 发送阶段耗时 {_fmt_duration(time.monotonic() - _t0)}")
-    return ok_count, fail_count, failed_names
+    return ok_count, fail_count, failed_names, skipped_names
 
 
 def _retry_phase(p2, cfg, account, state: dict, failed_names: list[str]):
@@ -643,11 +669,16 @@ def process_account(
             return _verify_send_phase(p2, cfg, account, state, pending)
 
         # ---- 阶段2: 发送会话 ----
-        ok_count, fail_count, failed_names = _send_phase(
+        ok_count, fail_count, failed_names, skipped_names = _send_phase(
             p2, cfg, account, state, pending, dry_run
         )
 
-        # ---- 阶段3: 失败补扫 ----
+        # ---- 阶段3: 失败补扫(仅本地策略判定"值得重试"的) ----
+        if skipped_names:
+            log(
+                f"[skip] 本地策略跳过 {len(skipped_names)} 个好友"
+                f"(不再补扫, 不中断本账号): {', '.join(skipped_names)}"
+            )
         if failed_names and not dry_run:
             retry_ok, retry_fail = _retry_phase(p2, cfg, account, state, failed_names)
             ok_count += retry_ok
@@ -660,7 +691,10 @@ def process_account(
         )
 
         streak_history.save_daily_record(
-            account=name, discovered=pending, sent=state["sent"], failed=failed_names
+            account=name,
+            discovered=pending,
+            sent=state["sent"],
+            failed=[*failed_names, *skipped_names],
         )
         streak_history.trigger_if_gap_detected(
             account=name,
