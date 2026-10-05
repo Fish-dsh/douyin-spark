@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -1302,6 +1303,54 @@ class TestPidLockExemption(unittest.TestCase):
         ):
             run()
         self.assertEqual(ctx.exception.code, 4)
+
+
+class TestHeartbeat(unittest.TestCase):
+    """业务心跳(2026-10-06, ChatGPT round-2 ④): 每个业务事件敲一次 heartbeat.json,
+    让健康检查能区分「进程活着且在推进」与「进程活着但卡死」。"""
+
+    def test_heartbeat_written_and_atomic(self):
+        with tempfile.TemporaryDirectory() as tmpd:
+            hb = Path(tmpd) / "sub" / "heartbeat.json"
+            with patch.object(_scheduler_mod, "_HEARTBEAT_FILE", hb):
+                _scheduler_mod._heartbeat("friend_start:某某", "main", "某某")
+                data = json.loads(hb.read_text(encoding="utf-8"))
+                self.assertEqual(data["stage"], "friend_start:某某")
+                self.assertEqual(data["account"], "main")
+                self.assertEqual(data["friend"], "某某")
+                self.assertIn("ts", data)
+                # 二次敲覆盖而非追加, 且不留 tmp
+                _scheduler_mod._heartbeat("account_done", "main")
+                data2 = json.loads(hb.read_text(encoding="utf-8"))
+                self.assertGreaterEqual(data2["ts"], data["ts"])
+                self.assertFalse((hb.parent / "heartbeat.tmp").exists())
+
+    def test_heartbeat_failure_never_raises(self):
+        """写心跳失败(路径不可写等)必须静默 —— 它绝不能在主流程中途引爆。"""
+        with patch.object(
+            _scheduler_mod, "_HEARTBEAT_FILE", Path("/proc/definitely-not-writable/hb.json")
+        ):
+            _scheduler_mod._heartbeat("stage", "acc")  # 不抛异常即通过
+
+    def test_process_friend_beats_on_start(self):
+        with tempfile.TemporaryDirectory() as tmpd:
+            hb = Path(tmpd) / "heartbeat.json"
+            page = MagicMock()
+            with (
+                patch.object(_scheduler_mod, "_HEARTBEAT_FILE", hb),
+                patch("src.scheduler.wait_chat_ui", return_value=True),
+                patch("src.scheduler.wait_chat_list", return_value=True),
+                patch("src.login.is_logged_in", return_value=True),
+                patch("src.scheduler.click_friend", return_value="clicked"),
+                patch("src.scheduler.verify_chat_opened", return_value=(True, "ok")),
+                patch("src.scheduler.send_sticker", return_value=(True, "策略1")),
+            ):
+                status, sent = process_friend(page, {"name": "main"}, "某某", False)
+            self.assertTrue(sent)
+            self.assertEqual(status, "ok")
+            data = json.loads(hb.read_text(encoding="utf-8"))
+            self.assertEqual(data["stage"], "friend_start:某某")
+            self.assertEqual(data["account"], "main")
 
 
 if __name__ == "__main__":

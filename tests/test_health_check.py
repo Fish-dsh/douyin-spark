@@ -492,19 +492,44 @@ class TestRunInProgressGate(unittest.TestCase):
     def setUp(self):
         self.tmpdir = tempfile.TemporaryDirectory()
         self.root = Path(self.tmpdir.name)
-        self._old = (health_check.PID_FILE, health_check._PROC_ROOT)
+        self._old = (
+            health_check.PID_FILE,
+            health_check._PROC_ROOT,
+            health_check.HEARTBEAT_FILE,
+        )
         health_check.PID_FILE = self.root / ".spark.pid"
         health_check._PROC_ROOT = self.root / "proc"
+        health_check.HEARTBEAT_FILE = self.root / "heartbeat.json"
         health_check._PROC_ROOT.mkdir(parents=True, exist_ok=True)
 
     def tearDown(self):
-        health_check.PID_FILE, health_check._PROC_ROOT = self._old
+        (
+            health_check.PID_FILE,
+            health_check._PROC_ROOT,
+            health_check.HEARTBEAT_FILE,
+        ) = self._old
         self.tmpdir.cleanup()
 
     def _write_proc(self, pid: int, cmdline: str):
         d = health_check._PROC_ROOT / str(pid)
         d.mkdir(parents=True, exist_ok=True)
         (d / "cmdline").write_bytes(cmdline.encode())
+
+    def _write_heartbeat(self, age_min: float = 0.0):
+        import json as _json
+
+        health_check.HEARTBEAT_FILE.write_text(
+            _json.dumps(
+                {
+                    "ts": time.time() - age_min * 60,
+                    "iso": "2026-10-06 00:30:00",
+                    "stage": "friend_start:某某",
+                    "account": "main",
+                    "friend": "某某",
+                }
+            ),
+            encoding="utf-8",
+        )
 
     def test_live_spark_pid_is_run_in_progress(self):
         health_check.PID_FILE.write_text("4242", encoding="utf-8")
@@ -542,6 +567,7 @@ class TestRunInProgressGate(unittest.TestCase):
     def test_main_skips_judgement_and_keeps_marker_while_running(self):
         health_check.PID_FILE.write_text("4242", encoding="utf-8")
         self._write_proc(4242, "python\x00spark.py\x00")
+        self._write_heartbeat(0.0)  # 心跳新鲜 = 业务在推进, 才允许豁免
         with (
             patch("sys.argv", ["health_check.py", "--quiet"]),
             patch("src.health_check.notify") as mock_notify,
@@ -563,6 +589,7 @@ class TestRunInProgressGate(unittest.TestCase):
         pid_file = health_check.PID_FILE
         pid_file.write_text("4242", encoding="utf-8")
         self._write_proc(4242, "python\x00spark.py\x00")
+        self._write_heartbeat(0.0)  # 心跳新鲜也挡不住进程龄超限
         old = time.time() - (health_check._MAX_LEGIT_RUN_MIN + 50) * 60
         os.utime(pid_file, (old, old))
         with (
@@ -574,6 +601,61 @@ class TestRunInProgressGate(unittest.TestCase):
             patch.object(health_check, "FAIL_MARKER", self.root / ".health_failed"),
         ):
             # 状态/日志全缺 → 豁免解除后必须继续判定并 FAIL, 且真的告警
+            self.assertEqual(health_check.main(), 1)
+            mock_notify.assert_called_once()
+
+    # ---- 心跳豁免升级(2026-10-06, ChatGPT round-2 ④): 「活着但卡死」不再静音 ----
+
+    def test_heartbeat_fresh_status_ok(self):
+        self._write_heartbeat(2.0)
+        fresh, where = health_check._heartbeat_status()
+        self.assertTrue(fresh)
+        self.assertIn("friend_start", where)
+
+    def test_heartbeat_stale_when_over_threshold(self):
+        self._write_heartbeat(health_check._HEARTBEAT_FRESH_MIN + 10)
+        fresh, where = health_check._heartbeat_status()
+        self.assertFalse(fresh)
+        self.assertIn("分钟前", where)
+
+    def test_heartbeat_missing_file_is_not_fresh(self):
+        fresh, where = health_check._heartbeat_status()
+        self.assertFalse(fresh)
+        self.assertIn("缺失", where)
+
+    def test_heartbeat_garbled_is_not_fresh(self):
+        health_check.HEARTBEAT_FILE.write_text("{not-json", encoding="utf-8")
+        fresh, _ = health_check._heartbeat_status()
+        self.assertFalse(fresh)
+
+    def test_alive_process_with_stale_heartbeat_is_not_exempt(self):
+        """核心回归: 进程活着、进程龄未超限, 但心跳陈旧 → 疑似卡死, 继续判定并告警。"""
+        health_check.PID_FILE.write_text("4242", encoding="utf-8")
+        self._write_proc(4242, "python\x00spark.py\x00")
+        self._write_heartbeat(health_check._HEARTBEAT_FRESH_MIN + 10)
+        with (
+            patch("sys.argv", ["health_check.py", "--quiet"]),
+            patch("src.health_check.notify") as mock_notify,
+            patch.object(health_check, "STATE_FILE", self.root / "state.json"),
+            patch.object(health_check, "LOG_FILE", self.root / "spark.log"),
+            patch.object(health_check, "CONFIG_FILE", self.root / "config.json"),
+            patch.object(health_check, "FAIL_MARKER", self.root / ".health_failed"),
+        ):
+            self.assertEqual(health_check.main(), 1)
+            mock_notify.assert_called_once()
+
+    def test_alive_process_without_heartbeat_file_is_not_exempt(self):
+        """无心跳文件同样不得豁免(否则「锁被挂死实例持有」继续整晚静音)。"""
+        health_check.PID_FILE.write_text("4242", encoding="utf-8")
+        self._write_proc(4242, "python\x00spark.py\x00")
+        with (
+            patch("sys.argv", ["health_check.py", "--quiet"]),
+            patch("src.health_check.notify") as mock_notify,
+            patch.object(health_check, "STATE_FILE", self.root / "state.json"),
+            patch.object(health_check, "LOG_FILE", self.root / "spark.log"),
+            patch.object(health_check, "CONFIG_FILE", self.root / "config.json"),
+            patch.object(health_check, "FAIL_MARKER", self.root / ".health_failed"),
+        ):
             self.assertEqual(health_check.main(), 1)
             mock_notify.assert_called_once()
 

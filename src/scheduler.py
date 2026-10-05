@@ -20,6 +20,7 @@ from .config import (
     CHAT_URL,
     DEFAULT_BROWSER_RECYCLE_MB,
     DEFAULT_BROWSER_REUSE,
+    RUNTIME_DIR,
     SEND_STICKER,
     get_account_storage_file,
     in_window,
@@ -56,6 +57,34 @@ _SEND_GAP_RANGE = (3.0, 15.0)  # 好友之间的随机停顿(秒)
 _START_JITTER_MAX = 1800  # 每轮起始随机抖动上限(秒)
 
 _PID_FILE = None  # type: ignore[assignment]
+
+# 业务心跳(ChatGPT 外部评审 round-2 ④): 健康检查原先只认「进程还活着」, 但
+# 「活着但卡死」(如 Playwright 调用挂起而 timeout 未触发)会被豁免分支静音整晚。
+# 主流程在每个业务事件上敲 heartbeat.json; 豁免改看「心跳是否新鲜」——
+# 进程活着 + 心跳新鲜 = 真在推进, 才不判定。写失败绝不阻断主流程。
+_HEARTBEAT_FILE = RUNTIME_DIR / "heartbeat.json"
+
+
+def _heartbeat(stage: str, account: str = "", friend: str = "") -> None:
+    try:
+        tmp = _HEARTBEAT_FILE.with_suffix(".tmp")
+        tmp.parent.mkdir(parents=True, exist_ok=True)
+        tmp.write_text(
+            json.dumps(
+                {
+                    "ts": time.time(),
+                    "iso": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    "stage": stage,
+                    "account": account,
+                    "friend": friend,
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        os.replace(tmp, _HEARTBEAT_FILE)
+    except Exception:
+        pass
 
 
 def _check_clock_sanity() -> None:
@@ -223,6 +252,7 @@ def process_friend(page, account: dict, name: str, dry_run: bool) -> tuple[str, 
     acc_name = account.get("name", "?") if isinstance(account, dict) else "?"
     log(f"======== 处理好友: {name} (账号 {acc_name}) ========")
     log(f"[debug] process_friend 开始: {name}")
+    _heartbeat(f"friend_start:{name}", acc_name, name)
     _t0 = time.monotonic()
 
     try:
@@ -365,6 +395,7 @@ def _discover_with_hang_retry(
     hang_retries = 0
     browser = context = page = None
     _t0 = time.monotonic()
+    _heartbeat("discover_start", account.get("name", "?"))
     while True:
         try:
             browser, context, page = open_session(p2, cfg, account)
@@ -380,6 +411,7 @@ def _discover_with_hang_retry(
                     "(发现失败将走本地恢复策略)"
                 )
             pending = discover_pending_friends(page, cfg, state, today, force, dry_run)
+            _heartbeat("discover_done", account.get("name", "?"))
             sniff_report(page)
             if pending:
                 save_session_state(context, account, tag=" (发现阶段)")
@@ -459,6 +491,7 @@ def _verify_send_phase(p2, cfg, account, state: dict, pending: list[str]) -> int
     log(
         f"[verify-send] 对 {len(pending)} 个待续好友逐一真实发送验证 (账号 {name}): {', '.join(pending)}"
     )
+    _heartbeat("verify_send_start", name)
     all_sent = True
     for fname in pending:
         fb = fctx = fpage = None
@@ -639,6 +672,7 @@ def _retry_phase(p2, cfg, account, state: dict, failed_names: list[str]):
     if not failed_names:
         return 0, 0
     _t0 = time.monotonic()
+    _heartbeat("retry_start", account.get("name", "?"))
     log(
         f"[补扫] 首轮失败 {len(failed_names)} 个({', '.join(failed_names)}), 换新会话重试"
     )
@@ -754,6 +788,7 @@ def process_account(
             f"==== 账号 {name} 完成: 发送 {ok_count} 个 / 失败 {fail_count} 个"
             f", 总耗时 {_fmt_duration(time.monotonic() - _t0_account)} ===="
         )
+        _heartbeat("account_done", name)
 
         streak_history.save_daily_record(
             account=name,
@@ -812,6 +847,7 @@ def run() -> None:
         # rc=4 = 本次跳过(已有实例持锁); run_cron.sh 对其单独分支, 不重试、不计成功。
         log("[skip] 未获得 PID 锁(另一实例持锁), 以 rc=4 退出")
         sys.exit(4)
+    _heartbeat("run_start")
     try:
         rng = random.Random()
         if args.force or args.no_jitter:
@@ -823,11 +859,13 @@ def run() -> None:
                 time.sleep(jitter_sec)
                 # 抖动后重取时间: 跨午夜时 today/窗口判定不能用抖动前的旧值
                 now = datetime.now()
+                _heartbeat("jitter_done")
 
         # 逐账号处理
         _t0_run = time.monotonic()
         worst_rc = 0
         for idx, account in enumerate(accounts):
+            _heartbeat(f"account_start:{account.get('name', idx)}")
             if (
                 account.get("password")
                 or account.get("account")
