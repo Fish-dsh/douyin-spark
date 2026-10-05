@@ -28,5 +28,7 @@ ignore = [
 # 视觉截图文件名时间戳按机器本地时: 同上
 "src/vision.py" = ["DTZ005"]
 "health_check.py" = ["DTZ005"]
+# 日志按天分桶用机器本地日期: 与 spark.log 时间戳同口径
+"strat_stats.py" = ["DTZ005"]
 # 测试夹具用朴素时间构造, 无业务含义
 "tests/*.py" = ["DTZ001", "DTZ005", "DTZ007", "DTZ011"]
