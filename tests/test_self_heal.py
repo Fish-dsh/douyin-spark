@@ -5,8 +5,10 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -849,6 +851,188 @@ class TestEngineExhaustedAlert(unittest.TestCase):
             self_heal._notify_engine_exhausted("TimeoutError", "abc123")
 
 
+class TestRunBudgetGate(unittest.TestCase):
+    """运行级自愈总闸(2026-10-04 事故)。
+
+    事故链: 免费引擎夜间双 429 → 每次 `self_heal()` 各享 1200s 预算 → 一晚触发
+    5 次合计烧 16 分钟 → 把外圈 timeout 吃穿(rc=124) → 账号 13800000002 只发出
+    3/8、后 5 个好友漏发。修复层永远不能把发送层挤出局。
+    """
+
+    def setUp(self):
+        self._used = self_heal._heal_run_used_sec
+        self._ledger = self_heal._HEAL_LEDGER_FILE
+        # 账本按**自然日**累计: 不隔离的话, 本机今天真跑过一轮自愈就会把这里的用例全挡住;
+        # 写回临时目录而不是生产 runtime/, 单测永远不该碰生产状态文件。
+        self._tmp = tempfile.TemporaryDirectory()
+        self_heal._HEAL_LEDGER_FILE = Path(self._tmp.name) / ".heal_budget"
+        self_heal._heal_run_used_sec = 0.0
+
+    def tearDown(self):
+        self_heal._heal_run_used_sec = self._used
+        self_heal._HEAL_LEDGER_FILE = self._ledger
+        self_heal._budget_deadline = None
+        self._tmp.cleanup()
+
+    @staticmethod
+    def _gates():
+        return (
+            patch.object(self_heal, "_self_heal_enabled", return_value=True),
+            patch.object(self_heal, "_cache_hit", return_value=False),
+            patch.object(self_heal, "_in_cooldown", return_value=False),
+        )
+
+    def test_skips_when_run_budget_exhausted(self):
+        self_heal._heal_run_used_sec = float(self_heal._HEAL_RUN_BUDGET_SEC)
+        g1, g2, g3 = self._gates()
+        with (
+            g1,
+            g2,
+            g3,
+            patch.object(self_heal, "_self_heal_impl") as impl,
+        ):
+            self.assertFalse(self_heal.self_heal("discover", "三策略全未命中"))
+        impl.assert_not_called()
+        self.assertIsNone(self_heal._budget_deadline, "跳过时不得留下预算")
+
+    def test_skips_when_remaining_below_minimum_start_threshold(self):
+        """剩余不足以走完「修复+验证」→ 启动必然白跑(修复即让位→无产出→回滚)。"""
+        self_heal._heal_run_used_sec = (
+            self_heal._HEAL_RUN_BUDGET_SEC - self_heal._HEAL_MIN_USEFUL_SEC + 1
+        )
+        g1, g2, g3 = self._gates()
+        with (
+            g1,
+            g2,
+            g3,
+            patch.object(self_heal, "_self_heal_impl") as impl,
+        ):
+            self.assertFalse(self_heal.self_heal("discover", "三策略全未命中"))
+        impl.assert_not_called()
+
+    def test_budget_is_scoped_to_call_and_accumulates(self):
+        captured: dict = {}
+
+        def fake_impl(*_a, **_k):
+            captured["deadline"] = self_heal._budget_deadline
+            time.sleep(0.02)
+            return True
+
+        g1, g2, g3 = self._gates()
+        with (
+            g1,
+            g2,
+            g3,
+            patch.object(self_heal, "_self_heal_impl", side_effect=fake_impl),
+        ):
+            self.assertTrue(self_heal.self_heal("discover", "三策略全未命中"))
+        self.assertIsNotNone(
+            captured.get("deadline"), "修复期间必须启用预算(否则单次调用无界)"
+        )
+        self.assertIsNone(
+            self_heal._budget_deadline, "预算必须在调用结束时收口, 不得泄漏到下次"
+        )
+        self.assertGreaterEqual(
+            self_heal._heal_run_used_sec, 0.02, "消耗必须按墙钟累计到运行级总闸"
+        )
+
+    def test_second_call_sees_reduced_budget(self):
+        """第二次调用必须看到**第一次真的烧掉的时间**并被启动下限拦住。
+
+        原先这版是把 `_heal_run_used_sec` 直接设成耗尽值再连调两次 —— 两次都在
+        同一句"已耗尽"上跳过, 从没证明过"累计"这件事(评审 P4)。
+        """
+        spent = self_heal._HEAL_RUN_BUDGET_SEC - self_heal._HEAL_MIN_USEFUL_SEC + 1
+
+        def burn(*_a, **_k):
+            # 让本次调用真消耗这么多秒(直接记账, 不 sleep 真实时间)
+            self_heal._heal_run_used_sec += spent
+            return False
+
+        g1, g2, g3 = self._gates()
+        with g1, g2, g3, patch.object(self_heal, "_self_heal_impl", side_effect=burn):
+            self.assertFalse(self_heal.self_heal("discover", "三策略全未命中"))
+        self.assertGreaterEqual(self_heal._heal_run_used_sec, spent)
+        with g1, g2, g3, patch.object(self_heal, "_self_heal_impl") as impl:
+            self.assertFalse(self_heal.self_heal("process_friend", "好友X 发送失败"))
+        impl.assert_not_called()
+
+    def test_spent_time_lands_in_ledger(self):
+        """消耗要落到当日账本, 否则冷启动重跑的新进程会重新拿一份额度。"""
+
+        def fake_impl(*_a, **_k):
+            time.sleep(0.02)
+            return True
+
+        g1, g2, g3 = self._gates()
+        with (
+            g1,
+            g2,
+            g3,
+            patch.object(self_heal, "_self_heal_impl", side_effect=fake_impl),
+        ):
+            self.assertTrue(self_heal.self_heal("discover", "三策略全未命中"))
+        data = json.loads(self_heal._HEAL_LEDGER_FILE.read_text(encoding="utf-8"))
+        self.assertEqual(data["day"], self_heal._today())
+        self.assertGreaterEqual(data["used_sec"], 0.02)
+        self.assertAlmostEqual(
+            self_heal._heal_run_used_sec, data["used_sec"], delta=0.5
+        )
+
+    def test_ledger_carries_budget_across_restart(self):
+        """2026-10-04 事故的真正收口: 那晚烧穿 timeout 的是**一晚多个进程**, 不是一个进程。"""
+        self_heal._HEAL_LEDGER_FILE.write_text(
+            json.dumps({"day": self_heal._today(), "used_sec": 1000.0}),
+            encoding="utf-8",
+        )
+        self_heal._heal_run_used_sec = 0.0  # 新进程: 内存计数归零, 账本还在
+        g1, g2, g3 = self._gates()
+        with g1, g2, g3, patch.object(self_heal, "_self_heal_impl") as impl:
+            self.assertFalse(self_heal.self_heal("discover", "三策略全未命中"))
+        impl.assert_not_called()
+        self.assertEqual(
+            self_heal._heal_run_used_sec,
+            1000.0,
+            "跳过前必须先把账本读进运行级计数(否则日志里的「已用」会说谎)",
+        )
+
+    def test_stale_or_broken_ledger_counts_as_zero(self):
+        """账本读不出来一律按 0: 一个坏文件不该把整晚的自愈能力静音掉。"""
+        for body in (
+            json.dumps({"day": "1999-01-01", "used_sec": 5000.0}),
+            json.dumps({"day": self_heal._today(), "used_sec": "不是数"}),
+            "{ 坏 JSON",
+        ):
+            self_heal._HEAL_LEDGER_FILE.write_text(body, encoding="utf-8")
+            self.assertEqual(self_heal._ledger_used_today(), 0.0)
+        self_heal._HEAL_LEDGER_FILE.unlink(missing_ok=True)
+        self.assertEqual(self_heal._ledger_used_today(), 0.0)
+
+
+class TestValidationLogIsolation(unittest.TestCase):
+    """自愈的验证子进程必须把日志改道(2026-10-04 评审)。
+
+    它跑的是**真实调度代码**、入口是 `python spark.py --dry-run`(不是单测入口,
+    `_under_test()` 为 False), 于是照常写生产 runtime/spark.log, 并落下
+    `==== 账号 X 完成: 发送 N / 失败 M ====`。health_check 现在逐账号判收尾,
+    这一行足以把"今晚真漏发"判成健康 —— 写入者是自愈自己, 且每晚都可能发生。
+    """
+
+    def test_validation_subprocess_gets_its_own_log(self):
+        cap: dict = {}
+
+        def fake_run(cmd, **kw):
+            cap["env"] = dict(kw.get("env") or {})
+            return subprocess.CompletedProcess(cmd, 0, "[auto] 待发送 2 个好友\n", "")
+
+        with patch.object(self_heal.subprocess, "run", side_effect=fake_run):
+            self.assertEqual(self_heal._run_spark_validation("dry-run"), "ok")
+        log_file = cap["env"].get("SPARK_LOG_FILE", "")
+        self.assertIn("heal_verify.log", log_file)
+        self.assertNotIn("spark.log", log_file)
+        self.assertEqual(cap["env"].get("SPARK_SKIP_PID_LOCK"), "1")
+
+
 class TestRunCron(unittest.TestCase):
     """run_cron.sh 退出码 3 → 冷却后冷启动重跑(最多 3 次)的语义。"""
 
@@ -862,7 +1046,7 @@ class TestRunCron(unittest.TestCase):
     )
     FAKE_SPARK_ALWAYS3 = "#!/bin/bash\ncount=$(cat count 2>/dev/null || echo 0); echo $((count+1)) > count; exit 3\n"
 
-    def _setup(self, tmpd, spark_src):
+    def _setup(self, tmpd, spark_src, clock="00:05"):
         proj = Path(tmpd) / "spark-dir"
         proj.mkdir()
         (proj / "spark.py").write_text(spark_src, encoding="utf-8")
@@ -883,9 +1067,9 @@ class TestRunCron(unittest.TestCase):
             "sleep 180", "sleep 0"
         )
         src = src.replace("/tmp/run_cron.err", str(proj / "run_cron.err"))
-        # 窗口检查(date +%H:%M)在白天跑测试时(如 13:xx 落在 00:20~23:30)会直接退出
-        # 不重试; 固定为 00:05(重试窗口内, 允许重试)。
-        src = src.replace("date +%H:%M", "echo 00:05")
+        # 把窗口检查与硬截止共用的时钟固定住: 白天跑测试时(如 13:xx 落在 00:20~23:30)
+        # 会直接退出不重试, 所以默认钉在 00:05(重试窗口内、距硬截止 90 分钟)。
+        src = src.replace("date +%H:%M", f"echo {clock}")
         (proj / "run_cron.sh").write_text(src, encoding="utf-8")
         return proj
 
@@ -914,6 +1098,66 @@ class TestRunCron(unittest.TestCase):
             )
             self.assertEqual(r.returncode, 1)
             self.assertEqual((proj / "count").read_text().strip(), "3")
+
+    def test_hard_stop_refuses_a_late_attempt(self):
+        """01:30 起的一轮 90m 会跑到 03:00 —— 01:45 的健康检查只能"不判定"地退 0。
+
+        硬截止必须在这种情况下**不起新轮**, 把这一晚交给告警, 而不是让它无人判过。
+        """
+        with tempfile.TemporaryDirectory() as tmpd:
+            proj = self._setup(tmpd, self.FAKE_SPARK, clock="01:30")
+            r = subprocess.run(
+                ["bash", str(proj / "run_cron.sh")],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual((proj / "count").read_text().strip(), "0")
+            self.assertNotEqual(r.returncode, 0)
+            log = (proj / "runtime" / "spark.log").read_text(encoding="utf-8")
+            self.assertIn("不再起第 1 轮", log)
+
+    def test_timeout_narrows_to_remaining_budget(self):
+        """第一轮从 00:30 起只剩 65 分钟到硬截止 → timeout 必须收窄, 不能默认 90m。"""
+        with tempfile.TemporaryDirectory() as tmpd:
+            proj = self._setup(tmpd, self.FAKE_SPARK_ALWAYS3, clock="00:30")
+            subprocess.run(
+                ["bash", str(proj / "run_cron.sh")],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            log = (proj / "runtime" / "spark.log").read_text(encoding="utf-8")
+            self.assertIn("timeout: 65m", log)
+
+    def test_first_attempt_still_gets_full_90m(self):
+        """收窄只管"起得晚"的晚上: 正常 00:00 起的一晚必须是完整 90m(2026-10-04 事故的教训)。"""
+        with tempfile.TemporaryDirectory() as tmpd:
+            proj = self._setup(tmpd, self.FAKE_SPARK, clock="00:05")
+            subprocess.run(
+                ["bash", str(proj / "run_cron.sh")],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            log = (proj / "runtime" / "spark.log").read_text(encoding="utf-8")
+            self.assertNotIn("收窄 timeout", log)
+
+    def test_late_evening_manual_run_is_not_locked_out(self):
+        """发送窗口跨午夜(23:30-00:30): 夜里手动补跑不能被硬截止当成"已过期"直接拒。"""
+        with tempfile.TemporaryDirectory() as tmpd:
+            proj = self._setup(tmpd, self.FAKE_SPARK, clock="23:35")
+            subprocess.run(
+                ["bash", str(proj / "run_cron.sh")],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            self.assertNotEqual((proj / "count").read_text().strip(), "0")
 
 
 class TestOomDetection(unittest.TestCase):

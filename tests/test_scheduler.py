@@ -1045,6 +1045,10 @@ class TestPidLockExemption(unittest.TestCase):
             **os.environ,
             "PYTHONPATH": str(root),
             "SPARK_SKIP_PID_LOCK": "1" if exempt else "",
+            # 子进程的 __main__ 是 `-c` 字符串, logutil 的"测试入口"探测认不出来,
+            # 不显式指路就会把日志写进**生产** runtime/spark.log —— 单测伪造的
+            # 「另一实例运行中/完成: …」足以顶掉真实告警(2026-10-04 事故)。
+            "SPARK_LOG_FILE": str(proj / "runtime" / "child.test.log"),
         }
         proc = subprocess.run(
             [sys.executable, "-c", self.CHILD_SNIPPET, self._fake_file(proj)],

@@ -21,11 +21,15 @@ class TestHealthCheck(unittest.TestCase):
             health_check.LOG_FILE,
             health_check.CONFIG_FILE,
             health_check.FAIL_MARKER,
+            health_check.PID_FILE,
         )
         health_check.STATE_FILE = self.root / "state.json"
         health_check.LOG_FILE = self.root / "spark.log"
         health_check.CONFIG_FILE = self.root / "config.json"
         health_check.FAIL_MARKER = self.root / ".health_failed"
+        # 指向一个必不存在的路径: 否则在板子上(或本机有进程在跑时)跑单测,
+        # main() 会走"运行中 → 直接 return 0"分支, 把本该断言 1 的用例变成 0。
+        health_check.PID_FILE = self.root / ".spark.pid"
 
     def tearDown(self):
         (
@@ -33,6 +37,7 @@ class TestHealthCheck(unittest.TestCase):
             health_check.LOG_FILE,
             health_check.CONFIG_FILE,
             health_check.FAIL_MARKER,
+            health_check.PID_FILE,
         ) = self.old
         self.tmpdir.cleanup()
 
@@ -174,6 +179,85 @@ class TestHealthCheck(unittest.TestCase):
         self._write_log(complete=False)
         ok, _ = health_check.check_log_has_today()
         self.assertFalse(ok)
+
+    # ---- 逐账号收尾(2026-10-04 事故) ----
+
+    def _write_accounts_config(self, *names: str):
+        health_check.CONFIG_FILE.write_text(
+            json.dumps(
+                {
+                    "accounts": [
+                        {"name": n, "storage_file": f"storage_{n}.json"} for n in names
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    def test_log_second_account_killed_midway_detected(self):
+        """复现 2026-10-04: main 正常收尾, 另一账号发到一半被 timeout 杀掉。"""
+        self._write_accounts_config("main", "13800000002")
+        day = self._today()
+        lines = [
+            f"[{day} 00:18:24] ==== 账号 main 完成: 发送 5 个 / 失败 0 个 ====",
+            f"[{day} 00:45:01] [run_cron] 运行失败(rc=124), 非重试退出码, 直接退出",
+        ]
+        health_check.LOG_FILE.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        ok, msg = health_check.check_log_has_today()
+        self.assertFalse(ok, "跑了一半必须判失败, 不能被另一个账号的正常收尾掩盖")
+        self.assertIn("无收尾记录", msg)
+        self.assertIn("13800000002", msg)
+        self.assertIn("已收尾: main", msg)
+
+    def test_log_all_configured_accounts_complete_ok(self):
+        self._write_accounts_config("main", "13800000002")
+        day = self._today()
+        lines = [
+            f"[{day} 00:18:24] ==== 账号 main 完成: 发送 5 个 / 失败 0 个 ====",
+            f"[{day} 00:41:00] ==== 账号 13800000002 完成: 发送 8 个 / 失败 0 个 ====",
+        ]
+        health_check.LOG_FILE.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        ok, msg = health_check.check_log_has_today()
+        self.assertTrue(ok, msg)
+
+    def test_log_no_pending_line_counts_as_account_finished(self):
+        """单账号「无待续」收尾与另一账号的完成行都算数。"""
+        self._write_accounts_config("main", "13800000002")
+        day = self._today()
+        lines = [
+            f"[{day} 00:01:00] 今日({day})没有需要续火花的好友, 账号 main 结束",
+            f"[{day} 00:02:00] ==== 账号 13800000002 完成: 发送 3 个 / 失败 0 个 ====",
+        ]
+        health_check.LOG_FILE.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        ok, msg = health_check.check_log_has_today()
+        self.assertTrue(ok, msg)
+
+    def test_log_skipped_account_is_failure(self):
+        """跳过 = 该账号今日没续火花(登录态失效场景), 不能算健康。"""
+        self._write_accounts_config("main", "13800000002")
+        day = self._today()
+        lines = [
+            f"[{day} 00:01:00] 【账号 main 未配置 account/password 且无登录态, 跳过】",
+            f"[{day} 00:02:00] ==== 账号 13800000002 完成: 发送 3 个 / 失败 0 个 ====",
+        ]
+        health_check.LOG_FILE.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        ok, msg = health_check.check_log_has_today()
+        self.assertFalse(ok, msg)
+        self.assertIn("跳过", msg)
+        self.assertIn("main", msg)
+
+    def test_log_other_accounts_test_forgery_does_not_satisfy(self):
+        """伪造别的账号名的完成行, 不能顶替真正缺失的那个账号。"""
+        self._write_accounts_config("main", "13800000002")
+        day = self._today()
+        lines = [
+            # 单测/孤儿进程伪造的完成行(2026-10-04 板子上出现过 42 条)
+            f"[{day} 00:45:29] ==== 账号 main 完成: 发送 2 个 / 失败 0 个 ====",
+        ]
+        health_check.LOG_FILE.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        ok, msg = health_check.check_log_has_today()
+        self.assertFalse(ok)
+        self.assertIn("13800000002", msg)
 
     # ---- main() 退出码与告警 ----
 
@@ -335,6 +419,83 @@ class TestWorklogDriftCheck(unittest.TestCase):
             ok, msg = health_check.check_worklog_drift()
         self.assertFalse(ok)
         self.assertIn("abc123", msg)
+
+
+class TestRunInProgressGate(unittest.TestCase):
+    """任务还没跑完就不下结论(判定过早 = 假告警 = 告警疲劳)。
+
+    陈旧锁(PID 已死)和 PID 复用(锁里的 PID 被别的进程占了)都**不算**运行中,
+    否则一个死锁文件就能让告警永久静音 —— 那比假告警严重得多。
+    """
+
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmpdir.name)
+        self._old = (health_check.PID_FILE, health_check._PROC_ROOT)
+        health_check.PID_FILE = self.root / ".spark.pid"
+        health_check._PROC_ROOT = self.root / "proc"
+        health_check._PROC_ROOT.mkdir(parents=True, exist_ok=True)
+
+    def tearDown(self):
+        health_check.PID_FILE, health_check._PROC_ROOT = self._old
+        self.tmpdir.cleanup()
+
+    def _write_proc(self, pid: int, cmdline: str):
+        d = health_check._PROC_ROOT / str(pid)
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "cmdline").write_bytes(cmdline.encode())
+
+    def test_live_spark_pid_is_run_in_progress(self):
+        health_check.PID_FILE.write_text("4242", encoding="utf-8")
+        self._write_proc(4242, "python\x00/opt/douyin-spark/spark.py\x00")
+        self.assertEqual(health_check._live_run_pid(), 4242)
+
+    def test_dead_pid_is_not_run_in_progress(self):
+        health_check.PID_FILE.write_text("4242", encoding="utf-8")  # 无 /proc 条目
+        self.assertIsNone(health_check._live_run_pid())
+
+    def test_reused_pid_of_unrelated_process_is_not_run_in_progress(self):
+        health_check.PID_FILE.write_text("4242", encoding="utf-8")
+        self._write_proc(4242, "bash\x00/usr/bin/vim\x00foo")
+        self.assertIsNone(health_check._live_run_pid())
+
+    def test_orphan_heal_agent_is_not_run_in_progress(self):
+        """项目路径本身就含 `douyin-spark` —— 判据写成裸 `spark` 会把自愈孤儿当"主任务还在跑"。
+
+        2026-10-04 评审: rc=124 后被杀的主进程留下过无主 pi 子代理, 若它复用/撞上
+        那个 PID, 健康检查就会"不判定"地退 0, 整晚没人判过 —— 和静默断火同一种后果。
+        """
+        health_check.PID_FILE.write_text("4242", encoding="utf-8")
+        self._write_proc(
+            4242,
+            "pi\x00--tools\x00read,write,edit,bash,grep,find,ls\x00cwd=/opt/douyin-spark\x00",
+        )
+        self.assertIsNone(health_check._live_run_pid())
+
+    def test_missing_or_garbled_pid_file_is_not_run_in_progress(self):
+        health_check.PID_FILE.write_text("not-a-pid", encoding="utf-8")
+        self.assertIsNone(health_check._live_run_pid())
+        health_check.PID_FILE.write_text("", encoding="utf-8")
+        self.assertIsNone(health_check._live_run_pid())
+
+    def test_main_skips_judgement_and_keeps_marker_while_running(self):
+        health_check.PID_FILE.write_text("4242", encoding="utf-8")
+        self._write_proc(4242, "python\x00spark.py\x00")
+        with (
+            patch("sys.argv", ["health_check.py", "--quiet"]),
+            patch("src.health_check.notify") as mock_notify,
+            patch.object(health_check, "STATE_FILE", self.root / "state.json"),
+            patch.object(health_check, "LOG_FILE", self.root / "spark.log"),
+            patch.object(health_check, "CONFIG_FILE", self.root / "config.json"),
+            patch.object(health_check, "FAIL_MARKER", self.root / ".health_failed"),
+        ):
+            # 日志/状态全缺(否则必判 FAIL) —— 运行中既不判定也不碰失败标记
+            (self.root / ".health_failed").write_text("x", encoding="utf-8")
+            self.assertEqual(health_check.main(), 0)
+            self.assertTrue(
+                (self.root / ".health_failed").is_file(), "运行中不得改失败标记"
+            )
+            mock_notify.assert_not_called()
 
 
 if __name__ == "__main__":

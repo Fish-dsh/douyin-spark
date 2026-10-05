@@ -31,10 +31,10 @@ _JS_BOX_EMPTY = """
   const box = document.querySelector('[contenteditable="true"]')
     || document.querySelector('textarea[class*="input"]')
     || document.querySelector('textarea');
-  if (!box) return 'none';
+  if (!box) return false;
   const raw = box.value !== undefined ? (box.value || '') : (box.textContent || '');
   const cleaned = raw.replace(/[\\s\\u200b\\u200c\\u200d\\ufeff\\u200e\\u200f]/g, '');
-  return cleaned === '' ? '' : 'filled';
+  return cleaned === '';
 }
 """
 
@@ -81,30 +81,9 @@ _JS_LAST_MSG = """
 
 _JS_INJECT_AND_SEND = """
 ({text}) => {
-  // 消息输入框在对话面板(页面右半边), 非左侧边栏的搜索输入.
-  // 按 _JS_LAST_MSG 同款结构定位: 取右侧最大滚动容器(消息区), 再搜其中的输入.
-  let convArea = null;
-  for (const d of document.querySelectorAll('div')) {
-    const st = window.getComputedStyle(d);
-    if (st.overflowY !== 'auto' && st.overflowY !== 'scroll') continue;
-    const r = d.getBoundingClientRect();
-    if (d.scrollHeight <= d.clientHeight + 50 || r.height < 200) continue;
-    if (r.left < window.innerWidth * 0.2) continue;
-    const score = d.scrollHeight * r.width;
-    if (!convArea || score > convArea.score) convArea = {el: d, score};
-  }
-  let box = null;
-  if (convArea) {
-    box = convArea.el.querySelector('[contenteditable="true"]')
-      || convArea.el.querySelector('textarea')
-      || [...convArea.el.querySelectorAll('div')].find(e => e.contentEditable === 'true');
-  }
-  // 兜底: 全局搜索(兼容旧版页面结构)
-  if (!box) {
-    box = document.querySelector('[contenteditable="true"]')
-      || document.querySelector('textarea')
-      || [...document.querySelectorAll('div')].find(e => e.isContentEditable);
-  }
+  const box = document.querySelector('[contenteditable="true"]')
+    || document.querySelector('textarea')
+    || [...document.querySelectorAll('div')].find(e => e.isContentEditable);
   if (!box) return {ok: false, reason: 'no_box'};
   box.focus();
   try { box.click(); } catch (e) {}
@@ -216,17 +195,15 @@ def confirm_send(page: Page, text: str, retries: int = 5):
         if i > 0:
             page.wait_for_timeout(1000)
         try:
-            box_state = page.evaluate(_JS_BOX_EMPTY)
-            empty = box_state == ''          # 框存在但为空
-            no_box = box_state == 'none'     # 框不存在(聊天视图已关闭)
+            empty = bool(page.evaluate(_JS_BOX_EMPTY))
             last = str(page.evaluate(_JS_LAST_MSG) or "")
-            if (empty or no_box) and last and text in last:
+            if empty and last and text in last:
                 return (
                     True,
-                    f"确认成功: 输入框{'清空' if empty else '已关闭'}且最新消息匹配 (最新消息: {last[:30]!r})",
+                    f"确认成功: 输入框清空且最新消息匹配 (最新消息: {last[:30]!r})",
                 )
-            if empty or no_box:
-                return True, f"确认成功: 输入框{'已清空' if empty else '已关闭'} (最新消息: {last[:30]!r})"
+            if empty:
+                return True, f"确认成功: 输入框已清空 (最新消息: {last[:30]!r})"
             if last and text in last:
                 return True, f"确认成功: 最新消息包含文案 (最新消息: {last[:30]!r})"
             if i < retries - 1:

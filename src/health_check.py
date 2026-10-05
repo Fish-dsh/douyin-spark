@@ -3,7 +3,8 @@
 
 无人值守的静默失败(如 run_cron.sh 丢执行权限、板子断网、登录失效、自愈链未收尾)
 会让 spark.log 当日无收尾记录、state.json 日期停留在昨天。本脚本把这些可观测
-信号汇总成一次可告警的检查, 建议用 cron 每天定时执行(如 01:15, 晚于 00:00 主任务)。
+信号汇总成一次可告警的检查, 建议用 cron 每天定时执行(01:45, 须晚于主任务
+`timeout 90m` 的最晚收尾时刻 01:30)。
 
 时间口径: 与 spark.py 一致按「机器本地时」(板子 Asia/Shanghai), 不用 UTC。
 
@@ -47,6 +48,9 @@ STATE_FILE = BASE_DIR / "runtime" / "state.json"
 LOG_FILE = BASE_DIR / "runtime" / "spark.log"
 CONFIG_FILE = BASE_DIR / "config.json"
 FAIL_MARKER = BASE_DIR / "runtime" / ".health_failed"
+PID_FILE = BASE_DIR / "runtime" / ".spark.pid"
+# 抽成模块常量仅为可测: 单测把根目录指到临时区即可验证"活锁/陈旧锁"判定
+_PROC_ROOT = Path("/proc")
 
 # spark.py 正常收尾的两类日志标记(均带 [YYYY-MM-DD 前缀)
 # 注意: 无待续好友的真实日志是「今日(2026-08-15)没有需要续火花的好友, 程序结束」,
@@ -59,6 +63,11 @@ _NO_PENDING_MARK = "没有需要续火花的好友"
 _COMPLETE_RE = re.compile(r"发送\s*(\d+)\s*个\s*/\s*失败\s*(\d+)\s*个")
 _ACCOUNT_RE = re.compile(r"账号\s+(\S+)\s+完成:")
 _FAIL_NAME_RE = re.compile(r"【(.+?)】处理失败")
+# 另外两种合法收尾(多账号下每种都算"该账号跑完了"):
+#   无待续: 今日(2026-10-04)没有需要续火花的好友, 账号 main 结束
+#   明确跳过: 【账号 main 未配置 account/password 且无登录态, 跳过】
+_NO_PENDING_ACCOUNT_RE = re.compile(r"没有需要续火花的好友, 账号\s+(\S+)\s+结束")
+_SKIP_ACCOUNT_RE = re.compile(r"【账号\s+(.+?)\s+未配置 account/password")
 
 
 def _as_int(text: str) -> int:
@@ -73,12 +82,13 @@ def today() -> str:
     return datetime.now().strftime("%Y-%m-%d")
 
 
-def _account_state_files() -> list[tuple[str, Path]]:
-    """待检查的 state 文件清单: 多账号配置逐账号, 否则回退默认 state.json。
+def _configured_accounts() -> list[tuple[str, Path]]:
+    """config.json 声明的账号 → state 文件清单; 无 accounts 配置/解析失败返回空表。
 
     与 config.get_account_state_file 同规则(state_file 字段优先, 缺省
-    state_{name}.json)。多账号下只查默认 state.json 会漏掉其他账号的
-    静默失败, 而抓静默失败正是本检查存在的意义。
+    state_{name}.json)。健康检查要**逐账号**判收尾, 少查一个账号就等于给
+    「跑了一半」开绿灯(2026-10-04 实测: 账号 13800000002 只发了 3/8 被杀,
+    却因 main 收尾正常而整轮判 OK)。
     """
     files: list[tuple[str, Path]] = []
     try:
@@ -96,7 +106,12 @@ def _account_state_files() -> list[tuple[str, Path]]:
                 )
     except Exception:
         pass
-    return files or [("default", STATE_FILE)]
+    return files
+
+
+def _account_state_files() -> list[tuple[str, Path]]:
+    """待检查的 state 文件清单: 多账号配置逐账号, 否则回退默认 state.json。"""
+    return _configured_accounts() or [("default", STATE_FILE)]
 
 
 def check_state_date() -> tuple[bool, str]:
@@ -126,6 +141,42 @@ def check_state_date() -> tuple[bool, str]:
     return True, f"state 已更新到 {today_local} (账号: {', '.join(ok_names)})"
 
 
+def _today_outcomes(
+    lines: list[str],
+) -> tuple[dict[str, tuple[int, int]], set[str], set[str]]:
+    """按账号归集当日收尾结局 → (完成统计, 无待续账号, 明确跳过账号)。"""
+    stats: dict[str, tuple[int, int]] = {}
+    no_pending: set[str] = set()
+    skipped: set[str] = set()
+    for ln in lines:
+        if _COMPLETE_MARK in ln:
+            m = _COMPLETE_RE.search(ln)
+            if m:
+                acct = _ACCOUNT_RE.search(ln)
+                stats[acct.group(1) if acct else ""] = (
+                    _as_int(m.group(1)),
+                    _as_int(m.group(2)),
+                )
+                continue
+        m = _NO_PENDING_ACCOUNT_RE.search(ln)
+        if m:
+            no_pending.add(m.group(1))
+            continue
+        m = _SKIP_ACCOUNT_RE.search(ln)
+        if m:
+            skipped.add(m.group(1))
+    return stats, no_pending, skipped
+
+
+def _failed_friend_names(lines: list[str]) -> list[str]:
+    names: list[str] = []
+    for ln in lines:
+        m = _FAIL_NAME_RE.search(ln)
+        if m and m.group(1) not in names:
+            names.append(m.group(1))
+    return names
+
+
 def check_log_has_today() -> tuple[bool, str]:
     if not LOG_FILE.is_file():
         return False, f"spark.log 不存在: {LOG_FILE}"
@@ -137,41 +188,77 @@ def check_log_has_today() -> tuple[bool, str]:
     lines = [ln for ln in text.splitlines() if ln.startswith(f"[{today_local}")]
     if not lines:
         return False, f"spark.log 无 {today} 的运行记录"
-    # 要求当日有「收尾」: 正常完成或明确无待续(而非中途退出/自愈链失败)
-    # 收尾统计里「失败 N 个」(N>0)视为部分失败 —— 有漏发好友, 同样告警。
-    # 多账号串行各自收尾, 故按账号取当日最后一次统计后汇总(防前一个账号漏发被后一个掩盖);
-    # 单账号冷启动重跑同样取最后一次(自愈重试成功后不误报)。
-    stats: dict[str, tuple[int, int]] = {}
-    for ln in lines:
-        if _COMPLETE_MARK not in ln:
-            continue
-        m = _COMPLETE_RE.search(ln)
-        if not m:
-            continue
-        acct = _ACCOUNT_RE.search(ln)
-        stats[acct.group(1) if acct else ""] = (
-            _as_int(m.group(1)),
-            _as_int(m.group(2)),
-        )
-    if stats:
-        sent = sum(v[0] for v in stats.values())
-        failed = sum(v[1] for v in stats.values())
+
+    stats, no_pending, skipped = _today_outcomes(lines)
+
+    # ── 逐账号收尾(2026-10-04 事故) ────────────────────────────────
+    # 老口径只统计**出现过**完成行的账号: 账号 A 正常收尾、账号 B 进程被
+    # timeout 杀在半路 → stats 里只剩 A → 汇总"失败 0"照样判健康,
+    # 于是 5 个好友漏发整轮静默。改为按 config 声明的账号逐个点名,
+    # 缺谁谁就是没跑完; 被跳过的账号同样算没续上火花(登录态失效场景)。
+    configured = [name for name, _ in _configured_accounts()]
+    finished = set(stats) | no_pending | skipped
+    if configured:
+        unfinished = [n for n in configured if n not in finished]
+        if unfinished:
+            done = ", ".join(sorted(finished)) or "无"
+            return False, (
+                f"spark.log 今日以下账号无收尾记录(疑似中途失败/进程被杀): "
+                f"{', '.join(unfinished)} (已收尾: {done})"
+            )
+        if skipped:
+            # 跳过 = 该账号今日根本没续火花(典型: storage 登录态失效),
+            # 绝不能与"正常收尾"混为一谈地判健康。
+            return False, (
+                f"spark.log 今日账号 {', '.join(sorted(skipped))} 被跳过"
+                "(未配置 account/password 且无登录态), 今日未续火花"
+            )
+        scope = [n for n in configured if n in stats]
+    else:
+        # 无 accounts 配置(单账号/纯模板): 退回"当日有任一收尾即算"的旧口径
+        scope = list(stats)
+
+    if scope:
+        sent = sum(stats[n][0] for n in scope)
+        failed = sum(stats[n][1] for n in scope)
         if failed > 0:
-            names = []
-            for ln in lines:
-                m = _FAIL_NAME_RE.search(ln)
-                if m and m.group(1) not in names:
-                    names.append(m.group(1))
+            names = _failed_friend_names(lines)
             detail = f"收尾统计: 发送 {sent} / 失败 {failed}"
             if names:
                 shown = ", ".join(names[:5]) + ("..." if len(names) > 5 else "")
                 detail += f" (漏发: {shown})"
             return False, f"spark.log 今日{detail}, 存在漏发好友"
         return True, f"spark.log 今日收尾正常 (发送 {sent} / 失败 0)"
+
     tail = " ".join(lines[-20:])
     if _NO_PENDING_MARK in tail:
         return True, "spark.log 今日无待续好友, 正常收尾"
     return False, "spark.log 今日有记录但未见收尾(完成统计/无待续), 疑似中途失败"
+
+
+def _live_run_pid() -> int | None:
+    """主任务是否仍在运行 → 返回其 PID; 未运行(含陈旧锁)返回 None。
+
+    用于让健康检查在"任务还没跑完"时**不判定**而非误判失败——判定过早会产生
+    假告警(告警疲劳会让人从此忽略真告警)。陈旧锁(PID 已死或已被复用给别的进程)
+    一律不算运行中, 否则一个死锁文件能让告警永久静音。
+    """
+    try:
+        pid = int(PID_FILE.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return None
+    try:
+        # 只认确实在跑 spark.py 的进程: PID 复用给无关进程时不能算"运行中"。
+        # **必须是 `spark.py` 而不是 `spark`** —— 项目路径本身就是 /opt/douyin-spark，
+        # 一个残留的自愈子代理(pi 的 argv 里全是这个目录)或任何人手工跑的验证脚本
+        # 都会命中裸 `spark`，于是健康检查看见"主任务还在跑"直接退 0，
+        # 而真实的主任务早就死了 —— 判据松一格就等于整晚没人判定。
+        cmdline = (
+            (_PROC_ROOT / str(pid) / "cmdline").read_bytes().decode("utf-8", "replace")
+        )
+    except OSError:
+        return None
+    return pid if "spark.py" in cmdline else None
 
 
 def load_notify_cmd() -> str | None:
@@ -287,6 +374,17 @@ def main() -> int:
         help="状态翻转时才提醒(连续失败不重复告警), 用 runtime/.health_failed 标记",
     )
     args = parser.parse_args()
+
+    # 任务还没跑完就别急着下结论: 判定过早 = 假告警, 而假告警会让人不再看真告警。
+    # 正常路径(cron 01:45 + timeout 90m → 最晚 01:30 结束)根本走不到这里,
+    # 本项只兜住人工补跑/超时未触发这类时序交错; 陈旧锁不算运行中。
+    running = _live_run_pid()
+    if running is not None:
+        print(
+            f"[health] 主任务仍在运行(PID {running}), 本次不判定也不改失败标记",
+            file=sys.stderr,
+        )
+        return 0
 
     failures = []
     for fn in (

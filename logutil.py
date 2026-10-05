@@ -11,10 +11,41 @@
 
 from __future__ import annotations
 
+import os
+import sys
 from datetime import datetime
 from pathlib import Path
 
-LOG_FILE = Path(__file__).resolve().parent / "runtime" / "spark.log"
+_PROJECT_DIR = Path(__file__).resolve().parent
+
+
+def _under_test() -> bool:
+    """当前进程是否是测试入口(供单测把日志从生产 spark.log 挪走)。
+
+    单测会跑 process_account / discovery 等真实代码路径, 一旦写进
+    `runtime/spark.log`, 就往**生产监控面**注入了 `==== 账号 X 完成: …` 这类
+    伪造收尾行 —— 2026-10-04 板子上单测一口气写了 42 条伪造完成行,
+    足以让 health_check 对真实的漏发判 OK(告警被测试数据顶掉)。
+    判据取 `__main__.__file__`:`python -m unittest` 下它固定是
+    `…/unittest/__main__.py`; 直接跑 `python tests/test_x.py` 也能覆盖。
+    """
+    main_file = getattr(sys.modules.get("__main__"), "__file__", "") or ""
+    if not main_file:
+        return False
+    path = Path(main_file)
+    if path.name.startswith("test_"):
+        return True
+    return path.name == "__main__.py" and path.parent.name in {
+        "unittest",
+        "pytest",
+        "_pytest",
+    }
+
+
+LOG_FILE = Path(
+    os.environ.get("SPARK_LOG_FILE")
+    or _PROJECT_DIR / "runtime" / ("spark.test.log" if _under_test() else "spark.log")
+)
 
 _log_fh = None
 _write_count = 0
