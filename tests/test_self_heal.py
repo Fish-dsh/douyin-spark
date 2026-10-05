@@ -1009,6 +1009,21 @@ class TestRunBudgetGate(unittest.TestCase):
         self.assertEqual(self_heal._ledger_used_today(), 0.0)
 
 
+class TestLedgerProductionIsolation(unittest.TestCase):
+    """账本的**模块默认路径**必须随入口分流(2026-10-05 实测泄漏)。
+
+    单测里跑的是真的 `self_heal()` 门面, `_ledger_add()` 会落盘; 只要有一个用例
+    忘了 patch `_HEAL_LEDGER_FILE`(本文件内就有一个类 patch 了、其余没 patch),
+    每晚单测都往生产 `runtime/.heal_budget` 写一笔真实消耗 —— 等于让测试日历
+    给次日的自愈扣预算。与 `logutil` 把测试日志改道 `spark.test.log` 同一理由。
+    """
+
+    def test_module_default_ledger_follows_entry_point(self):
+        # 本类不 patch, 读到的就是模块默认值(其他类的临时路径在 tearDown 已还原)
+        expected = ".heal_budget.test" if self_heal._under_test() else ".heal_budget"
+        self.assertEqual(self_heal._HEAL_LEDGER_FILE.name, expected)
+
+
 class TestValidationLogIsolation(unittest.TestCase):
     """自愈的验证子进程必须把日志改道(2026-10-04 评审)。
 
