@@ -368,6 +368,45 @@ def verify_chat_opened(page: Page, name: str) -> tuple:
     return True, "身份核对: 面板未渲染或读不到文本, 无法判定, 放行"
 
 
+_JS_SYNTH_ROW_CLICK = """(name) => {
+    let t = null;
+    for (const el of document.querySelectorAll('span,div')) {
+        if ((el.innerText||'').trim() === name) { t = el; break; }
+    }
+    if (!t) return null;
+    let row = t;
+    for (let i = 0; i < 8; i++) {
+        const rr = row.getBoundingClientRect();
+        if (rr.height >= 40 && rr.height <= 180 && rr.width >= 200) break;
+        if (!row.parentElement) return null;
+        row = row.parentElement;
+    }
+    const r = row.getBoundingClientRect();
+    const x = (r.x + r.width / 2) | 0, y = (r.y + r.height / 2) | 0;
+    const target = document.elementFromPoint(x, y) || row;
+    for (const type of ['pointerover','pointerdown','mousedown','pointerup','mouseup','click']) {
+        const Ev = type.startsWith('pointer') ? PointerEvent : MouseEvent;
+        target.dispatchEvent(new Ev(type, {bubbles: true, cancelable: true, clientX: x, clientY: y}));
+    }
+    return {x, y};
+}"""
+
+
+def synthetic_click_row(page: Page, name: str):
+    """在昵称文本上定位「会话行」容器, 向行中心元素派发合成鼠标/指针事件序列。
+
+    2026-10-06 好友A取证(探针 v1-v6, 板子实测): 该重燃会话对一切可信点击
+    (Playwright .click / page.mouse.click 文本中心/行中心)均 90s 不挂载面板,
+    唯独行容器上的合成事件序列**立即**打开会话(截图含完整面板+输入框)。
+    与可信点击的差异原理上不该存在(isTrusted), 但实盘只此一条路, 按证据行动。
+    返回命中坐标或 None(找不到昵称)。
+    """
+    try:
+        return page.evaluate(_JS_SYNTH_ROW_CLICK, name)
+    except Exception:
+        return None
+
+
 def send_sticker(page: Page, sticker_name: str) -> tuple:
     """发送抖音内置表情包; 返回 (是否已尝试, 生效策略描述)。
 

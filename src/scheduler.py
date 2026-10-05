@@ -38,6 +38,7 @@ from .sender import (
     confirm_send,
     send_message,
     send_sticker,
+    synthetic_click_row,
     verify_chat_opened,
 )
 from .session import (
@@ -315,12 +316,29 @@ def process_friend(page, account: dict, name: str, dry_run: bool) -> tuple[str, 
     # 2026-10-06 好友A事故: 点击列表项同秒即返回, 会话面板(含消息输入框)可能尚未
     # 挂载; 直接发送会误把顶部搜索框 input[type=text] 当输入框, 字打进搜索框假发送。
     # 故先等消息输入框(唯一的 contenteditable)可见再走发送链路。
+    # 取证 v1-v6(板子实测): 重燃会话对一切可信点击 90s 不挂载面板, 唯有会话行上的
+    # 合成事件序列能打开 → 首等超时后用 synthetic_click_row 抢救一次, 仍不挂载则
+    # 快速失败(不盲发: 无面板必败, 盲发只会烧重试预算并留下假发送风险)。
     try:
         page.wait_for_selector(
             '[contenteditable="true"]', state="visible", timeout=15000
         )
     except Exception:
-        log("[warn] 等待会话输入框超时(15s), 仍尝试发送")
+        hit = synthetic_click_row(page, name)
+        if hit:
+            log(f"[核对] 可信点击未打开面板, 已向会话行合成点击 {hit}, 再等 15s")
+        else:
+            log("[核对] 可信点击未打开面板, 且会话行合成点击定位失败")
+        try:
+            page.wait_for_selector(
+                '[contenteditable="true"]', state="visible", timeout=15000
+            )
+        except Exception:
+            log(f"[失败] 『{name}』会话面板两次等待(15s+15s)均未挂载, 快速失败不盲发")
+            log(
+                f"[timing] process_friend({name}) 耗时 {_fmt_duration(time.monotonic() - _t0)}"
+            )
+            return "fail", False
 
     ok_id, id_detail = verify_chat_opened(page, name)
     log(f"[核对] {id_detail}")

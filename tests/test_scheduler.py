@@ -102,14 +102,56 @@ class TestProcessFriend(unittest.TestCase):
     @patch("src.scheduler.click_friend")
     @patch("src.scheduler.send_sticker")
     @patch("src.scheduler.confirm_send")
-    def test_process_friend_input_box_timeout_still_sends(
-        self, mock_confirm, mock_sticker, mock_click, mock_wait_list, mock_wait_ui
+    @patch("src.scheduler.synthetic_click_row")
+    def test_process_friend_panel_never_mounts_fails_fast(
+        self,
+        mock_synth,
+        mock_confirm,
+        mock_sticker,
+        mock_click,
+        mock_wait_list,
+        mock_wait_ui,
     ):
+        """取证 v1-v6: 重燃会话可信点击打不开面板。首等超时 → 合成点击抢救 →
+        再超时 → 快速失败, 绝不盲发(盲发必败且留假发送风险)。"""
         mock_wait_ui.return_value = True
         mock_click.return_value = MagicMock()
+        mock_synth.return_value = {"x": 185, "y": 562}
         self.page.wait_for_selector.side_effect = TimeoutError("boom")
+
+        with patch("src.login.is_logged_in", return_value=True):
+            status, sent = process_friend(self.page, self.cfg, "好友J", False)
+
+        self.assertEqual(status, "fail")
+        self.assertFalse(sent)
+        mock_synth.assert_called_once()
+        mock_sticker.assert_not_called()
+        mock_confirm.assert_not_called()
+        # 首等 + 合成点击后二等
+        self.assertEqual(self.page.wait_for_selector.call_count, 2)
+
+    @patch("src.scheduler.wait_chat_ui")
+    @patch("src.scheduler.wait_chat_list")
+    @patch("src.scheduler.click_friend")
+    @patch("src.scheduler.send_sticker")
+    @patch("src.scheduler.verify_chat_opened")
+    @patch("src.scheduler.synthetic_click_row")
+    def test_process_friend_synthetic_rescue_recovers_panel(
+        self,
+        mock_synth,
+        mock_verify,
+        mock_sticker,
+        mock_click,
+        mock_wait_list,
+        mock_wait_ui,
+    ):
+        """合成点击抢救成功(二等通过) → 正常走发送链路。"""
+        mock_wait_ui.return_value = True
+        mock_click.return_value = MagicMock()
+        mock_synth.return_value = {"x": 1, "y": 2}
+        mock_verify.return_value = (True, "ok")
+        self.page.wait_for_selector.side_effect = [TimeoutError("boom"), None]
         mock_sticker.return_value = (True, "表情已发送")
-        mock_confirm.return_value = (True, "确认成功")
 
         with patch("src.login.is_logged_in", return_value=True):
             status, sent = process_friend(self.page, self.cfg, "好友J", False)
