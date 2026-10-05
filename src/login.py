@@ -24,6 +24,7 @@ from playwright.sync_api import Browser, BrowserContext, Page, sync_playwright
 from logutil import log
 
 from .config import CHAT_URL, RUNTIME_DIR, load_env
+from .stealth import apply_stealth
 
 # playwright 在 aarch64（OrangePi 板子）可能无法自动下载 chromium, 需探测已装浏览器。
 _CHROMIUM_PATH = None
@@ -229,10 +230,12 @@ def is_logged_in(page: Page) -> bool:
     return False
 
 
-def _show_login_panel(page: Page, timeout: float = 20.0) -> None:
+def _show_login_panel(page: Page, timeout: float = 60.0) -> None:
     """若登录弹层未出现, 尝试点击页面上的『登录』入口使其弹出二维码。
 
-    /chat 未登录时登录面板并非立即渲染, 实测需 6-12s; 此处轮询等待 + 多轮点击。
+    /chat 未登录时登录面板并非立即渲染, 实测需 6-12s; 板子(弱设备)可达 40s+,
+    故默认放宽到 60s, 否则还没渲染出来就放弃(2026-10-05: 此前 20s 上限直接
+    导致密码登录永远走不到, 被误判为"抖音撤了密码登录")。
     """
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -308,22 +311,25 @@ def restore_state(
     src = Path(storage_path) if storage_path else STORAGE_PATH
     if not src.is_file():
         _log(f"[state] 未找到 {src.name}, 使用干净 context")
-        return browser.new_context(
-            locale="zh-CN", viewport={"width": 800, "height": 600}
-        )
-    try:
         context = browser.new_context(
-            storage_state=str(src),
-            locale="zh-CN",
-            viewport={"width": 800, "height": 600},
-        )
-        _log(f"[state] 已从 {src.name} 恢复登录态")
-        return context
-    except Exception as exc:
-        _log(f"[state] 恢复登录态失败({exc}), 退回干净 context")
-        return browser.new_context(
             locale="zh-CN", viewport={"width": 800, "height": 600}
         )
+    else:
+        try:
+            context = browser.new_context(
+                storage_state=str(src),
+                locale="zh-CN",
+                viewport={"width": 800, "height": 600},
+            )
+            _log(f"[state] 已从 {src.name} 恢复登录态")
+        except Exception as exc:
+            _log(f"[state] 恢复登录态失败({exc}), 退回干净 context")
+            context = browser.new_context(
+                locale="zh-CN", viewport={"width": 800, "height": 600}
+            )
+    # 所有 context 的统一出口: 注入自动化特征伪装(见 stealth 模块, 2026-10-05)
+    apply_stealth(context)
+    return context
 
 
 def _open_home(page: Page) -> None:
@@ -444,16 +450,27 @@ def password_login(page: Page, account: str, password: str) -> bool:
     """
     _show_login_panel(page)
 
+    # 板子(弱设备)弹层渲染慢, tab 文案可能晚于弹层出现; 轮询重试而非只试一次
+    # (2026-10-05: 一次性点击在慢设备上必失败, 会误判为"没有密码登录入口")。
     tab_ok = False
-    for text in PASSWORD_TAB_TEXTS:
-        if _click_text(page, text):
-            _log(f"[pwd] 已切换到『{text}』")
-            tab_ok = True
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        for text in PASSWORD_TAB_TEXTS:
+            if _click_text(page, text):
+                _log(f"[pwd] 已切换到『{text}』")
+                tab_ok = True
+                break
+        if tab_ok:
             break
+        page.wait_for_timeout(2000)
     if not tab_ok:
         _log("[pwd] 未找到『密码登录』入口, 尝试直接填写(部分版本默认即为账号密码)")
 
-    page.wait_for_timeout(800)
+    # 等密码框真正渲染出来再填(弱设备渲染慢, 过早 fill 会落空)
+    for _ in range(15):
+        if _element_visible(page, "input[type='password']"):
+            break
+        page.wait_for_timeout(1000)
 
     if not _fill_input(page, ACCOUNT_INPUT_SELECTORS, account):
         _log("[pwd] 未找到账号输入框, 登录失败")

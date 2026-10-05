@@ -36,7 +36,22 @@ class TestBlockResources(unittest.TestCase):
         handler(route)
         route.abort.assert_called()
 
-    def test_blocks_specific_domains(self):
+    def test_blocks_third_party_ads(self):
+        page = MagicMock()
+        route = MagicMock()
+        request = MagicMock()
+
+        request.resource_type = "script"
+        request.url = "https://ad.toutiao.com/x"
+        route.request = request
+
+        block_resources(page)
+        handler = page.route.call_args[0][1]
+        handler(route)
+        route.abort.assert_called()
+
+    def test_allows_douyin_own_tracking(self):
+        """抖音自家的埋点/风控域必须放行: 拦自家埋点等于自证机器人(2026-10-05)。"""
         page = MagicMock()
         route = MagicMock()
         request = MagicMock()
@@ -48,7 +63,27 @@ class TestBlockResources(unittest.TestCase):
         block_resources(page)
         handler = page.route.call_args[0][1]
         handler(route)
-        route.abort.assert_called()
+        route.abort.assert_not_called()
+        route.continue_.assert_called()
+
+    def test_allows_images_and_fonts(self):
+        """图片/字体不再拦: 实测对内存无影响, 且"一张图都不加载"是强机器人特征。"""
+        page = MagicMock()
+        for rtype, url in (
+            ("image", "https://p3.douyinpic.com/a.webp"),
+            ("font", "https://lf3-static.bytednsdoc.com/a.woff2"),
+        ):
+            route = MagicMock()
+            request = MagicMock()
+            request.resource_type = rtype
+            request.url = url
+            route.request = request
+
+            block_resources(page)
+            handler = page.route.call_args[0][1]
+            handler(route)
+            route.abort.assert_not_called()
+            route.continue_.assert_called()
 
     def test_allows_other_requests(self):
         page = MagicMock()

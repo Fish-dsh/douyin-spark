@@ -40,6 +40,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -270,20 +271,29 @@ def load_notify_cmd() -> str | None:
     return cmd if isinstance(cmd, str) and cmd.strip() else None
 
 
-def notify(fail_summary: str) -> None:
+def notify(fail_summary: str) -> bool:
+    """执行 notify_cmd 外发告警; 返回 True = 确认送达(命令存在且退出码 0)。"""
     cmd = load_notify_cmd()
     if not cmd:
         print(
             "[health] 未配置 notify_cmd, 仅以退出码告警(可加 cron mail 或 webhook)",
             file=sys.stderr,
         )
-        return
+        return False
     env = {**os.environ, "HEALTH_FAIL_MSG": fail_summary}
     try:
-        subprocess.run(["sh", "-c", cmd], env=env, timeout=60, check=False)
-        print("[health] 已执行 notify_cmd")
+        proc = subprocess.run(["sh", "-c", cmd], env=env, timeout=60, check=False)
     except Exception as exc:
         print(f"[health] notify_cmd 执行失败: {exc}", file=sys.stderr)
+        return False
+    if proc.returncode != 0:
+        print(
+            f"[health] notify_cmd 返回非 0({proc.returncode}), 告警可能未送达",
+            file=sys.stderr,
+        )
+        return False
+    print("[health] notify_cmd 已确认送达")
+    return True
 
 
 def check_headed_config() -> tuple[bool, str]:
@@ -365,6 +375,10 @@ def check_worklog_drift() -> tuple[bool, str]:
     return False, f"WORKLOG 有未记档的状态类提交: {detail[:300]}"
 
 
+# 主任务正常运行时长上限(90 分钟 timeout + 抖动 + 余量)。超过即视为挂死, 不再豁免判定。
+_MAX_LEGIT_RUN_MIN = 100
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="抖音自动续火花健康检查")
     parser.add_argument("--quiet", action="store_true", help="健康时静默输出")
@@ -380,11 +394,22 @@ def main() -> int:
     # 本项只兜住人工补跑/超时未触发这类时序交错; 陈旧锁不算运行中。
     running = _live_run_pid()
     if running is not None:
+        age_min = None
+        try:
+            age_min = (time.time() - PID_FILE.stat().st_mtime) / 60
+        except OSError:
+            pass
+        if age_min is None or age_min < _MAX_LEGIT_RUN_MIN:
+            print(
+                f"[health] 主任务仍在运行(PID {running}), 本次不判定也不改失败标记",
+                file=sys.stderr,
+            )
+            return 0
         print(
-            f"[health] 主任务仍在运行(PID {running}), 本次不判定也不改失败标记",
+            f"[health] 主任务(PID {running})已运行 {age_min:.0f} 分钟"
+            f"(超过 {_MAX_LEGIT_RUN_MIN} 分钟上限), 视为挂死, 继续判定",
             file=sys.stderr,
         )
-        return 0
 
     failures = []
     for fn in (
@@ -416,11 +441,16 @@ def main() -> int:
         print("[health] 连续失败且已提醒过, 本次跳过提醒", file=sys.stderr)
         return 1
 
-    notify(summary)
-    try:
-        FAIL_MARKER.write_text(datetime.now().isoformat(), encoding="utf-8")
-    except Exception:
-        pass
+    if notify(summary):
+        try:
+            FAIL_MARKER.write_text(datetime.now().isoformat(), encoding="utf-8")
+        except Exception:
+            pass
+    else:
+        print(
+            "[health] 告警未确认送达, 不标记已提醒, 下次继续尝试",
+            file=sys.stderr,
+        )
     return 1
 
 

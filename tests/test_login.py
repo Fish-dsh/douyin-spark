@@ -5,8 +5,8 @@ from __future__ import annotations
 import unittest
 from unittest.mock import MagicMock, patch
 
-from src import login
-from src.login import PASSWORD_INPUT_SELECTORS, auto_login
+from src import login, stealth
+from src.login import PASSWORD_INPUT_SELECTORS, auto_login, restore_state
 
 
 class TestPasswordInputSelectors(unittest.TestCase):
@@ -133,6 +133,66 @@ class TestWaitForContentBeforeDetect(unittest.TestCase):
         with patch.object(login, "_any", return_value=False):
             self.assertFalse(login.is_logged_in(page))
         self.assertGreaterEqual(calls["n"], 2, "应至少读取两次文本(等待内容)")
+
+
+class TestPasswordLoginSlowRender(unittest.TestCase):
+    """弱设备渲染慢: 「密码登录」tab 晚出现也必须能进入(2026-10-05 板子事故)。"""
+
+    def test_tab_appears_after_delay_still_fills(self):
+        page = MagicMock()
+        calls = {"tab": 0}
+
+        def _click(_page, _text):
+            calls["tab"] += 1
+            return calls["tab"] >= 2  # 第一轮没渲染出来, 第二轮才点到
+
+        with (
+            patch("src.login._show_login_panel"),
+            patch("src.login._click_text", side_effect=_click),
+            patch("src.login._element_visible", return_value=True),
+            patch("src.login._fill_input", return_value=True),
+            patch("src.login._captcha_visible", return_value=False),
+            patch("src.login.is_logged_in", return_value=True),
+            patch("src.login._dismiss_save_login_prompt"),
+        ):
+            self.assertTrue(login.password_login(page, "acc", "pwd"))
+        self.assertGreaterEqual(calls["tab"], 2)
+
+
+class TestStealth(unittest.TestCase):
+    """自动化特征伪装(2026-10-05): 覆盖抖音会读的关键指纹。"""
+
+    def test_apply_stealth_registers_init_script(self):
+        context = MagicMock()
+        stealth.apply_stealth(context)
+        context.add_init_script.assert_called_once()
+        script = context.add_init_script.call_args[0][0]
+        self.assertIn("webdriver", script)
+        self.assertIn("plugins", script)
+        self.assertIn("languages", script)
+        self.assertIn("chrome", script)
+        # 关键: 渲染器改返回真实显卡串, 不再暴露软件渲染(37446=渲染器)
+        self.assertIn("37446", script)
+        self.assertIn("ANGLE (Intel", script)
+
+    def test_apply_stealth_swallows_exception(self):
+        context = MagicMock()
+        context.add_init_script.side_effect = Exception("boom")
+        stealth.apply_stealth(context)  # 不应抛出
+
+    def test_restore_state_injects_stealth(self):
+        """所有 context 的统一出口都必须注入伪装, 缺失 storage 也不例外。"""
+        browser = MagicMock()
+        with patch.object(login, "STORAGE_PATH", MagicMock(is_file=lambda: False)):
+            context = restore_state(browser)
+        context.add_init_script.assert_called_once()
+
+    def test_restore_state_with_storage_injects_stealth(self):
+        browser = MagicMock()
+        storage = MagicMock(is_file=lambda: True)
+        with patch.object(login, "STORAGE_PATH", storage):
+            context = restore_state(browser)
+        context.add_init_script.assert_called_once()
 
 
 if __name__ == "__main__":
