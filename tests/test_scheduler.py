@@ -1023,7 +1023,10 @@ class TestDiscoverWithHangRetry(unittest.TestCase):
 
 
 class TestCoverageCheckHook(unittest.TestCase):
-    """P5 发现覆盖对照: 缺失→自愈成功→rc=3 冷启动重跑; 冷却中仅告警。"""
+    """P5 发现覆盖对照: 缺失→自愈成功→rc=3 冷启动重跑; 冷却中仅告警。
+
+    熔断只允许发生在「无好友可发」时(见 test_missing_with_pending_warns_not_fuses)。
+    """
 
     def test_no_missing_no_heal(self):
         with (
@@ -1049,10 +1052,29 @@ class TestCoverageCheckHook(unittest.TestCase):
             patch("src.scheduler.streak_history.record_coverage_heal") as mrec,
             patch("src.scheduler.self_heal", return_value=True) as mheal,
         ):
-            rc = self._invoke(["甲"])
+            rc = self._invoke([])
         self.assertEqual(rc, 3)
         mrec.assert_called_once_with("main")
         mheal.assert_called_once()
+
+    def test_missing_with_pending_warns_not_fuses(self):
+        """2026-10-07 事故回归: 有确认待续好友时, 「疑似还漏了别人」不得熔断整轮发送。"""
+        with (
+            patch(
+                "src.scheduler.streak_history.check_recent_coverage",
+                return_value=["乙"],
+            ),
+            patch(
+                "src.scheduler.streak_history.coverage_heal_on_cooldown",
+                return_value=False,
+            ),
+            patch("src.scheduler.streak_history.record_coverage_heal") as mrec,
+            patch("src.scheduler.self_heal") as mheal,
+        ):
+            rc = self._invoke(["甲"])
+        self.assertEqual(rc, 0)
+        mrec.assert_not_called()
+        mheal.assert_not_called()
 
     def test_missing_on_cooldown_warns_only(self):
         with (
@@ -1067,7 +1089,7 @@ class TestCoverageCheckHook(unittest.TestCase):
             patch("src.scheduler.streak_history.record_coverage_heal") as mrec,
             patch("src.scheduler.self_heal") as mheal,
         ):
-            rc = self._invoke(["甲"])
+            rc = self._invoke([])
         self.assertEqual(rc, 0)
         mrec.assert_not_called()
         mheal.assert_not_called()
@@ -1085,7 +1107,7 @@ class TestCoverageCheckHook(unittest.TestCase):
             patch("src.scheduler.streak_history.record_coverage_heal"),
             patch("src.scheduler.self_heal", return_value=False),
         ):
-            rc = self._invoke(["甲"])
+            rc = self._invoke([])
         self.assertEqual(rc, 0)
 
     def test_heal_raises_continues(self):
@@ -1102,7 +1124,7 @@ class TestCoverageCheckHook(unittest.TestCase):
             patch("src.scheduler.streak_history.record_coverage_heal"),
             patch("src.scheduler.self_heal", side_effect=RuntimeError("boom")),
         ):
-            rc = self._invoke(["甲"])
+            rc = self._invoke([])
         self.assertEqual(rc, 0)
 
     def _invoke(self, pending):
@@ -1370,7 +1392,9 @@ class TestHeartbeat(unittest.TestCase):
     def test_heartbeat_failure_never_raises(self):
         """写心跳失败(路径不可写等)必须静默 —— 它绝不能在主流程中途引爆。"""
         with patch.object(
-            _scheduler_mod, "_HEARTBEAT_FILE", Path("/proc/definitely-not-writable/hb.json")
+            _scheduler_mod,
+            "_HEARTBEAT_FILE",
+            Path("/proc/definitely-not-writable/hb.json"),
         ):
             _scheduler_mod._heartbeat("stage", "acc")  # 不抛异常即通过
 

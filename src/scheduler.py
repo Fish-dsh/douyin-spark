@@ -483,11 +483,21 @@ def _coverage_gate(account_name: str, pending: list[str], state: dict) -> int:
     近3天已续好友应再次出现在今日发现名单; 缺失 = 疑似列表漏检
     (2026-09-29「抵不过你眉眼带笑」事故: 列表文本有火花但 class 策略漏检)。
     护栏: ①per-account 24h 冷却 ②走现有自愈链路, 成功后 rc=3 冷启动重跑当晚补发。
+    ③**只在无好友可发时才熔断**: 手里已经有一批确认待续的好友时, 缺失只是「可能还
+    漏了别人」的怀疑, 为一个怀疑把整晚 0 发送押上去是拿爆炸半径换灵敏度
+    (2026-10-07: 改名漂移触发误判 → main 账号 5 个已确认好友一个没发)。此时只告警,
+    照常发送, 真漏的那位下一晚会由本门禁/漏发检测再抓到。
     """
     missing = streak_history.check_recent_coverage(
         account_name, list(pending) + list(state.get("sent", []))
     )
     if not missing:
+        return 0
+    if pending:
+        log(
+            f"[streak-history][warn] 近3天已续好友 {missing} 未出现在今日发现名单, "
+            f"但当前有 {len(pending)} 个确认待续好友 → 不熔断, 先照常发送"
+        )
         return 0
     if streak_history.coverage_heal_on_cooldown(account_name):
         log("[streak-history] 覆盖缺失自愈 24h 冷却中, 仅告警不重触")

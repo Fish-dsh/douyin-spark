@@ -84,6 +84,28 @@ def recent_renewed_friends(account: str | None, days: int = 3) -> list[str]:
     return names
 
 
+def _is_same_person(old: str, candidates: set[str]) -> bool:
+    """改名漂移判别: 历史名与今日任一名字是否为同一人。
+
+    抖音昵称会被对方自己改(2026-10-04『我是个英语天才』→ 10-05『叶文婧是个英语
+    天才』), 而本页会话名是唯一的, 改名前后互为前/后缀或子串。精确比对会把改名
+    当成「列表漏检」→ 触发覆盖门禁把整账号发送熔断(2026-10-07 事故)。
+    最短 4 字门槛: 短名(如 2~3 字)共用前后缀的概率高, 宁可不合并也不误合并。
+    """
+    if old in candidates:
+        return True
+    if len(old) < 4:
+        return False
+    for c in candidates:
+        if len(c) < 4:
+            continue
+        if old in c or c in old:
+            return True
+        if old[-4:] == c[-4:] or old[:4] == c[:4]:
+            return True
+    return False
+
+
 def check_recent_coverage(account: str | None, today_seen: list[str]) -> list[str]:
     """发现覆盖对照: 近3天已续好友应出现在今日发现(含已发送)名单中。
 
@@ -94,7 +116,7 @@ def check_recent_coverage(account: str | None, today_seen: list[str]) -> list[st
     if not expected:
         return []
     seen = set(today_seen)
-    missing = [n for n in expected if n not in seen]
+    missing = [n for n in expected if not _is_same_person(n, seen)]
     if missing:
         log(
             f"[streak-history][warn] 发现覆盖缺失: 近3天已续好友 "

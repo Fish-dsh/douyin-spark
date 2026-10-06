@@ -71,12 +71,11 @@ for attempt in 1 2 3; do
         echo "$(date '+%F %T') [run_cron] 运行失败(rc=${rc}), 非重试退出码, 直接退出" >> runtime/spark.log
         exit "$rc"
     fi
-    # 重试前检查剩余窗口: 发送窗口 23:30-00:30 跨午夜; 00:20 后(且未到 23:30)不重试
-    _now=$(date +%H:%M)
-    if [[ "$_now" > "00:20" && "$_now" < "23:30" ]]; then
-        echo "$(date '+%F %T') [run_cron] 当前 ${_now} 已过窗口重试截止(00:20), 不再重试(rc=${rc})" >> runtime/spark.log
-        exit "$rc"
-    fi
+    # 重试只看「距硬截止还剩多少」: 循环开头已按 _left<20 拦截, 并按余量收窄 timeout。
+    # 原先这里另有一条墙上时钟截止(00:20 后不重试), 两账号串行时首轮跑到 00:21 就会
+    # 让整晚放弃重试——而那次实际只用了 18 分钟, 余量充足(2026-10-07: main 账号
+    # 被覆盖门禁熔断后无人补发, 整晚 0 发送)。窗口只约束**开始时刻**, 跑到凌晨一点
+    # 不违规, 故正确判据是余量而非时钟。
     if [ "$rc" -eq 1 ]; then
         if [ "$_rc1_retried" -ge 1 ]; then
             echo "$(date '+%F %T') [run_cron] rc=1 已重试过 1 次仍失败, 放弃" >> runtime/spark.log
