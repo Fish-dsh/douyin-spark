@@ -36,6 +36,7 @@ from .self_heal import self_heal
 from .sender import (
     click_friend,
     confirm_send,
+    cv_send_fallback,
     send_message,
     send_sticker,
     synthetic_click_row,
@@ -373,6 +374,16 @@ def process_friend(page, account: dict, name: str, dry_run: bool) -> tuple[str, 
         )
         return "ok", True
     log(f"[失败] 『{name}』发送未确认成功")
+    # Emergency Visual Fallback: 表情+文字各发送层全失败(=本来就要失败)时,
+    # OpenCV 定位红色↑按钮抢救一次。正常好友不经过这里, 零回归。
+    ok_cv, cv_detail = cv_send_fallback(page, SEND_STICKER, name)
+    if ok_cv:
+        log(f"[发送] 视觉兜底救回: {cv_detail}")
+        log(
+            f"[timing] process_friend({name}) 耗时 {_fmt_duration(time.monotonic() - _t0)}"
+        )
+        return "ok", True
+    log(f"[失败] 『{name}』视觉兜底也未成功: {cv_detail}")
     log(f"[timing] process_friend({name}) 耗时 {_fmt_duration(time.monotonic() - _t0)}")
     return "fail", False
 

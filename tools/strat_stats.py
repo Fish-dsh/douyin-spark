@@ -35,6 +35,7 @@ _TS = re.compile(r"^\[(\d{4}-\d{2}-\d{2}) ")
 _LOC_HIT = re.compile(r"\[定位\] 策略『(.+?)』命中")
 _LOC_MISS = re.compile(r"\[定位\] .*策略『(.+?)』未命中")
 _EFF = re.compile(r"\[发送\] 生效策略: (.+)")
+_CV = re.compile(r"\[cv_fallback\] used=(\d+) found=(\d+) clicked=(\d+) verified=(\d+)")
 
 
 def _classify_send(detail: str) -> str | None:
@@ -66,6 +67,18 @@ def parse(files: list[Path]) -> dict[str, dict[str, int]]:
                 m = _TS.match(line)
                 if m:
                     day = m.group(1)
+                m = _CV.search(line)
+                if m:
+                    used, found, clicked, verified = (int(g) for g in m.groups())
+                    counts[(day, "cv/used")] += used
+                    counts[(day, "cv/found")] += found
+                    counts[(day, "cv/clicked")] += clicked
+                    if verified:
+                        counts[(day, "发送/视觉兜底✓")] += 1
+                        counts[(day, "发送/总会话数")] += 1
+                    elif used:
+                        counts[(day, "发送/视觉兜底✗")] += 1
+                    continue
                 m = _LOC_HIT.search(line)
                 if m:
                     counts[(day, f"定位/{m.group(1)}✓")] += 1
@@ -132,6 +145,7 @@ def main() -> int:
         "文字A",
         "文字B",
         "文字兜底也失败",
+        "视觉兜底",
     ]
     print(f"策略健康度 · {len(days)} 天 · {' '.join(str(f) for f in files)}")
     for d in days:
@@ -140,6 +154,15 @@ def main() -> int:
             print(line)
         for line in _render(counts, d, "发送", snd_layers, "✓", "✗"):
             print(line)
+        used = counts.get((d, "cv/used"), 0)
+        if used:
+            found = counts.get((d, "cv/found"), 0)
+            clicked = counts.get((d, "cv/clicked"), 0)
+            verified = counts.get((d, "发送/视觉兜底✓"), 0)
+            print(
+                f"  视觉兜底漏斗: used={used} found={found} clicked={clicked} "
+                f"verified={verified} (found高而verified低 → 禁用本层)"
+            )
     return 0
 
 
