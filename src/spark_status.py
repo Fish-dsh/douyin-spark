@@ -251,22 +251,29 @@ _JS_SCROLL_LIST = """
     const candidates = document.querySelectorAll(
         '[class*="conversationList"], [class*="chatList"], [class*="sessionList"], [data-e2e*="chat"]'
     );
-    for (const el of candidates) {
-        if (el.scrollHeight > el.clientHeight + 50) {
-            el.scrollTop = el.scrollHeight;
-            return true;
+    let el = null;
+    for (const c of candidates) {
+        if (c.scrollHeight > c.clientHeight + 50) { el = c; break; }
+    }
+    if (!el) {
+        for (const c of document.querySelectorAll('div')) {
+            const style = window.getComputedStyle(c);
+            if ((style.overflow === 'auto' || style.overflow === 'scroll'
+                 || style.overflowY === 'auto' || style.overflowY === 'scroll')
+                && c.scrollHeight > c.clientHeight + 100) { el = c; break; }
         }
     }
-    for (const el of document.querySelectorAll('div')) {
-        const style = window.getComputedStyle(el);
-        if ((style.overflow === 'auto' || style.overflow === 'scroll'
-             || style.overflowY === 'auto' || style.overflowY === 'scroll')
-            && el.scrollHeight > el.clientHeight + 100) {
-            el.scrollTop = el.scrollHeight;
-            return true;
-        }
+    if (!el) return false;
+    // 按约一屏步进滚动(2026-10-07 事故: 原先一次跳到底, 虚拟列表只渲染滚动位置
+    // 附近若干行, 列表中段的好友从未进入 DOM, 扫描永远漏人)。
+    // 返回 false = 已到底部无法再推进(调用方据此结束滚动循环)。
+    const before = el.scrollTop;
+    if (before + el.clientHeight >= el.scrollHeight - 5) {
+        el.scrollTop = 0;  // 已到底: 归零让下一轮重新从顶开始(循环随即结束)
+        return false;
     }
-    return false;
+    el.scrollTop = Math.min(before + Math.round(el.clientHeight * 0.9), el.scrollHeight);
+    return el.scrollTop > before;
 }
 """
 
@@ -371,7 +378,7 @@ def _vision_discover(page) -> list[dict]:
 def discover_friends_with_spark(page) -> list[dict]:
     all_items: dict[str, dict] = {}
     _wait_for_streaks(page)
-    max_scrolls = 10
+    max_scrolls = 20
     used_vision = False
 
     try:
@@ -394,22 +401,24 @@ def discover_friends_with_spark(page) -> list[dict]:
         return []
 
     # 视觉只覆盖当前视口(且已无类名可复用), 故走视觉时不再滚动补扫
-    for _ in range(0 if used_vision else max_scrolls):
+    # 停止条件是「滚到底」而非「本轮无新增火花好友」: 列表中段连续若干排无火花
+    # 是常态, 按无新增即停会漏掉更下面待续的好友(2026-10-07 『一个丑人』漏检)。
+    for scroll_pass in range(0 if used_vision else max_scrolls):
         try:
             scrolled = page.evaluate(_JS_SCROLL_LIST)
             if not scrolled:
                 break
             page.wait_for_timeout(600)
             new_items = _run_discover(page)
-            new_count = 0
             for item in new_items:
                 if (item.get("hasStreak") or item.get("isPinned")) and item[
                     "name"
                 ] not in all_items:
                     all_items[item["name"]] = item
-                    new_count += 1
-            if new_count == 0:
-                break
+            log(
+                f"[spark] 滚动第 {scroll_pass + 1} 屏: 收集 {len(new_items)} 行, "
+                f"累计火花好友 {len(all_items)} 个"
+            )
         except Exception:
             break
 

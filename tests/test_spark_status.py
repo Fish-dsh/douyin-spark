@@ -242,6 +242,37 @@ class TestDiscoverFriendsWithSpark(unittest.TestCase):
         result = discover_friends_with_spark(self.page)
         self.assertEqual(result, [])
 
+    @patch("src.spark_status._wait_for_streaks", return_value=True)
+    @patch("src.spark_status._run_discover")
+    def test_empty_midsection_does_not_stop_scan(self, mock_run, _w):
+        # 2026-10-07 事故回归: 列表中段连续无火花好友时循环绝不能按「无新增」提前停,
+        # 只有滚动函数报告「滚不动了(False)」才结束, 否则中段之下的好友永久漏检。
+        mock_run.side_effect = [
+            [_item("A", num=3)],
+            [],
+            [],
+            [_item("丑人", icon="flame_gray.png", num=4)],
+        ]
+        scrolls = [True, True, True, False]
+        self.page.evaluate.side_effect = lambda js: (
+            scrolls.pop(0) if "scroll" in js.lower() else None
+        )
+        result = discover_friends_with_spark(self.page)
+        names = {r["name"] for r in result}
+        self.assertEqual(names, {"A", "丑人"})
+
+
+class TestScrollContract(unittest.TestCase):
+    def test_scroll_steps_by_viewport_not_jump_to_bottom(self):
+        from src.spark_status import _JS_SCROLL_LIST
+
+        self.assertIn("el.clientHeight * 0.9", _JS_SCROLL_LIST)
+        self.assertNotIn(
+            "el.scrollTop = el.scrollHeight;",
+            _JS_SCROLL_LIST,
+            "跳到底会漏掉虚拟列表中段(2026-10-07 一个丑人漏检), 禁止回退",
+        )
+
 
 class TestJsSelectorConsistency(unittest.TestCase):
     def test_text_and_icon_share_keywords(self):
