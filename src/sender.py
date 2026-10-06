@@ -14,6 +14,11 @@ try:
 except ImportError:  # 以顶层模块方式加载时(src/ 在 sys.path 上)
     import vision  # type: ignore[no-redef]
 
+try:
+    from . import vision_cv
+except ImportError:
+    import vision_cv  # type: ignore[no-redef]
+
 INPUT_SELECTORS = [
     "[contenteditable='true']",
     "div[contenteditable]:not([contenteditable='false'])",
@@ -546,3 +551,96 @@ def send_sticker(page: Page, sticker_name: str) -> tuple:
         )
     except Exception as exc:
         return False, f"表情发送异常: {exc}"
+
+
+_JS_EDITABLE_RECT = """() => {
+    const el = document.querySelector('[contenteditable="true"]');
+    if (!el) return null;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return null;
+    return {x: r.x, y: r.y, w: r.width, h: r.height, vw: window.innerWidth};
+}"""
+
+_JS_SET_BOX_TEXT = """(text) => {
+    const el = document.querySelector('[contenteditable="true"]');
+    if (!el) return false;
+    el.focus();
+    el.textContent = text;
+    el.dispatchEvent(new InputEvent('input', {bubbles: true, inputType: text ? 'insertText' : 'deleteContentBackward', data: text || null}));
+    return true;
+}"""
+
+
+def cv_send_fallback(page: Page, text: str, name: str):
+    """Emergency Visual Fallback: 表情+文字各层全部失败后, 用 OpenCV 定位红色↑
+    发送按钮抢救一次点击。只走「本来就已失败」的路径, 不改变任何现有层顺序。
+
+    点击前安全闸: ①候选坐标限定在输入框右侧条带(ROI, 不扫全页); ②页面非近黑
+    渲染异常(vision_cv 内); ③点击前重跑 verify_chat_opened 身份复核(表情尝试
+    期间面板可能已切换)。失败路径一律清空输入框, 不留草稿。
+    返回 (发送已确认, 说明); 统计行 [cv_fallback] used/found/clicked/verified
+    供 strat_stats 判健康度(找到多验证少 → 立即禁用本层)。
+    """
+    stats = {"used": 1, "found": 0, "clicked": 0, "verified": 0}
+
+    def _done(detail: str) -> None:
+        fields = " ".join(f"{k}={v}" for k, v in stats.items())
+        log(f"[cv_fallback] {fields} detail={detail}")
+
+    def _clear() -> None:
+        try:
+            page.evaluate(_JS_SET_BOX_TEXT, "")
+        except Exception:
+            pass
+
+    if not vision_cv.available():
+        _done("cv2_unavailable")
+        return False, "cv2 未安装, 视觉兜底不可用"
+    try:
+        er = page.evaluate(_JS_EDITABLE_RECT)
+        if not er:
+            _done("no_editable")
+            return False, "输入框不可见, 放弃视觉抢救"
+        # 表情面板可能遮挡发送区: Escape 收起(未打开时无副作用), 再注入文本
+        try:
+            page.keyboard.press("Escape")
+            page.wait_for_timeout(300)
+        except Exception:
+            pass
+        if not page.evaluate(_JS_SET_BOX_TEXT, text):
+            _done("inject_failed")
+            return False, "视觉兜底: 文本注入失败"
+        page.wait_for_timeout(600)  # 等按钮由灰变红
+        roi_x = int(er["x"] + er["w"] * 0.5)
+        roi = (
+            roi_x,
+            max(0, int(er["y"] - 40)),
+            max(1, int(er["vw"] - roi_x)),
+            int(er["h"] + 80),
+        )
+        cand = vision_cv.find_send_button(page.screenshot(), roi=roi)
+        if not cand:
+            _clear()
+            _done("not_found")
+            return False, "视觉兜底: ROI 内未找到红色↑按钮"
+        stats["found"] = 1
+        ok_id, id_detail = verify_chat_opened(page, name)
+        if not ok_id:
+            _clear()
+            _done(f"identity_conflict:{id_detail[:40]}")
+            return False, "视觉兜底: 点击前身份复核未通过, 放弃"
+        page.mouse.click(cand["x"], cand["y"])
+        stats["clicked"] = 1
+        okc, detail = confirm_send(page, text)
+        stats["verified"] = 1 if okc else 0
+        if not okc:
+            _clear()
+        _done(
+            f"cand=({cand['x']},{cand['y']}) conf={cand['conf']} "
+            f"area={cand['area']} {detail[:40]}"
+        )
+        return okc, f"视觉兜底点击({'确认' if okc else '未确认'}): {detail}"
+    except Exception as exc:
+        _clear()
+        _done(f"exception:{type(exc).__name__}:{exc}")
+        return False, f"视觉兜底异常: {exc}"

@@ -6,9 +6,11 @@ import itertools
 import unittest
 from unittest.mock import MagicMock, patch
 
+from src import vision_cv
 from src.sender import (
     click_friend,
     confirm_send,
+    cv_send_fallback,
     press_enter,
     send_message,
     send_sticker,
@@ -277,9 +279,7 @@ class TestSyntheticClickRow(unittest.TestCase):
     def test_returns_hit_from_evaluate(self):
         page = MagicMock()
         page.evaluate.return_value = {"x": 185, "y": 562}
-        self.assertEqual(
-            synthetic_click_row(page, "某某"), {"x": 185, "y": 562}
-        )
+        self.assertEqual(synthetic_click_row(page, "某某"), {"x": 185, "y": 562})
         args = page.evaluate.call_args[0]
         self.assertIn("pointerdown", args[0])
         self.assertEqual(args[1], "某某")
@@ -340,6 +340,91 @@ class TestVerifyChatOpened(unittest.TestCase):
         ok, detail = verify_chat_opened(self.page, "好友J")
         self.assertTrue(ok)
         self.assertIn("放行", detail)
+
+
+class TestCvSendFallback(unittest.TestCase):
+    """Emergency Visual Fallback: 定位→验证→点击→确认 的闸链与降级。"""
+
+    def setUp(self):
+        self.page = MagicMock()
+        self.er = {"x": 320, "y": 530, "w": 380, "h": 40, "vw": 800}
+
+    def _shot(self, circle=(755, 561)):
+        # 延迟导入: 仅 cv2 可用的环境会走到这里(skipUnless 已守卫)
+        import cv2
+        import numpy as np
+
+        img = np.zeros((600, 800, 3), dtype=np.uint8)
+        img[:, :] = (45, 42, 40)
+        cv2.circle(img, circle, 14, (0, 40, 230), -1)
+        return cv2.imencode(".png", img)[1].tobytes()
+
+    def _eval(self, identity_ok=True):
+        identity = {
+            "box": True,
+            "hits": 1 if identity_ok else 0,
+            "panel_len": 300,
+            "top_texts": ["好友J"],
+        }
+
+        def fake(js, *args):
+            if "panel_len" in js:  # _JS_CHAT_IDENTITY(也含 innerWidth, 必须先判)
+                return identity
+            if "innerWidth" in js:
+                return self.er
+            if "inputType" in js:
+                return True
+            if "cleaned" in js:
+                return True
+            if "messageMessageList" in js:
+                return "续火花"
+            raise AssertionError(f"未预期 JS: {js[:60]}")
+
+        return fake
+
+    @unittest.skipUnless(vision_cv.available(), "需要 opencv")
+    def test_happy_path_clicks_candidate(self):
+        self.page.screenshot.return_value = self._shot()
+        self.page.evaluate.side_effect = self._eval()
+        ok, detail = cv_send_fallback(self.page, "续火花", "好友J")
+        self.assertTrue(ok, detail)
+        x, y = self.page.mouse.click.call_args[0]
+        self.assertAlmostEqual(x, 755, delta=2)
+        self.assertAlmostEqual(y, 561, delta=2)
+
+    @unittest.skipUnless(vision_cv.available(), "需要 opencv")
+    def test_not_found_no_click_and_clears(self):
+        self.page.screenshot.return_value = self._shot(circle=(100, 100))  # ROI 外
+        self.page.evaluate.side_effect = self._eval()
+        ok, detail = cv_send_fallback(self.page, "续火花", "好友J")
+        self.assertFalse(ok)
+        self.assertIn("未找到", detail)
+        self.page.mouse.click.assert_not_called()
+        # 清空草稿: SET_BOX_TEXT 被以 "" 调过
+        clears = [c for c in self.page.evaluate.call_args_list if c[0][-1] == ""]
+        self.assertTrue(clears)
+
+    @unittest.skipUnless(vision_cv.available(), "需要 opencv")
+    def test_identity_conflict_blocks_click(self):
+        self.page.screenshot.return_value = self._shot()
+        self.page.evaluate.side_effect = self._eval(identity_ok=False)
+        ok, detail = cv_send_fallback(self.page, "续火花", "好友J")
+        self.assertFalse(ok)
+        self.assertIn("身份复核", detail)
+        self.page.mouse.click.assert_not_called()
+
+    def test_cv2_unavailable_degrades(self):
+        with patch.object(vision_cv, "available", return_value=False):
+            ok, detail = cv_send_fallback(self.page, "续火花", "好友J")
+        self.assertFalse(ok)
+        self.assertIn("cv2", detail)
+        self.page.mouse.click.assert_not_called()
+
+    def test_no_editable_aborts(self):
+        self.page.evaluate.return_value = None
+        ok, detail = cv_send_fallback(self.page, "续火花", "好友J")
+        self.assertFalse(ok)
+        self.assertIn("输入框", detail)
 
 
 if __name__ == "__main__":
