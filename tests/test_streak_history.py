@@ -91,6 +91,39 @@ class TestCoverage(unittest.TestCase):
     def test_no_history_no_missing(self):
         self.assertEqual(streak_history.check_recent_coverage("main", ["甲"]), [])
 
+    def test_renamed_friend_is_not_missing(self):
+        """改名漂移不算漏检(2026-10-07: 精确比对把改名判成列表漏检, 熔断整账号发送)。"""
+        from datetime import datetime, timedelta
+
+        d1 = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
+        self._write_history(
+            {d1: {"discovered": ["测试好友旧名", "甲"], "sent": ["测试好友旧名", "甲"]}}
+        )
+        # 今日列表里是加了前缀的新昵称
+        missing = streak_history.check_recent_coverage(
+            "main", ["小明测试好友旧名", "甲"]
+        )
+        self.assertEqual(missing, [])
+
+    def test_short_names_are_not_fuzzy_merged(self):
+        """4 字以下不做模糊合并: 短名共用前后缀概率高, 宁缺勿误。"""
+        from datetime import datetime, timedelta
+
+        d1 = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
+        self._write_history({d1: {"discovered": ["小天"], "sent": ["小天"]}})
+        self.assertEqual(
+            streak_history.check_recent_coverage("main", ["大地天"]), ["小天"]
+        )
+
+    def test_unrelated_long_name_still_missing(self):
+        from datetime import datetime, timedelta
+
+        d1 = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
+        self._write_history({d1: {"discovered": ["好友P"], "sent": ["好友P"]}})
+        self.assertEqual(
+            streak_history.check_recent_coverage("main", ["好友Y"]), ["好友P"]
+        )
+
     def test_coverage_cooldown_lifecycle(self):
         self.assertFalse(streak_history.coverage_heal_on_cooldown("main"))
         streak_history.record_coverage_heal("main")
