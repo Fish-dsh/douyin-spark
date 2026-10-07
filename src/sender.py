@@ -354,23 +354,61 @@ _JS_CHAT_IDENTITY = """(name) => {
 }"""
 
 
-def verify_chat_opened(page: Page, name: str) -> tuple:
-    """点击会话后、发送前的身份核对。返回 (是否放行, 说明)。"""
+def _identity_state(page: Page, name: str) -> tuple:
+    """单次身份核对, 返回 (状态, 说明)。状态: confirmed / conflict / unreadable。"""
     try:
         r = page.evaluate(_JS_CHAT_IDENTITY, name)
     except Exception as exc:
-        return True, f"身份核对不可用({type(exc).__name__}), 放行"
+        return "unreadable", f"身份核对不可用({type(exc).__name__})"
     if not isinstance(r, dict):
-        return True, "身份核对返回异常, 放行"
+        return "unreadable", "身份核对返回异常"
     if r.get("hits", 0) > 0:
-        return True, f"身份核对: 目标『{name}』在当前会话面板确认"
+        return "confirmed", f"身份核对: 目标『{name}』在当前会话面板确认"
     if r.get("box") and r.get("panel_len", 0) > 0:
         tops = " / ".join(r.get("top_texts", [])) or "(无文本)"
         return (
-            False,
-            f"身份核对冲突: 当前会话面板未出现『{name}』, 面板文本=『{tops}』, 拦截发送",
+            "conflict",
+            f"身份核对冲突: 当前会话面板未出现『{name}』, 面板文本=『{tops}』",
         )
-    return True, "身份核对: 面板未渲染或读不到文本, 无法判定, 放行"
+    return "unreadable", "身份核对: 面板未渲染或读不到文本"
+
+
+def verify_chat_opened(page: Page, name: str) -> tuple:
+    """单次身份核对。返回 (是否放行, 说明)。
+
+    「读不到就放行」是有意设计(读不懂 ≠ 读错人), 但它不该被用在**发送主链路**上:
+    2026-10-07 好友B/好友C 正是核对在骨架期放行 → 表情面板未打开 → 文字回车没生效
+    → cv 兜底复检才判出冲突, 白烧 25s 加一次浏览器重启。主链路请用
+    verify_chat_opened_ready; 本函数保留给「已经等过、只差一次裁决」的场合(cv 层)。
+    """
+    state, detail = _identity_state(page, name)
+    if state == "conflict":
+        return False, f"{detail}, 拦截发送"
+    if state == "confirmed":
+        return True, detail
+    return True, f"{detail}, 无法判定, 放行"
+
+
+def verify_chat_opened_ready(
+    page: Page, name: str, retries: int = 2, wait_ms: int = 4000
+) -> tuple:
+    """发送主链路的身份核对: 骨架期先等待复检, 尽量拿到可判定的结论。
+
+    终态语义与 verify_chat_opened 完全一致(只有 conflict 拦截), 所以不会新增中止
+    分支; 面板一开头就读得到时**一次都不等**, 所以对正常好友零额外耗时。
+    """
+    state, detail = _identity_state(page, name)
+    waited = 0
+    while state == "unreadable" and waited < retries:
+        waited += 1
+        page.wait_for_timeout(wait_ms)
+        state, detail = _identity_state(page, name)
+    if state == "confirmed":
+        return True, detail
+    if state == "conflict":
+        return False, f"{detail}, 拦截发送"
+    extra = f"(已复检 {waited} 次仍未渲染)" if waited else ""
+    return True, f"{detail}, 无法判定, 放行{extra}"
 
 
 _JS_SYNTH_ROW_CLICK = """(name) => {
