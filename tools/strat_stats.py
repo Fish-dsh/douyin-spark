@@ -31,12 +31,14 @@ runtime/spark.log 里**已经存在**的行, 不要求热路径埋任何计数�
 用法:
     .venv/bin/python tools/strat_stats.py                    # 默认 runtime/spark.log
     .venv/bin/python tools/strat_stats.py --days 7 a.log     # 只看最近 7 天
-只读工具, 不写任何状态; 测试日志会混在同一文件里(好友名带「测试」), 用 --grep 排除或留意量级。
+    .venv/bin/python tools/strat_stats.py --all --days 30    # 连轮转出的 .gz 一起读(月度回看)
+只读工具, 不写任何状态; 测试日志会混在同一文件里(好友名带「测试」), 需自行 grep 排除或留意量级。
 """
 
 from __future__ import annotations
 
 import argparse
+import gzip
 import re
 import sys
 from collections import defaultdict
@@ -46,6 +48,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 
 _TS = re.compile(r"^\[(\d{4}-\d{2}-\d{2}) ")
+_ROTATED_NAME = re.compile(r"spark\.log(?:\.\d+)?(?:\.gz)?")
 _LOC_HIT = re.compile(r"\[定位\] 策略『(.+?)』命中")
 _LOC_MISS = re.compile(r"\[定位\] .*策略『(.+?)』未命中")
 _EFF = re.compile(r"\[发送\] 生效策略: (.+)")
@@ -130,12 +133,19 @@ def _classify_confirm(detail: str) -> str | None:
     return None
 
 
+def _open_log(f: Path):
+    """logrotate 的 compress 会把隔天日志压成 .gz; 不认它等于白留那些历史。"""
+    if f.suffix == ".gz":
+        return gzip.open(f, "rt", encoding="utf-8", errors="replace")
+    return f.open(encoding="utf-8", errors="replace")
+
+
 def parse(files: list[Path]) -> dict[str, dict[str, int]]:
     """→ {("2026-10-05", "定位/get_by_text(exact)"): n, ...} 计数表。"""
     counts: dict[tuple[str, str], int] = defaultdict(int)
     for f in files:
         try:
-            fh = f.open(encoding="utf-8", errors="replace")
+            fh = _open_log(f)
         except OSError as exc:
             print(f"[strat_stats] 跳过 {f}: {exc}", file=sys.stderr)
             continue
@@ -224,8 +234,25 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("logs", nargs="*", type=Path, default=None)
     ap.add_argument("--days", type=int, default=0, help="只看最近 N 天(按日志内日期)")
+    ap.add_argument(
+        "--all",
+        action="store_true",
+        help="读 runtime/spark.log*(含 logrotate 压出的 .gz), 按时间由旧到新",
+    )
     args = ap.parse_args()
-    files = args.logs or [REPO / "runtime" / "spark.log"]
+    if args.all:
+        runtime = REPO / "runtime"
+        # 只认轮转命名(spark.log / .1 / .40 / .40.gz): 手工备份与探针日志不算历史
+        candidates = [
+            p for p in runtime.glob("spark.log*") if _ROTATED_NAME.fullmatch(p.name)
+        ]
+        # 由旧到新: 没有时间戳的续行会继承上一行的日期, 顺序反了就把续行算进错误的日子
+        files = sorted(candidates, key=lambda p: p.stat().st_mtime)
+        if not files:
+            print(f"[strat_stats] {runtime} 下没有 spark.log*", file=sys.stderr)
+            return 1
+    else:
+        files = args.logs or [REPO / "runtime" / "spark.log"]
     counts = parse(files)
     if not counts:
         print("[strat_stats] 日志里没有可解析的策略行(文件对不对? 格式漂移了?)")
@@ -247,7 +274,14 @@ def main() -> int:
         "文字兜底也失败",
         "视觉兜底",
     ]
-    print(f"策略健康度 · {len(days)} 天 · {' '.join(str(f) for f in files)}")
+    if len(files) > 3:
+        # 40 天的 --all 会把文件名刷成一堵墙, 只报范围
+        print(
+            f"策略健康度 · {len(days)} 天 · {len(files)} 个日志文件"
+            f"(旧→新 {files[0].name} … {files[-1].name})"
+        )
+    else:
+        print(f"策略健康度 · {len(days)} 天 · {' '.join(str(f) for f in files)}")
     for d in days:
         print(f"\n== {d} ==")
         for line in _render(counts, d, "定位", loc_layers, "✓", "!"):

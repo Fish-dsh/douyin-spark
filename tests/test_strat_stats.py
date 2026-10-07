@@ -7,8 +7,11 @@
 
 import ast
 import contextlib
+import gzip
 import importlib.util
 import io
+import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -385,6 +388,62 @@ class TestLogStringContract(unittest.TestCase):
             if strat_stats._classify_confirm(body) is None:
                 bad.append(t)
         self.assertEqual(bad, [], "新增/改写的 [确认] 日志未被 strat_stats 归类")
+
+
+class TestHistoryFiles(unittest.TestCase):
+    """轮转出的历史文件必须读得到: 留 40 天却不认 .gz, 等于没留。"""
+
+    _LINE = "[核对] 身份核对: 目标『好友J』在当前会话面板确认"
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        (self.root / "runtime").mkdir()
+
+    def tearDown(self):
+        shutil.rmtree(self.root)
+
+    def _write(self, name: str, lines: list[str], gz: bool = False) -> Path:
+        path = self.root / "runtime" / name
+        text = "\n".join(lines) + "\n"
+        if gz:
+            with gzip.open(path, "wt", encoding="utf-8") as fh:
+                fh.write(text)
+        else:
+            path.write_text(text, encoding="utf-8")
+        return path
+
+    def test_gz_file_parses_like_plain(self):
+        plain = self._write("spark.log.9", [f"{_TS} {self._LINE}"])
+        packed = self._write("spark.log.10.gz", [f"{_TS} {self._LINE}"], gz=True)
+        self.assertEqual(
+            strat_stats.parse([packed]),
+            strat_stats.parse([plain]),
+            ".gz 解析结果不一致",
+        )
+
+    def test_all_reads_rotated_gz_and_skips_manual_backup(self):
+        """--all: 当前文件 + 轮转文件(含 .gz)一起进统计, 手工备份与测试日志排除。"""
+        cur = self._write("spark.log", [f"[2026-10-08 00:12:34] {self._LINE}"])
+        old = self._write(
+            "spark.log.1.gz", [f"[2026-10-07 00:12:34] {self._LINE}"], gz=True
+        )
+        # 轮转编号越大越旧, --all 靠 mtime 排序; 夹具显式定序, 不吃创建速度
+        os.utime(old, (1_700_000_000, 1_700_000_000))
+        os.utime(cur, (1_700_000_600, 1_700_000_600))
+        self._write("spark.log.pre-sync-20260927", ["[2026-01-01 00:00:00] 不该被读"])
+        self._write("spark.test.log", ["[2026-01-01 00:00:00] 不该被读"])
+        buf = io.StringIO()
+        with (
+            mock.patch.object(strat_stats, "REPO", self.root),
+            mock.patch.object(sys, "argv", ["strat_stats", "--all"]),
+            contextlib.redirect_stdout(buf),
+        ):
+            rc = strat_stats.main()
+        out = buf.getvalue()
+        self.assertEqual(rc, 0, out)
+        self.assertIn("2026-10-08", out)
+        self.assertIn("2026-10-07", out)
+        self.assertNotIn("2026-01-01", out)
 
 
 if __name__ == "__main__":
