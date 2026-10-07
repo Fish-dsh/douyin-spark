@@ -40,7 +40,7 @@ from .sender import (
     send_message,
     send_sticker,
     synthetic_click_row,
-    verify_chat_opened,
+    verify_chat_opened_ready,
 )
 from .session import (
     available_mb,
@@ -341,7 +341,8 @@ def process_friend(page, account: dict, name: str, dry_run: bool) -> tuple[str, 
             )
             return "fail", False
 
-    ok_id, id_detail = verify_chat_opened(page, name)
+    # 身份核对: 骨架期(读不到)先复检再裁决, 见 sender.verify_chat_opened_ready。
+    ok_id, id_detail = verify_chat_opened_ready(page, name)
     log(f"[核对] {id_detail}")
     if not ok_id:
         log(f"[失败] 『{name}』发送前身份核对未通过, 跳过(不盲发)")

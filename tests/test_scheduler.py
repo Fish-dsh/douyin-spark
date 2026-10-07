@@ -134,7 +134,7 @@ class TestProcessFriend(unittest.TestCase):
     @patch("src.scheduler.wait_chat_list")
     @patch("src.scheduler.click_friend")
     @patch("src.scheduler.send_sticker")
-    @patch("src.scheduler.verify_chat_opened")
+    @patch("src.scheduler.verify_chat_opened_ready")
     @patch("src.scheduler.synthetic_click_row")
     def test_process_friend_synthetic_rescue_recovers_panel(
         self,
@@ -163,7 +163,7 @@ class TestProcessFriend(unittest.TestCase):
     @patch("src.scheduler.wait_chat_ui")
     @patch("src.scheduler.wait_chat_list")
     @patch("src.scheduler.click_friend")
-    @patch("src.scheduler.verify_chat_opened")
+    @patch("src.scheduler.verify_chat_opened_ready")
     @patch("src.scheduler.send_sticker")
     def test_process_friend_identity_mismatch_blocks_send(
         self,
@@ -1408,7 +1408,9 @@ class TestHeartbeat(unittest.TestCase):
                 patch("src.scheduler.wait_chat_list", return_value=True),
                 patch("src.login.is_logged_in", return_value=True),
                 patch("src.scheduler.click_friend", return_value="clicked"),
-                patch("src.scheduler.verify_chat_opened", return_value=(True, "ok")),
+                patch(
+                    "src.scheduler.verify_chat_opened_ready", return_value=(True, "ok")
+                ),
                 patch("src.scheduler.send_sticker", return_value=(True, "策略1")),
             ):
                 status, sent = process_friend(page, {"name": "main"}, "某某", False)

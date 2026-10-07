@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import itertools
 import unittest
+from typing import ClassVar
 from unittest.mock import MagicMock, patch
 
 from src import vision_cv
@@ -17,6 +18,7 @@ from src.sender import (
     synthetic_click_row,
     try_send_button_or_enter,
     verify_chat_opened,
+    verify_chat_opened_ready,
     xpath_text_literal,
 )
 
@@ -340,6 +342,68 @@ class TestVerifyChatOpened(unittest.TestCase):
         ok, detail = verify_chat_opened(self.page, "好友J")
         self.assertTrue(ok)
         self.assertIn("放行", detail)
+
+
+class TestVerifyChatOpenedReady(unittest.TestCase):
+    """主链路身份核对: 骨架期先复检再裁决(2026-10-07 好友B/好友C 盲发事故)。
+
+    判据两条: 读得到时**一次都不等**(正常好友零额外耗时), 读不到时终态语义与
+    verify_chat_opened 一致(只有 conflict 拦截, 其余放行), 不新增中止分支。
+    """
+
+    SKELETON: ClassVar[dict] = {
+        "box": False,
+        "hits": 0,
+        "panel_len": 0,
+        "top_texts": [],
+    }
+    CONFIRMED: ClassVar[dict] = {
+        "box": True,
+        "hits": 1,
+        "panel_len": 500,
+        "top_texts": ["好友J"],
+    }
+    CONFLICT: ClassVar[dict] = {
+        "box": True,
+        "hits": 0,
+        "panel_len": 500,
+        "top_texts": ["别人"],
+    }
+
+    def setUp(self):
+        self.page = MagicMock()
+
+    def test_ready_panel_waits_nothing(self):
+        self.page.evaluate.return_value = self.CONFIRMED
+        ok, detail = verify_chat_opened_ready(self.page, "好友J")
+        self.assertTrue(ok)
+        self.assertIn("确认", detail)
+        self.page.wait_for_timeout.assert_not_called()
+        self.assertEqual(self.page.evaluate.call_count, 1)
+
+    def test_skeleton_then_confirmed_passes_after_recheck(self):
+        self.page.evaluate.side_effect = [self.SKELETON, self.CONFIRMED]
+        ok, detail = verify_chat_opened_ready(self.page, "好友J")
+        self.assertTrue(ok)
+        self.assertIn("确认", detail)
+        self.assertEqual(self.page.evaluate.call_count, 2)
+        self.page.wait_for_timeout.assert_called_once_with(4000)
+
+    def test_skeleton_then_conflict_blocks(self):
+        """骨架→渲染完成时读到的是别人的会话: 拦截(这条以前会被盲发)。"""
+        self.page.evaluate.side_effect = [self.SKELETON, self.CONFLICT]
+        ok, detail = verify_chat_opened_ready(self.page, "好友J")
+        self.assertFalse(ok)
+        self.assertIn("冲突", detail)
+
+    def test_always_skeleton_still_passes(self):
+        """复检用尽仍读不到 → 维持原放行语义(不新增中止分支)。"""
+        self.page.evaluate.return_value = self.SKELETON
+        ok, detail = verify_chat_opened_ready(self.page, "好友J", retries=2)
+        self.assertTrue(ok)
+        self.assertIn("放行", detail)
+        self.assertIn("已复检 2 次", detail)
+        self.assertEqual(self.page.evaluate.call_count, 3)
 
 
 class TestCvSendFallback(unittest.TestCase):
