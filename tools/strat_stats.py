@@ -10,9 +10,15 @@ runtime/spark.log 里**已经存在**的行, 不要求热路径埋任何计数�
     [发送] 生效策略: 表情已发送...            → 发送层: 表情 赢
     [发送] 生效策略: 表情失败...              → 发送层: 表情 输
     [发送] 生效策略: 策略A 生效... / 策略B... → 发送层: 文字A/文字B 赢
+    [核对] 身份核对: 目标『X』在当前会话面板确认 → 闸门真读到了面板
+    [核对] 身份核对: 面板未渲染...             → 闸门读不到(放行, 等于这一秒没闸门)
+    [核对] 身份核对冲突: ...                   → 闸门拦下了发送
+    [cv_fallback] ... detail=xxx              → 视觉兜底这一层的失败归因
 
 按天分桶统计每层「出场/命中/最终赢」, 出场多而从不养活下游的层 = 删除候选;
 首层赢下 95% 的仗 = 后面几层是纯保险, 改动它们要格外谨慎。
+闸门单独成一段: 它只需要回答「昨天那 N 次核对里, 有几次是真判出来的」——
+盲放行非零就说明 root 判据对当前布局还有漏配, 冲突拦截非零就得逐个去手机端复核。
 
 用法:
     .venv/bin/python tools/strat_stats.py                    # 默认 runtime/spark.log
@@ -36,6 +42,45 @@ _LOC_HIT = re.compile(r"\[定位\] 策略『(.+?)』命中")
 _LOC_MISS = re.compile(r"\[定位\] .*策略『(.+?)』未命中")
 _EFF = re.compile(r"\[发送\] 生效策略: (.+)")
 _CV = re.compile(r"\[cv_fallback\] used=(\d+) found=(\d+) clicked=(\d+) verified=(\d+)")
+_CV_DETAIL = re.compile(r"\[cv_fallback\] .*?detail=([A-Za-z_][A-Za-z0-9_]*)")
+_GATE = re.compile(r"\[核对\] (.*)")
+_FAIL = re.compile(r"\[失败\] (.*)")
+
+
+# 闸门只回答一个问题: 这次核对是**真判出来的**, 还是读不到而放行。
+# 2026-10-07 的事故教训: root 判据错 → 17/17 恒判「无法判定, 放行」= 闸门自上线即瞎,
+# 而当时的日志里这个事实是可见的, 只是没人把它统计出来。
+def _classify_gate(detail: str) -> str | None:
+    if detail.startswith("身份核对: 目标"):
+        return "确认"
+    if detail.startswith("身份核对冲突"):
+        return "冲突拦截(复检后)" if "复检后仍判冲突" in detail else "冲突拦截(单次)"
+    if detail.startswith("身份核对: 面板未渲染"):
+        return "盲放行(复检后)" if "已复检" in detail else "盲放行(首读即盲)"
+    if detail.startswith(("身份核对不可用", "身份核对返回异常")):
+        return "核对自身异常"
+    if detail.startswith("可信点击未打开面板"):
+        return "抢救定位也失败" if "合成点击定位失败" in detail else "需合成点击抢救"
+    return None
+
+
+# [失败] 行按关键短语归到结局类别; 注意「转文字兜底/转视觉兜底」不是终态, 只是下一层的入口,
+# 放在一起看是为了算「每一层各接了多少活」。
+_FAIL_KINDS = (
+    ("未能定位到好友", "定位失败"),
+    ("会话面板两次等待", "面板未挂载"),
+    ("发送前身份核对未通过", "核对拦截跳过"),
+    ("表情发送失败", "转文字兜底"),
+    ("发送未确认成功", "转视觉兜底"),
+    ("视觉兜底也未成功", "视觉兜底失败"),
+)
+
+
+def _classify_fail(detail: str) -> str | None:
+    for kw, name in _FAIL_KINDS:
+        if kw in detail:
+            return name
+    return None
 
 
 def _classify_send(detail: str) -> str | None:
@@ -78,6 +123,9 @@ def parse(files: list[Path]) -> dict[str, dict[str, int]]:
                         counts[(day, "发送/总会话数")] += 1
                     elif used:
                         counts[(day, "发送/视觉兜底✗")] += 1
+                    dm = _CV_DETAIL.search(line)
+                    if dm:
+                        counts[(day, f"cv归因/{dm.group(1)}")] += 1
                     continue
                 m = _LOC_HIT.search(line)
                 if m:
@@ -101,6 +149,20 @@ def parse(files: list[Path]) -> dict[str, dict[str, int]]:
                         counts[(day, "发送/总会话数")] += 1
                     elif cls == "文字全败":
                         counts[(day, "发送/文字兜底也失败✗")] += 1
+                    continue
+                m = _GATE.search(line)
+                if m:
+                    name = _classify_gate(m.group(1).strip())
+                    if name:
+                        counts[(day, f"核对/{name}")] += 1
+                        if not name.startswith(("需合成点击", "抢救定位")):
+                            counts[(day, "核对/总核对数")] += 1
+                    continue
+                m = _FAIL.search(line)
+                if m:
+                    name = _classify_fail(m.group(1))
+                    if name:
+                        counts[(day, f"失败/{name}")] += 1
     return counts
 
 
@@ -162,6 +224,68 @@ def main() -> int:
             print(
                 f"  视觉兜底漏斗: used={used} found={found} clicked={clicked} "
                 f"verified={verified} (found高而verified低 → 禁用本层)"
+            )
+            keys = sorted(
+                {k.split("/", 1)[1] for (_, k) in counts if k.startswith("cv归因/")}
+            )
+            print(
+                "    归因: "
+                + "  ".join(f"{k}={counts[(d, f'cv归因/{k}')]}" for k in keys)
+            )
+        total = counts.get((d, "核对/总核对数"), 0)
+        if total:
+            rescue_keys = ("需合成点击抢救", "抢救定位也失败")
+            gate_keys = sorted(
+                {
+                    k.split("/", 1)[1]
+                    for (_, k) in counts
+                    if k.startswith("核对/")
+                    and k != "核对/总核对数"
+                    and k.split("/", 1)[1] not in rescue_keys
+                }
+            )
+            print(f"  身份闸门(裁决 {total} 次):")
+            for k in gate_keys:
+                n = counts[(d, f"核对/{k}")]
+                print(f"    {k:<18} {n:>4}  {n / total * 100:5.1f}%")
+            blind = sum(
+                counts.get((d, f"核对/{k}"), 0)
+                for k in ("盲放行(首读即盲)", "盲放行(复检后)", "核对自身异常")
+            )
+            blocked = sum(
+                counts.get((d, f"核对/{k}"), 0)
+                for k in ("冲突拦截(复检后)", "冲突拦截(单次)")
+            )
+            if blind:
+                print(f"    → ⚠ 盲放行 {blind} 次: root 判据对当前布局仍有漏配")
+            if blocked:
+                print(
+                    f"    → ⚠ 拦截 {blocked} 次: 逐个去手机端确认是否真没发(误拦=漏发)"
+                )
+            if blind == 0 and blocked == 0:
+                print("    → ✓ 全部裁决都是读到位后判出来的")
+        rescue = counts.get((d, "核对/需合成点击抢救"), 0)
+        rescue_bad = counts.get((d, "核对/抢救定位也失败"), 0)
+        if rescue or rescue_bad:
+            # 抢救是「面板有没有挂上」的事实, 与闸门裁决分母不同, 单独成行。
+            # 分母 = 走到面板这一步的会话数(每次要么直接出裁决, 要么先抢救一次再出裁决)。
+            # 2026-10-07 实测: 白天可信点击 4/4 打不开面板, 全靠这一层 —— 占比要看得见。
+            opened = total + rescue
+            if opened == 0:
+                print(f"  面板挂载抢救: 抢救定位失败 {rescue_bad} (未走到闸门裁决)")
+            else:
+                share = (opened - rescue) / opened * 100
+                print(
+                    f"  面板挂载抢救: 需合成点击 {rescue}/{opened} "
+                    f"(可信点击直接可用 {share:.1f}%), 抢救定位失败 {rescue_bad}"
+                )
+        fail_keys = sorted(
+            {k.split("/", 1)[1] for (_, k) in counts if k.startswith("失败/")}
+        )
+        if fail_keys:
+            print(
+                "  失败/交接行: "
+                + "  ".join(f"{k}={counts[(d, f'失败/{k}')]}" for k in fail_keys)
             )
     return 0
 
