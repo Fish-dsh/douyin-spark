@@ -67,7 +67,7 @@ def wait_mount(page, tag, seconds=25):
     t0 = time.time()
     while time.time() - t0 < seconds:
         if page.evaluate(JS_MOUNT):
-            log(f"[probe4] {tag}: 挂载成功 (+{time.time()-t0:.0f}s)")
+            log(f"[probe4] {tag}: 挂载成功 (+{time.time() - t0:.0f}s)")
             return True
         time.sleep(3)
     log(f"[probe4] {tag}: {seconds}s 未挂载")
@@ -107,7 +107,9 @@ def main():
                 log("[probe4] V4: dblclick(行中心)")
                 page.mouse.dblclick(geo["row"]["x"], geo["row"]["y"])
                 ok = wait_mount(page, "V4")
-            log(f"[probe4] 结论: {'找到可打开会话的点击变体' if ok else '四种变体全部打不开该会话'}")
+            log(
+                f"[probe4] 结论: {'找到可打开会话的点击变体' if ok else '四种变体全部打不开该会话'}"
+            )
             with open("/tmp/probe_relight4.png", "wb") as f:
                 f.write(page.screenshot(full_page=False))
         finally:

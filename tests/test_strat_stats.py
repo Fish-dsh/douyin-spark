@@ -350,6 +350,42 @@ class TestLogStringContract(unittest.TestCase):
                 bad.append(t)
         self.assertEqual(bad, [], "新增/改写的 [失败] 日志未被 strat_stats 归类")
 
+    def test_every_confirm_detail_in_sender_is_classified(self):
+        """confirm_send 的**返回值文案**就是 strat_stats 的判据来源(与 [核对] 同一族契约)。
+
+        2026-10-07 新增的「硬证据/降级」两条成色必须分别落桶: 谁改了措辞而没改统计,
+        当晚的确认表就会把降级确认算成硬确认(=又一份「一切正常」的空表)。
+        """
+        texts = self._strings(
+            "src/sender.py", ("确认成功", "未能确认", "确认发送时出错")
+        )
+        self.assertGreaterEqual(len(texts), 4, f"源码里确认文案数异常少: {texts}")
+        bad = [t for t in texts if strat_stats._classify_confirm(t) is None]
+        self.assertEqual(bad, [], "新增/改写的发送确认文案未被 strat_stats 归类")
+        # 成色分开: 硬确认与降级确认不能同桶
+        self.assertEqual(
+            {
+                strat_stats._classify_confirm(t)
+                for t in texts
+                if t.startswith(("确认成功", "未能确认", "确认发送时出错"))
+            }
+            & {"硬证据确认", "降级确认(证据不可读)", "未能确认", "确认异常"},
+            {"硬证据确认", "降级确认(证据不可读)", "未能确认", "确认异常"},
+            "确认表少了某一组成色",
+        )
+
+    def test_every_queren_log_in_scheduler_is_classified(self):
+        texts = self._strings("src/scheduler.py", ("[确认] ",))
+        self.assertGreaterEqual(len(texts), 2, f"源码里 [确认] 文案数异常少: {texts}")
+        bad = []
+        for t in texts:
+            body = t[len("[确认] ") :]
+            if body.replace("X", "").strip() == "":
+                continue  # 纯转发 confirm_send 的 detail, 由上一条契约覆盖
+            if strat_stats._classify_confirm(body) is None:
+                bad.append(t)
+        self.assertEqual(bad, [], "新增/改写的 [确认] 日志未被 strat_stats 归类")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, patch
 
 from src.session import (
     LAUNCH_ARGS,
+    LoginRequiredError,
     _ensure_login,
     available_mb,
     block_resources,
@@ -206,9 +207,8 @@ class TestEnsureLogin(unittest.TestCase):
 
         with patch("src.session.dump_page") as mock_dump:
             mock_dump.return_value = ""
-            with self.assertRaises(SystemExit) as cm:
+            with self.assertRaises(LoginRequiredError):
                 _ensure_login(browser, page, cfg, account)
-            self.assertEqual(cm.exception.code, 2)
 
     @patch("src.session.auto_login")
     def test_auto_login_success(self, mock_auto_login):
@@ -248,7 +248,7 @@ class TestEnsureLogin(unittest.TestCase):
 
     @patch("src.session.auto_login")
     @patch("src.session.dump_page")
-    def test_auto_login_fails_exits(self, mock_dump, mock_auto_login):
+    def test_auto_login_fails_raises(self, mock_dump, mock_auto_login):
         browser = MagicMock()
         page = MagicMock()
         cfg = {"auto_login": True}
@@ -256,17 +256,19 @@ class TestEnsureLogin(unittest.TestCase):
         mock_auto_login.return_value = False
         mock_dump.return_value = ""
 
-        with self.assertRaises(SystemExit) as cm:
+        with self.assertRaises(LoginRequiredError):
             _ensure_login(browser, page, cfg, account)
-        self.assertEqual(cm.exception.code, 2)
+        # 不再自己关 browser: 复用模式下它是多好友共享的实例, 关掉等于让下一个
+        # 好友踩尸体; 会话生命周期由 open_session 的 except 分支统一收。
+        browser.close.assert_not_called()
 
     @patch("src.session.auto_login")
     @patch("src.session.dump_page")
     def test_no_credentials_skips_dotenv_fallback(self, mock_dump, mock_auto_login):
         """account dict 缺凭据时, 严禁从 .env 兜底(2026-09-24 修复)。
 
-        即使 .env 里存在 DOUYIN_ACCOUNT/DOUYIN_PASSWORD, 也必须直接 sys.exit(2)
-        —— 避免「.env 凭据写入另一账号的 storage 文件」事故。
+        即使 .env 里存在 DOUYIN_ACCOUNT/DOUYIN_PASSWORD, 也必须直接抛
+        LoginRequiredError —— 避免「.env 凭据写入另一账号的 storage 文件」事故。
         """
         browser = MagicMock()
         page = MagicMock()
@@ -278,15 +280,14 @@ class TestEnsureLogin(unittest.TestCase):
         with patch(
             "src.config.load_env", return_value=("envacc", "envpwd")
         ) as mock_load_env:
-            with self.assertRaises(SystemExit) as cm:
+            with self.assertRaises(LoginRequiredError):
                 _ensure_login(browser, page, cfg, account)
-            self.assertEqual(cm.exception.code, 2)
             mock_load_env.assert_not_called()  # ← 关键: 不读 .env
             mock_auto_login.assert_not_called()  # ← 关键: 不登录
 
     @patch("src.session.auto_login")
     @patch("src.session.dump_page")
-    def test_partial_credentials_still_exits(self, mock_dump, mock_auto_login):
+    def test_partial_credentials_still_raises(self, mock_dump, mock_auto_login):
         """仅 account 或仅 password 都不算完整凭据, 必须 fail loudly。"""
         browser = MagicMock()
         page = MagicMock()
@@ -294,10 +295,43 @@ class TestEnsureLogin(unittest.TestCase):
         mock_dump.return_value = ""
 
         for partial in ({"name": "a", "account": "x"}, {"name": "a", "password": "y"}):
-            with self.assertRaises(SystemExit) as cm:
+            with self.assertRaises(LoginRequiredError):
                 _ensure_login(browser, page, cfg, partial)
-            self.assertEqual(cm.exception.code, 2)
         mock_auto_login.assert_not_called()
+
+
+class TestOpenSessionLoginIsolation(unittest.TestCase):
+    """未登录必须是**可捕获的异常**, 不能是 SystemExit。
+
+    2026-10-07 审查: _ensure_login 原先 sys.exit(2) —— SystemExit 属 BaseException,
+    绕过调度层全部 `except Exception`, 于是多账号串行时第一个账号掉线会让整进程
+    消失, 后面本来健康的账号当晚一个好友都没跑。
+    """
+
+    def test_open_session_raises_not_exits_and_closes_session(self):
+        browser = MagicMock()
+        context = MagicMock()
+        page = MagicMock()
+        p = MagicMock()
+        p.chromium.launch.return_value = browser
+        context.new_page.return_value = page
+        cfg = {"auto_login": False, "net_sniff": False}
+        account = {"name": "main"}
+        with (
+            patch("src.session.restore_state", return_value=context),
+            patch("src.session.is_logged_in", return_value=False),
+            patch("src.session.dump_page", return_value=""),
+            patch("src.session.memory_report"),
+            self.assertRaises(LoginRequiredError),
+        ):
+            open_session(p, cfg, account)
+        page.goto.assert_called_once()
+        context.close.assert_called_once()
+        browser.close.assert_called_once()
+
+    def test_systemexit_would_have_bypassed_scheduler_except_exception(self):
+        """守卫语义: LoginRequiredError 必须是 Exception 的子类(而非 BaseException 直连)。"""
+        self.assertTrue(issubclass(LoginRequiredError, Exception))
 
 
 class TestLaunchArgs(unittest.TestCase):

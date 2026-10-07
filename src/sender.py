@@ -48,8 +48,14 @@ _JS_BOX_EMPTY = """
 }
 """
 
-_JS_LAST_MSG = """
+# 2026-10-07 审计修正: 原 _JS_LAST_MSG 只回「最后一条文本」, 于是 confirm_send 无法
+# 区分「刚发出去的那条」与「昨晚残留的同一条」(固定文案 续火花 天天相同, 必然残留)。
+# 现把消息列表的**尾部证据**一次性读全: 气泡数 + 最后两条文本。气泡数是否增加是
+# 「这条消息是新出现的」的本地可证依据; 尾部两条一起比, 是因为列表可能虚拟渲染
+# (新消息挂尾、旧消息摘头 → 数量不变但窗口会移动)。
+_JS_MSG_TAIL = """
 () => {
+  const out = {n: 0, last: '', prev: ''};
   let list = document.querySelector(
     '[class*="messageMessageListlist"], [class*="messageMessageList"], [class*="MessageList"], [data-e2e*="message-list"]');
   if (!list) {
@@ -66,28 +72,57 @@ _JS_LAST_MSG = """
     }
     list = best ? best.el : null;
   }
-  if (!list) return '';
-  let boxes = list.querySelectorAll(
-    '[class*="messageMessageBoxmessageBox"], [class*="messageMessageBox"], [class*="MessageBox"], [class*="bubble"]');
+  if (!list) return out;
+  const textOf = (n) => {
+    const parts = [];
+    for (const el of n.querySelectorAll('img[alt], img[title]')) {
+      const alt = el.getAttribute('alt') || el.getAttribute('title');
+      if (alt) parts.push(alt);
+    }
+    const txtEl = n.querySelector(
+      '[class*="TextMessageTexttextInnerContent"], [class*="MessageItemTextbubbleTextContent"], [class*="bubbleText"], [data-e2e*="message"]');
+    if (txtEl && (txtEl.innerText || '').trim()) parts.push(txtEl.innerText.trim());
+    const raw = (n.innerText || n.textContent || '').trim();
+    if (raw && !parts.length) parts.push(raw);
+    return parts.join(' ');
+  };
+  let boxes = [...list.querySelectorAll(
+    '[class*="messageMessageBoxmessageBox"], [class*="messageMessageBox"], [class*="MessageBox"], [class*="bubble"]')];
   if (!boxes.length) {
-    const kids = [...list.children].filter(e => (e.innerText || '').trim() || e.querySelector('img[alt], img[title]'));
-    if (kids.length) boxes = [kids[kids.length - 1]];
+    boxes = [...list.children].filter(e => (e.innerText || '').trim() || e.querySelector('img[alt], img[title]'));
   }
-  if (!boxes.length) return '';
-  const n = boxes[boxes.length - 1];
-  const parts = [];
-  for (const el of n.querySelectorAll('img[alt], img[title]')) {
-    const alt = el.getAttribute('alt') || el.getAttribute('title');
-    if (alt) parts.push(alt);
-  }
-  const txtEl = n.querySelector(
-    '[class*="TextMessageTexttextInnerContent"], [class*="MessageItemTextbubbleTextContent"], [class*="bubbleText"], [data-e2e*="message"]');
-  if (txtEl && (txtEl.innerText || '').trim()) parts.push(txtEl.innerText.trim());
-  const raw = (n.innerText || n.textContent || '').trim();
-  if (raw && !parts.length) parts.push(raw);
-  return parts.join(' ');
+  out.n = boxes.length;
+  if (boxes.length) out.last = textOf(boxes[boxes.length - 1]);
+  if (boxes.length > 1) out.prev = textOf(boxes[boxes.length - 2]);
+  return out;
 }
 """
+
+
+def _norm_tail(r) -> tuple:
+    """尾部证据归一化 → (气泡数|None, 最后一条, 倒数第二条)。
+
+    返回 None 表示「数量读不到」(旧版页面/测试夹具给的是裸字符串), 调用方据此
+    把判据降级为纯文本比对, 而不是把「读不到」当成「没增加」。
+    """
+    if isinstance(r, dict):
+        n = r.get("n")
+        count = (
+            int(n) if isinstance(n, (int, float)) and not isinstance(n, bool) else None
+        )
+        return count, str(r.get("last") or ""), str(r.get("prev") or "")
+    if isinstance(r, str):
+        return None, r, ""
+    return None, "", ""
+
+
+def read_tail(page: Page) -> tuple:
+    """读消息列表尾部证据; 任何异常都归一成 (None, "", "") 交由调用方降级处理。"""
+    try:
+        return _norm_tail(page.evaluate(_JS_MSG_TAIL))
+    except Exception:
+        return None, "", ""
+
 
 _JS_INJECT_AND_SEND = """
 ({text}) => {
@@ -193,11 +228,47 @@ def send_message(page: Page, text: str):
     return False, "策略A/B均失败"
 
 
-def confirm_send(page: Page, text: str, retries: int = 5):
+def _evidence(base: tuple, n1, last1: str, prev1: str) -> tuple:
+    """把「发送前基线」与「当前尾部」比成一句结论 → (结论, 说明)。
+
+    结论 True=确有新增消息 / False=毫无新增 / None=读不到, 无法判定(调用方须降级,
+    绝不能把「读不到」当成「没发出去」)。数量增加是第一证据; 数量不变但**尾部窗口
+    移动**也算, 因为消息列表可能虚拟渲染(挂尾摘头, 数量恒定)。
+    """
+    n0, last0, prev0 = base
+    if n0 is None or n1 is None:
+        return None, f"尾部证据不可读(基线数量={n0}, 当前数量={n1})"
+    if n0 == 0 and n1 == 0:
+        # 一个已渲染的消息列表不可能一条气泡都没有 —— 数量恒 0 = 列表容器没定位到
+        # (类名失效/页面未挂载)。此时既不能证明新增、也不能证明没新增, 只能降级。
+        return None, "消息列表读不到气泡(数量恒 0)"
+    if n1 < n0:
+        # 数量收缩 = 列表被重渲染/虚拟滚动换了窗口, 基线已不可比(不当成「没新增」失败)
+        return None, f"气泡数收缩 {n0}->{n1}(列表重渲染, 基线不可比)"
+    if n1 > n0:
+        return True, f"新增气泡 {n0}->{n1} (尾部 {last1[:24]!r})"
+    if (last1, prev1) != (last0, prev0):
+        return True, f"尾部窗口移动 {last0[:16]!r}->{last1[:16]!r} (数量 {n1})"
+    return False, f"无任何新增(数量仍 {n0}, 尾部仍 {last1[:24]!r})"
+
+
+def tail_evidence(before: tuple, page: Page) -> tuple:
+    """读一次当前尾部并与基线比较; 供表情层这类「自带成功判据」的路径复核用。"""
+    return _evidence(before, *read_tail(page))
+
+
+def confirm_send(
+    page: Page, text: str, retries: int = 5, baseline: tuple | None = None
+):
     """发送后确认; 返回 (是否确认成功, 描述)。
 
-    重试多次以提高准确率: 有时消息刚发出, DOM 尚未更新。
-    首次检查前等待 1.5s，后续每次等待 1s。
+    重试多次以提高准确率: 有时消息刚发出, DOM 尚未更新。首次检查前等待 1.5s。
+
+    **baseline 是这道确认有没有用的分水岭**(2026-10-07 审计): 文案固定为「续火花」,
+    所以昨晚那条永远还挂在列表尾部。不带基线时只能判「尾部含文案/输入框已清空」,
+    二者在「今晚一次都没发出去」时同样成立 → 假成功 → 火花断了没人知道。调用方应在
+    动手前用 read_tail(page) 取基线传进来。无基线(老调用方/测试)时保持旧行为, 并在
+    说明里标注降级, 让 strat_stats 看得见降级比例, 而不是把它当成验证过。
     """
     # 首次检查前多等一会儿，给 DOM 更新时间
     page.wait_for_timeout(1500)
@@ -206,26 +277,56 @@ def confirm_send(page: Page, text: str, retries: int = 5):
             page.wait_for_timeout(1000)
         try:
             empty = bool(page.evaluate(_JS_BOX_EMPTY))
-            last = str(page.evaluate(_JS_LAST_MSG) or "")
-            if empty and last and text in last:
-                return (
-                    True,
-                    f"确认成功: 输入框清空且最新消息匹配 (最新消息: {last[:30]!r})",
-                )
-            if empty:
-                return True, f"确认成功: 输入框已清空 (最新消息: {last[:30]!r})"
-            if last and text in last:
-                return True, f"确认成功: 最新消息包含文案 (最新消息: {last[:30]!r})"
+            n1, last, prev = _norm_tail(page.evaluate(_JS_MSG_TAIL))
+            if baseline is None:
+                ev, ev_msg = None, "无发送前基线"
+            else:
+                ev, ev_msg = _evidence(baseline, n1, last, prev)
+
+            if ev is None:
+                # 判据不足以证明新增 → 退回旧口径(不放行任何「读得到但没证据」的自信)
+                if empty and last and text in last:
+                    return (
+                        True,
+                        (
+                            f"确认成功(降级 {ev_msg}): 输入框清空且最新消息匹配"
+                            f" (最新消息: {last[:30]!r})"
+                        ),
+                    )
+                if empty:
+                    return (
+                        True,
+                        f"确认成功(降级 {ev_msg}): 输入框已清空 (最新消息: {last[:30]!r})",
+                    )
+                if last and text in last:
+                    return (
+                        True,
+                        (
+                            f"确认成功(降级 {ev_msg}): 最新消息包含文案"
+                            f" (最新消息: {last[:30]!r})"
+                        ),
+                    )
+            elif ev is True:
+                if text in last:
+                    return True, f"确认成功: {ev_msg}, 文案相符"
+                if empty:
+                    return True, f"确认成功: {ev_msg}, 输入框已清空"
+                log(f"[确认] 已有新增消息但文案/输入框对不上: {ev_msg}")
+            elif empty:
+                # 读得到、证明毫无新增、输入框却又不是还留着字 —— 字是被抖音清的还是
+                # 压根没打进去? 无法区分, 但没有「新增」这条硬证据就不能算发出。
+                log(f"[确认] 输入框已空但{ev_msg}")
+
+            # 到这里 = 没有「确证新增」。继续轮询(新气泡可能渲染晚), 末轮仍无证据即判失败。
             if i < retries - 1:
                 log(
-                    f"[确认] 第{i + 1}次检查未确认, 等待后重试 (最新消息: {last[:30]!r})"
+                    f"[确认] 第{i + 1}次检查未确认({ev_msg}), 等待后重试"
+                    f" (最新消息: {last[:30]!r})"
                 )
             else:
                 preview = last[:30] if last else "(空)"
-                log(
-                    f"[确认] {retries}次检查均未确认 (输入框未清空, 最新消息: {preview!r})"
-                )
-                return False, f"未能确认发送 (输入框未清空, 最新消息: {preview!r})"
+                log(f"[确认] {retries}次检查均未确认({ev_msg}) (最新消息: {preview!r})")
+                return False, f"未能确认发送 ({ev_msg}, 最新消息: {preview!r})"
         except Exception as exc:
             if i < retries - 1:
                 log(f"[确认] 第{i + 1}次检查异常: {exc}, 重试")
@@ -582,22 +683,46 @@ def send_sticker(page: Page, sticker_name: str) -> tuple:
             return False, f"表情面板中未找到『{sticker_name}』"
         log(f"[表情] 目标表情: ({target['x']},{target['y']})")
 
+        # 基线必须在**点击表情之前**取: 文案固定为「续火花」, 昨晚那条表情还挂在列表
+        # 尾部, 只比文本会把残留读成本次发送。
+        base = read_tail(page)
         page.mouse.click(target["x"], target["y"])
 
-        # 点击表情后抖音自动发送并关闭面板。确认信号:
-        # 1) 最新消息内容出现目标表情(含 emoji alt/title) -> 明确成功
-        # 2) 面板关闭 -> 抖音已自动发送并收起面板, 视为成功
+        # 点击表情后抖音自动发送并关闭面板。确认信号(2026-10-07 审计后重排):
+        # 1) 有「新增气泡/尾部窗口移动」的硬证据 -> 明确成功(最强)
+        # 2) 面板关闭但证据读不到(列表容器定位失败) -> 沿用旧口径判成功, 标注「降级」
+        #    让 strat_stats 能统计这一层的失证比例, 不把它当成验证过
+        # 3) 面板关闭但证据可读且**毫无新增** -> 判未发送(表情点了个空)
         # 注意: 表情发送成功后不要再走文字兜底, 避免重复发送。
+        closed_no_ev = None
         for _ in range(6):
             page.wait_for_timeout(500)
-            last = str(page.evaluate(_JS_LAST_MSG) or "")
-            if sticker_name in last:
-                return True, f"表情已发送: {sticker_name} (最新消息匹配 {last[:30]!r})"
+            n1, last, prev = read_tail(page)
+            ev, ev_msg = _evidence(base, n1, last, prev)
+            if ev is True:
+                if sticker_name in last or page.evaluate(JS_PANEL_CLOSED):
+                    return True, f"表情已发送: {sticker_name} ({ev_msg})"
+                continue
+            if ev is None:
+                if sticker_name in last:
+                    return (
+                        True,
+                        f"表情已发送(降级 {ev_msg}): {sticker_name} (最新消息匹配 {last[:30]!r})",
+                    )
+                if page.evaluate(JS_PANEL_CLOSED):
+                    return (
+                        True,
+                        f"表情已发送(降级 {ev_msg}): {sticker_name} (面板已关闭, 抖音自动发送)",
+                    )
+                continue
             if page.evaluate(JS_PANEL_CLOSED):
-                return True, f"表情已发送: {sticker_name} (面板已关闭, 抖音自动发送)"
+                # 不立即返回: 新气泡可能渲染滞后, 用满本轮窗口再下结论。
+                closed_no_ev = ev_msg
+        if closed_no_ev is not None:
+            return False, f"表情面板已关闭但{closed_no_ev}, 判未发送"
         return (
             False,
-            f"表情面板未关闭, 发送可能失败 (最新消息 {str(page.evaluate(_JS_LAST_MSG) or '')[:30]!r})",
+            f"表情面板未关闭, 发送可能失败 (最新消息 {read_tail(page)[1][:30]!r})",
         )
     except Exception as exc:
         return False, f"表情发送异常: {exc}"
@@ -660,6 +785,9 @@ def cv_send_fallback(page: Page, text: str, name: str):
         if not page.evaluate(_JS_SET_BOX_TEXT, text):
             _done("inject_failed")
             return False, "视觉兜底: 文本注入失败"
+        # 基线取在注入之后、点击发送之前: confirm_send 需要「这条消息确实新出现」的证据,
+        # 而固定文案「续火花」昨晚那条一直挂在列表尾部。
+        base = read_tail(page)
         page.wait_for_timeout(600)  # 等按钮由灰变红
         roi_x = int(er["x"] + er["w"] * 0.5)
         roi = (
@@ -681,7 +809,7 @@ def cv_send_fallback(page: Page, text: str, name: str):
             return False, "视觉兜底: 点击前身份复核未通过, 放弃"
         page.mouse.click(cand["x"], cand["y"])
         stats["clicked"] = 1
-        okc, detail = confirm_send(page, text)
+        okc, detail = confirm_send(page, text, baseline=base)
         stats["verified"] = 1 if okc else 0
         if not okc:
             _clear()

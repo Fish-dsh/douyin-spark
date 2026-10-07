@@ -125,6 +125,48 @@ class TestSendMessage(unittest.TestCase):
         self.assertEqual(method, "未定位到输入框")
 
 
+def _tail(n: int, last: str = "", prev: str = "") -> dict:
+    """构造 _JS_MSG_TAIL 的返回体。"""
+    return {"n": n, "last": last, "prev": prev}
+
+
+def _js_fake(
+    tails,
+    *,
+    box_empty=True,
+    emoji_btn=None,
+    panel_visible=True,
+    sticker=None,
+    panel_closed=True,
+):
+    """按 JS 语义分发的 page.evaluate 替身。
+
+    位置式 side_effect 列表太脆: 发送链每多一次读盘就会把返回值错位喂给下一个 JS,
+    于是「测试绿但断言的是别的东西」。这里按脚本里的独有标记认人, tails 是依次返回的
+    消息尾部证据(第 1 个 = 发送前基线, 之后每轮各 1 个)。
+    """
+    rest = list(tails)
+    emoji_btn = emoji_btn or {"x": 100, "y": 200}
+    sticker = sticker or {"x": 476, "y": 335}
+
+    def fake(js, *args):
+        if "cleaned" in js:  # _JS_BOX_EMPTY
+            return box_empty
+        if "messageMessageList" in js:  # _JS_MSG_TAIL
+            return rest.pop(0) if rest else _tail(0)
+        if ".test(m)" in js:  # JS_FIND_EMOJI_BTN
+            return emoji_btn
+        if "sticker_not_found" in js:  # JS_FIND_STICKER
+            return sticker
+        if ">= 8) return true" in js:  # JS_PANEL_VISIBLE
+            return panel_visible
+        if ">= 8) return false" in js:  # JS_PANEL_CLOSED
+            return panel_closed
+        raise AssertionError(f"未预期 JS: {js[:60]}")
+
+    return fake
+
+
 class TestConfirmSend(unittest.TestCase):
     def setUp(self):
         self.page = MagicMock()
@@ -158,6 +200,55 @@ class TestConfirmSend(unittest.TestCase):
         ok, detail = confirm_send(self.page, "续火花")
         self.assertFalse(ok)
         self.assertIn("确认发送时出错", detail)
+
+    def test_baseline_new_bubble_confirms(self):
+        """带基线且确有新增 → 硬确认(文案相符)。"""
+        page = MagicMock()
+        page.evaluate.side_effect = _js_fake(
+            [_tail(4, "续火花", "昨天的话")], box_empty=False
+        )
+        ok, detail = confirm_send(page, "续火花", baseline=(3, "昨天的话", "更早"))
+        self.assertTrue(ok, detail)
+        self.assertIn("新增气泡 3->4", detail)
+
+    def test_empty_box_without_new_bubble_is_failure(self):
+        """旧捷径①(输入框清空即成功)已废除: 字没打进去与已发出是两回事。"""
+        page = MagicMock()
+        base = (3, "昨天的话", "更早")
+        page.evaluate.side_effect = _js_fake([_tail(*base)] * 4, box_empty=True)
+        ok, detail = confirm_send(page, "续火花", retries=2, baseline=base)
+        self.assertFalse(ok)
+        self.assertIn("未能确认发送", detail)
+        self.assertIn("无任何新增", detail)
+
+    def test_stale_matching_text_without_new_bubble_is_failure(self):
+        """旧捷径②(尾部含固定文案即成功)已废除: 昨晚那条「续火花」永远还挂在尾部。"""
+        page = MagicMock()
+        base = (9, "续火花 7天", "昨天的话")
+        page.evaluate.side_effect = _js_fake([_tail(*base)] * 4)
+        ok, detail = confirm_send(page, "续火花", retries=2, baseline=base)
+        self.assertFalse(ok)
+        self.assertIn("无任何新增", detail)
+
+    def test_shrinking_count_degrades(self):
+        """数量收缩 = 列表重渲染, 基线不可比 → 降级而非判失败。"""
+        page = MagicMock()
+        page.evaluate.side_effect = _js_fake(
+            [_tail(2, "新尾巴", "")] * 2, box_empty=True
+        )
+        ok, detail = confirm_send(page, "续火花", baseline=(7, "旧尾巴", "更早"))
+        self.assertTrue(ok)
+        self.assertIn("降级", detail)
+        self.assertIn("收缩 7->2", detail)
+
+    def test_unreadable_list_degrades_instead_of_failing(self):
+        """数量恒 0 = 列表容器没定位到 → 只能降级, 绝不能当「没发出去」(会引发重复发送)。"""
+        page = MagicMock()
+        page.evaluate.side_effect = _js_fake([_tail(0)] * 2, box_empty=True)
+        ok, detail = confirm_send(page, "续火花", baseline=(0, "", ""))
+        self.assertTrue(ok)
+        self.assertIn("降级", detail)
+        self.assertIn("数量恒 0", detail)
 
 
 class TestClickFriend(unittest.TestCase):
@@ -252,7 +343,8 @@ class TestSendSticker(unittest.TestCase):
         # 2. evaluate(JS_PANEL_VISIBLE) -> True (breaks loop after 1)
         # 3. wait_for_selector (not evaluate)
         # 4. evaluate(JS_FIND_STICKER, name) -> {"error": "sticker_not_found"}
-        # Then loop 6 times: evaluate(_JS_LAST_MSG) + evaluate(JS_PANEL_CLOSED)
+        # Then loop 6 times: read_tail(_JS_MSG_TAIL) + evaluate(JS_PANEL_CLOSED)
+        # (本例在 find sticker 处就返回, 后续值不会被消费, 留着只为暴露序列)
         self.page.evaluate.side_effect = (
             [
                 {"x": 100, "y": 200},  # emoji button
@@ -275,6 +367,44 @@ class TestSendSticker(unittest.TestCase):
 
         self.assertFalse(sent)
         self.assertIn("表情发送异常", method)
+
+    def test_success_requires_new_bubble(self):
+        """硬确认: 点击表情后气泡数增加 → 成功, 且说明里带上新增证据。"""
+        self.page.evaluate.side_effect = _js_fake(
+            [_tail(3, "昨天的话", "更早"), _tail(4, "续火花", "昨天的话")]
+        )
+        sent, method = send_sticker(self.page, "续火花")
+        self.assertTrue(sent, method)
+        self.assertIn("新增气泡 3->4", method)
+
+    def test_panel_closed_without_new_bubble_is_failure(self):
+        """2026-10-07 审计的核心漏洞: 面板关闭曾被当成「抖音已自动发送」的充分证据。
+
+        表情点了个空(定位过期/面板切换)同样会关掉面板, 而列表一条没多 → 必须判失败,
+        否则 scheduler 直接 return ok 并写 state, 火花断了且当晚无人知道。
+        """
+        base = _tail(3, "昨天的话", "更早")
+        self.page.evaluate.side_effect = _js_fake([base] * 8, panel_closed=True)
+        sent, method = send_sticker(self.page, "续火花")
+        self.assertFalse(sent)
+        self.assertIn("判未发送", method)
+        self.assertIn("无任何新增", method)
+
+    def test_stale_sticker_text_is_not_success(self):
+        """昨晚那条「续火花」表情一直挂在尾部: 文本命中但数量没变 → 不算本次发送。"""
+        base = _tail(5, "续火花 7天", "昨天的话")
+        self.page.evaluate.side_effect = _js_fake([base] * 8, panel_closed=True)
+        sent, method = send_sticker(self.page, "续火花")
+        self.assertFalse(sent)
+        self.assertIn("判未发送", method)
+
+    def test_unreadable_list_keeps_legacy_panel_closed_success(self):
+        """读不到列表(数量恒 0)时回到旧口径, 但必须标注「降级」让 strat_stats 数得出来。"""
+        self.page.evaluate.side_effect = _js_fake([_tail(0)] * 8, panel_closed=True)
+        sent, method = send_sticker(self.page, "续火花")
+        self.assertTrue(sent, method)
+        self.assertIn("降级", method)
+        self.assertIn("面板已关闭", method)
 
 
 class TestSyntheticClickRow(unittest.TestCase):

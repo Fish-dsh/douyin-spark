@@ -67,7 +67,7 @@ def poll(page, seconds, tag):
     while time.time() - t0 < seconds:
         st = page.evaluate(JS_MOUNTED)
         if st["ed"]:
-            log(f"[probe2] {tag}: {time.time()-t0:.0f}s 后面板挂载了 {st}")
+            log(f"[probe2] {tag}: {time.time() - t0:.0f}s 后面板挂载了 {st}")
             return True
         time.sleep(3)
     log(f"[probe2] {tag}: 等 {seconds}s 仍未挂载 {page.evaluate(JS_MOUNTED)}")

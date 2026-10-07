@@ -19,7 +19,8 @@
 失败时:
 - 打印诊断到 stderr
 - 若 config.json 配置了 notify_cmd(如 webhook curl), 执行之, 并把失败摘要
-  通过环境变量 HEALTH_FAIL_MSG 传给命令
+  通过环境变量 HEALTH_FAIL_MSG 传给命令; **无论送达与否**都追加一行到
+  runtime/alerts.log(append-only 台账)——告警链路自己坏了时, 事后仍查得到报过什么
 - 退出码 1; 全部通过退出码 0
 
 注意: 本脚本刻意不写 runtime/spark.log(否则自身的日志会满足日志检查, 形成自证循环)。
@@ -29,8 +30,8 @@
     python src/health_check.py --quiet             # 健康时静默(供 cron 日志干净)
     python src/health_check.py --notify-only-on-change  # 状态翻转时才提醒, 连续失败不重复告警
 
-cron 建议(板子):
-    15 1 * * * /opt/douyin-spark/.venv/bin/python /opt/douyin-spark/src/health_check.py --quiet --notify-only-on-change
+cron 建议(板子, 实际 crontab 同为 01:45 —— 必须晚于主任务最晚收尾 01:35):
+    45 1 * * * /opt/douyin-spark/.venv/bin/python /opt/douyin-spark/src/health_check.py --quiet --notify-only-on-change
 """
 
 from __future__ import annotations
@@ -276,9 +277,7 @@ def _heartbeat_status(now_ts: float | None = None) -> tuple:
     """
     try:
         data = json.loads(HEARTBEAT_FILE.read_text(encoding="utf-8"))
-        age_min = (now_ts if now_ts is not None else time.time()) - float(
-            data["ts"]
-        )
+        age_min = (now_ts if now_ts is not None else time.time()) - float(data["ts"])
         age_min /= 60
     except (OSError, ValueError, KeyError, TypeError):
         return False, "heartbeat.json 缺失/不可读"
@@ -297,8 +296,44 @@ def load_notify_cmd() -> str | None:
     return cmd if isinstance(cmd, str) and cmd.strip() else None
 
 
+def alerts_log_path() -> Path:
+    """告警台账路径。跟着 FAIL_MARKER 的目录走: 单测把标记换到临时区, 台账自然跟着走。"""
+    return FAIL_MARKER.parent / "alerts.log"
+
+
+def append_alert_ledger(summary: str, delivered: bool) -> None:
+    """把每一次告警(连同送达与否)追加进台账; 写失败绝不影响退出码。
+
+    无人值守最怕的不是坏掉, 是**坏掉且没留下证据**: 告警链路自己失效时, 过去只剩
+    .health_failed 一个布尔标记, 失败文本从未落盘, 事后连「昨晚到底报了什么」都
+    查不到。台账是 append-only 的事故时间线, 供月度回看。
+    """
+    try:
+        line = (
+            f"[{datetime.now().isoformat(timespec='seconds')}] "
+            f"delivered={'1' if delivered else '0'} {summary}\n"
+        )
+        path = alerts_log_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(line)
+    except Exception as exc:
+        print(f"[health] 告警台账写入失败(忽略): {exc}", file=sys.stderr)
+
+
+# curl 默认对 4xx/5xx 也返回 0: 不加 -f/--fail 时「退出码 0」根本不证明 webhook 收下了。
+_CURL_FAIL_RE = re.compile(r"(?:^|\s)-[A-Za-z]*f[A-Za-z]*(?=\s|$)|--fail[A-Za-z-]*")
+
+
+def _cmd_proves_delivery(cmd: str) -> bool:
+    """非 curl 命令按退出码判定; curl 必须显式带 -f(或 -s 组合里的 f)才算证据。"""
+    if "curl" not in cmd:
+        return True
+    return bool(_CURL_FAIL_RE.search(cmd))
+
+
 def notify(fail_summary: str) -> bool:
-    """执行 notify_cmd 外发告警; 返回 True = 确认送达(命令存在且退出码 0)。"""
+    """执行 notify_cmd 外发告警; 返回 True = **有证据**确认送达(命令存在、退出码 0、且能证明 HTTP 成功)。"""
     cmd = load_notify_cmd()
     if not cmd:
         print(
@@ -306,6 +341,7 @@ def notify(fail_summary: str) -> bool:
             file=sys.stderr,
         )
         return False
+    unproven = not _cmd_proves_delivery(cmd)
     env = {**os.environ, "HEALTH_FAIL_MSG": fail_summary}
     try:
         proc = subprocess.run(["sh", "-c", cmd], env=env, timeout=60, check=False)
@@ -315,6 +351,18 @@ def notify(fail_summary: str) -> bool:
     if proc.returncode != 0:
         print(
             f"[health] notify_cmd 返回非 0({proc.returncode}), 告警可能未送达",
+            file=sys.stderr,
+        )
+        return False
+    if unproven:
+        # **照发不误**, 只是不信这个退出码: curl 不带 -f 时 webhook 返回 4xx/5xx 也是 0。
+        # 若因为「无法证实」就干脆不发, 等于把修一个假绿 bug 换成制造一个静默 bug ——
+        # 板端 config.json 现为 `curl -s -X POST ...`(无 -f), 这条分支就是它的日常路径。
+        # 按未送达处理的效果是「不写失败标记 → 每晚重复告警」, 宁可重复, 不可静音。
+        print(
+            "[health] 已执行 notify_cmd 但退出码不证明送达(curl 缺 -f/--fail, "
+            "HTTP 4xx/5xx 同样返回 0) → 按未送达处理, 下次仍会告警。"
+            "建议把命令改成 curl -fsS ...(改 config.json 需人工确认)",
             file=sys.stderr,
         )
         return False
@@ -465,6 +513,7 @@ def main() -> int:
             try:
                 FAIL_MARKER.unlink()
                 print("[health] 已清除失败标记(恢复健康)")
+                append_alert_ledger("RECOVERED 失败标记已清除(今日检查通过)", True)
             except Exception:
                 pass
         return 0
@@ -476,7 +525,9 @@ def main() -> int:
         print("[health] 连续失败且已提醒过, 本次跳过提醒", file=sys.stderr)
         return 1
 
-    if notify(summary):
+    delivered = notify(summary)
+    append_alert_ledger(summary, delivered)
+    if delivered:
         try:
             FAIL_MARKER.write_text(datetime.now().isoformat(), encoding="utf-8")
         except Exception:
