@@ -349,7 +349,9 @@ class TestHealthCheck(unittest.TestCase):
         health_check.CONFIG_FILE.write_text(
             json.dumps({"notify_cmd": "boom"}), encoding="utf-8"
         )
-        with patch("src.health_check.subprocess.run", side_effect=RuntimeError("no sh")):
+        with patch(
+            "src.health_check.subprocess.run", side_effect=RuntimeError("no sh")
+        ):
             self.assertFalse(health_check.notify("boom"))
 
     def test_notify_false_when_unconfigured(self):
@@ -382,6 +384,87 @@ class TestHealthCheck(unittest.TestCase):
             self.assertFalse(health_check.FAIL_MARKER.is_file())
             self.assertEqual(health_check.main(), 1)
             self.assertEqual(mock_notify.call_count, 2, "未送达应每次都重试告警")
+
+    # ---- 送达判据本身要能被证伪(2026-10-07 审查 #99) ----
+
+    def test_notify_curl_without_fail_flag_is_not_delivery_proof(self):
+        """curl 不加 -f 时 HTTP 4xx/5xx 也返回 0 → 「退出码 0」是假证据, 按未送达处理。
+
+        但**命令必须照常执行**: 板端 config.json 现就是 `curl -s ...`(无 -f),
+        若因「无法证实」而不发, 修一个假绿就制造了一个静默 —— 更糟。
+        """
+        health_check.CONFIG_FILE.write_text(
+            json.dumps({"notify_cmd": "curl -s -X POST https://example.invalid/t"}),
+            encoding="utf-8",
+        )
+        with patch(
+            "src.health_check.subprocess.run", return_value=MagicMock(returncode=0)
+        ) as mrun:
+            self.assertFalse(health_check.notify("boom"))
+        mrun.assert_called_once()
+
+    def test_notify_curl_with_fail_flag_confirms(self):
+        for cmd in ("curl -fsS -X POST https://example.invalid/t", "curl -s --fail t"):
+            health_check.CONFIG_FILE.write_text(
+                json.dumps({"notify_cmd": cmd}), encoding="utf-8"
+            )
+            with patch(
+                "src.health_check.subprocess.run",
+                return_value=MagicMock(returncode=0),
+            ):
+                self.assertTrue(health_check.notify("boom"), cmd)
+
+    def test_notify_non_curl_trusts_exit_code(self):
+        """非 curl 命令(如自写脚本)仍按退出码判定, 不被 curl 规则误伤。"""
+        health_check.CONFIG_FILE.write_text(
+            json.dumps({"notify_cmd": "echo hi"}), encoding="utf-8"
+        )
+        with patch(
+            "src.health_check.subprocess.run", return_value=MagicMock(returncode=0)
+        ):
+            self.assertTrue(health_check.notify("boom"))
+
+    def test_alert_ledger_records_every_attempt(self):
+        """送达与否都落台账: 告警链路自己坏了时, 事后仍查得到报过什么。"""
+        self._write_state(day="2000-01-01")
+        self._write_log()
+        ledger = health_check.alerts_log_path()
+        with (
+            patch("sys.argv", ["health_check.py", "--quiet"]),
+            patch("src.health_check.notify", return_value=True),
+        ):
+            self.assertEqual(health_check.main(), 1)
+        with patch(
+            "sys.argv", ["health_check.py", "--quiet", "--notify-only-on-change"]
+        ):
+            # 标记已写 → 跳过提醒, 不该再叠一行
+            self.assertEqual(health_check.main(), 1)
+        lines = ledger.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(lines), 1, lines)
+        self.assertIn("delivered=1", lines[0])
+        self.assertIn("state", lines[0], "台账必须带上失败摘要原文")
+
+    def test_alert_ledger_records_undelivered(self):
+        self._write_state(day="2000-01-01")
+        self._write_log()
+        ledger = health_check.alerts_log_path()
+        with (
+            patch("sys.argv", ["health_check.py", "--quiet"]),
+            patch("src.health_check.notify", return_value=False),
+        ):
+            self.assertEqual(health_check.main(), 1)
+        line = ledger.read_text(encoding="utf-8").splitlines()[-1]
+        self.assertIn("delivered=0", line)
+
+    def test_alert_ledger_records_recovery(self):
+        """恢复健康时补一行 RECOVERED, 台账才是完整的事故时间线。"""
+        self._write_state()
+        self._write_log()
+        health_check.FAIL_MARKER.write_text("2000-01-01T00:00:00", encoding="utf-8")
+        ledger = health_check.alerts_log_path()
+        with patch("sys.argv", ["health_check.py", "--quiet"]):
+            self.assertEqual(health_check.main(), 0)
+        self.assertIn("RECOVERED", ledger.read_text(encoding="utf-8"))
 
 
 class TestHeadedConfigCheck(unittest.TestCase):

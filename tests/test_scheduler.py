@@ -20,10 +20,13 @@ from src.scheduler import (
     _HEALABLE_ERRORS,
     _acquire_pid_lock,
     _heal_after_send_failure,
+    _merge_rc,
     _send_phase,
+    process_account,
     process_friend,
     run,
 )
+from src.session import LoginRequiredError
 
 
 class TestInWindow(unittest.TestCase):
@@ -886,7 +889,7 @@ class TestSilentFailureHealRetry(unittest.TestCase):
             patch("src.scheduler.write_state"),
         ):
             mock_open.return_value = (MagicMock(), MagicMock(), MagicMock())
-            ok, fail, failed, skipped = _send_phase(
+            ok, fail, failed, skipped, halted = _send_phase(
                 None, {"browser_reuse": False}, {"name": "main"}, state, ["A"], False
             )
 
@@ -896,7 +899,7 @@ class TestSilentFailureHealRetry(unittest.TestCase):
         self.assertEqual(mock_heal.call_count, 1, "同一好友同轮不重复烧 API")
         self.assertEqual(mock_open.call_count, 2)
         # 静默失败(无异常)按本地策略归入 transient → 值得补扫, 不进 skip
-        self.assertEqual((ok, fail, failed, skipped), (0, 1, ["A"], []))
+        self.assertEqual((ok, fail, failed, skipped, halted), (0, 1, ["A"], [], False))
 
 
 class TestSendPacing(unittest.TestCase):
@@ -1020,6 +1023,234 @@ class TestDiscoverWithHangRetry(unittest.TestCase):
             pending, rc = self._call()
         self.assertEqual((pending, rc), ([], 1))
         mclose.assert_called_once()
+
+    def test_login_required_returns_2(self):
+        """未登录 = 账号级 rc=2, 抛异常而非退出进程(2026-10-07 审查)。
+
+        旧实现是 sys.exit(2): SystemExit 属 BaseException, 绕过 run() 里所有
+        except Exception, 一个账号掉线就让其余账号当晚根本没跑。
+        """
+        with (
+            patch(
+                "src.scheduler.open_session",
+                side_effect=LoginRequiredError("账号 main 未登录且无法自动登录"),
+            ),
+            patch("src.scheduler.close_session") as mclose,
+            patch("src.scheduler.memory_report"),
+            patch("src.scheduler.dump_page", return_value=""),
+        ):
+            pending, rc = self._call()
+        self.assertEqual((pending, rc), ([], 2))
+        mclose.assert_called_once()
+
+
+class TestLoginFailureIsolation(unittest.TestCase):
+    """#98: 一个账号的登录失效既不带走其他账号, 也不让漏发静默。"""
+
+    def test_send_phase_logged_out_accounts_remaining_as_failed(self):
+        """登录态中断后**当前这位连同其后**的好友必须计入失败并留名。
+
+        旧行为是静默 break: 收尾行印「发送 3 / 失败 0」, health_check 见该账号
+        已收尾且零失败 → 判健康, 于是整晚漏发没有任何可观测信号。
+        """
+        state = {"date": "2026-10-07", "sent": []}
+        seen = []
+
+        def fake_process(page, account, name, dry_run):
+            seen.append(name)
+            if name == "B":
+                return "logged_out", False
+            return "ok", True
+
+        with (
+            patch(
+                "src.scheduler.open_session",
+                return_value=(MagicMock(), MagicMock(), MagicMock()),
+            ),
+            patch("src.scheduler.process_friend", side_effect=fake_process),
+            patch("src.scheduler.save_session_state"),
+            patch("src.scheduler.close_session"),
+            patch("src.scheduler.free_page_memory"),
+            patch("src.scheduler.memory_report"),
+            patch("src.scheduler.available_mb", return_value=2048),
+            patch("src.scheduler.write_state"),
+            patch("src.scheduler.random.uniform", return_value=1.0),
+            patch("src.scheduler.time.sleep"),
+        ):
+            ok, fail, failed, skipped, halted = _send_phase(
+                None,
+                {"browser_reuse": False},
+                {"name": "main"},
+                state,
+                ["A", "B", "C", "D"],
+                False,
+            )
+        self.assertTrue(halted, "登录态失效必须让本账号知道自己没跑完")
+        self.assertEqual(seen, ["A", "B"])
+        self.assertEqual(ok, 1)
+        self.assertEqual(fail, 3, "B 自己 + C/D 一个都没发, 三个都算失败")
+        self.assertEqual(skipped, ["B", "C", "D"], "登录类不值得补扫, 但要留名")
+        self.assertEqual(failed, [])
+
+    def test_send_phase_login_required_error_halts_same_way(self):
+        """open_session 抛 LoginRequiredError 与 process_friend 报 logged_out 同权。"""
+        state = {"date": "2026-10-07", "sent": []}
+        with (
+            patch(
+                "src.scheduler.open_session",
+                side_effect=[
+                    (MagicMock(), MagicMock(), MagicMock()),
+                    LoginRequiredError("账号 main 未登录且无法自动登录"),
+                ],
+            ),
+            patch(
+                "src.scheduler.process_friend", return_value=("ok", True)
+            ),  # 只在 A 那轮被调用
+            patch("src.scheduler.save_session_state"),
+            patch("src.scheduler.close_session"),
+            patch("src.scheduler.free_page_memory"),
+            patch("src.scheduler.memory_report"),
+            patch("src.scheduler.available_mb", return_value=2048),
+            patch("src.scheduler.write_state"),
+            patch("src.scheduler.random.uniform", return_value=1.0),
+            patch("src.scheduler.time.sleep"),
+        ):
+            ok, fail, failed, skipped, halted = _send_phase(
+                None,
+                {"browser_reuse": False},
+                {"name": "main"},
+                state,
+                ["A", "B", "C"],
+                False,
+            )
+        self.assertTrue(halted)
+        self.assertEqual((ok, fail), (1, 2))
+        self.assertEqual(skipped, ["B", "C"])
+        self.assertEqual(failed, [])
+
+    def test_merge_rc_keeps_retryable_over_login(self):
+        """退出码合并按「谁更该让 cron 行动」, 不按先后。"""
+        self.assertEqual(_merge_rc(0, 2), 2)
+        self.assertEqual(_merge_rc(2, 0), 2)
+        self.assertEqual(_merge_rc(2, 3), 3, "掉线不该盖掉可冷启动重跑的失败")
+        self.assertEqual(_merge_rc(3, 2), 3)
+        self.assertEqual(_merge_rc(2, 1), 1)
+        self.assertEqual(_merge_rc(1, 2), 1)
+        self.assertEqual(_merge_rc(2, 5), 5, "未知退出码一律优先, 不降级成已知")
+
+    def test_run_logged_out_account_does_not_skip_later_accounts(self):
+        cfg = {
+            "send_window": {"start": "23:30", "end": "00:30"},
+            "accounts": [
+                {"name": "first", "account": "a", "password": "b"},
+                {"name": "second", "account": "c", "password": "d"},
+            ],
+        }
+        seen = []
+
+        def fake_open(p2, cfg_, account, browser=None):
+            seen.append(account["name"])
+            if account["name"] == "first":
+                raise LoginRequiredError("账号 first 未登录且无法自动登录")
+            return MagicMock(), MagicMock(), MagicMock()
+
+        with (
+            patch("src.scheduler.sync_playwright") as mp,
+            patch("sys.argv", ["spark.py", "--force", "--no-jitter"]),
+            patch("src.scheduler.load_config", return_value=cfg),
+            patch(
+                "src.scheduler.load_state",
+                return_value={"date": "2026-08-13", "sent": []},
+            ),
+            patch("src.scheduler.write_state"),
+            patch("src.scheduler.open_session", side_effect=fake_open),
+            patch("src.scheduler.wait_chat_list", return_value=True),
+            patch("src.scheduler.discover_pending_friends", return_value=[]),
+            patch("src.scheduler._coverage_gate", return_value=0),
+            patch("src.scheduler.streak_history.save_daily_record"),
+            patch(
+                "src.scheduler.streak_history.trigger_if_gap_detected",
+                return_value=False,
+            ),
+            patch("src.scheduler.dump_page", return_value=""),
+            patch("src.scheduler.close_session"),
+            patch("src.scheduler.memory_report"),
+            patch("src.scheduler._acquire_pid_lock", return_value=True),
+            patch("src.scheduler._release_pid_lock"),
+            patch("src.scheduler._heartbeat"),
+        ):
+            mp.return_value.__enter__.return_value = MagicMock()
+            with self.assertRaises(SystemExit) as cm:
+                run()
+        self.assertEqual(cm.exception.code, 2, "未登录仍需可见地非 0 退出(cron 不重试)")
+        self.assertIn("second", seen, "第一个账号掉线后第二个必须照跑")
+
+
+class TestEmptyPendingNightRecord(unittest.TestCase):
+    """#95: 「今日无待续」这一晚也必须在 streak_history 里留下痕迹。
+
+    不写这行历史的后果: ①昨日漏发要到第二晚才比得到(空晚在历史里根本不存在);
+    ②选择器/火花图标改版导致「全员看起来没火花」与「真的都没火花」在历史里
+    长得一模一样 —— 无人值守一个月最难发现的就是这种静默故障。
+    """
+
+    def _invoke(self, msave, mgap):
+        cfg = {"send_window": {"start": "23:30", "end": "00:30"}}
+        account = {"name": "main", "account": "a", "password": "b"}
+        with (
+            patch("src.scheduler.sync_playwright"),
+            patch(
+                "src.scheduler.load_state",
+                return_value={"date": "2026-10-07", "sent": []},
+            ),
+            patch("src.scheduler.write_state"),
+            patch("src.scheduler._discover_with_hang_retry", return_value=([], 0)),
+            patch("src.scheduler._coverage_gate", return_value=0),
+            patch("src.scheduler.streak_history.save_daily_record", side_effect=msave),
+            patch(
+                "src.scheduler.streak_history.trigger_if_gap_detected", side_effect=mgap
+            ),
+        ):
+            return process_account(
+                None,
+                account,
+                cfg,
+                datetime(2026, 10, 7, 0, 5),
+                "23:30",
+                "00:30",
+                True,
+                False,
+                False,
+            )
+
+    def test_empty_pending_writes_history_row_and_checks_gap(self):
+        calls = []
+        rc = self._invoke(
+            lambda **kw: calls.append(("save", kw)),
+            lambda **kw: calls.append(("gap", kw)) or False,
+        )
+        self.assertEqual(rc, 0)
+        kinds = [c[0] for c in calls]
+        self.assertEqual(kinds, ["save", "gap"], "空晚必须先落历史再跑漏发比对")
+        save_kw = calls[0][1]
+        self.assertEqual(save_kw["account"], "main")
+        self.assertEqual(save_kw["discovered"], [])
+        self.assertEqual(save_kw["failed"], [])
+        self.assertEqual(save_kw["sent"], [])
+        self.assertEqual(calls[1][1]["account"], "main")
+
+    def test_gap_check_gets_self_heal_hook_not_broken_signature(self):
+        """trigger_if_gap_detected 的自愈回调必须能真被调用(签名对齐)。"""
+        seen = []
+        rc = self._invoke(
+            lambda **kw: None,
+            lambda account=None, self_heal_fn=None, **kw: (
+                seen.append(self_heal_fn) or False
+            ),
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(seen), 1)
+        self.assertTrue(callable(seen[0]), "漏发自愈回调必须以可调用对象传入")
 
 
 class TestCoverageCheckHook(unittest.TestCase):

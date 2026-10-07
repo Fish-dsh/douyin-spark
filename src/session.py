@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import sys
 from urllib.parse import urlparse
 
 from playwright.sync_api import Browser, BrowserContext, Page
@@ -207,10 +206,20 @@ def close_session(browser: Browser | None, context: BrowserContext | None) -> No
         log(f"[session] browser 关闭失败: {exc}")
 
 
+class LoginRequiredError(RuntimeError):
+    """账号登录态失效且无法自动登录 —— 需要人工登录, 当晚重试也无益。
+
+    以前这里直接 `sys.exit(2)`: 多账号串行时第一个账号掉线会让**整个进程消失**,
+    后面本来健康的账号当量根本没跑。SystemExit 是 BaseException, 绕过调度层所有
+    `except Exception`(2026-10-05 那条「单账号失败不再掐断整轮」的修复对它无效),
+    所以必须换成普通异常, 让账号级隔离真的能隔离。
+    """
+
+
 def _ensure_login(
     browser: Browser, page: Page, cfg: dict, account: dict | None = None
 ) -> None:
-    """未登录时按账号 dict 配置尝试自动登录; 无法登录则打印指引并 sys.exit(2)。
+    """未登录时按账号 dict 配置尝试自动登录; 无法登录则抛 LoginRequiredError。
 
     严格同账号: account dict 缺凭据 = 不登录(不跨账号回退 .env, 避免
     「.env 凭据登入另一账号的 storage 文件」事故, 2026-09-24 修复)。
@@ -240,11 +249,10 @@ def _ensure_login(
     log(
         f"【未登录】账号 {acc_name} 请运行 .venv/bin/python login.py --manual 用浏览器人工登录，或检查 config.json 账号配置"
     )
-    try:
-        browser.close()
-    except Exception:
-        pass
-    sys.exit(2)
+    # 会话生命周期归 open_session 的 except 分支统一收(它会关 context, 以及
+    # 本进程新建的 browser); 这里不能再自己关 browser —— 复用模式下那是多个账号
+    # 共享的实例, 关掉就等于把下一个好友踩在一具尸体上。
+    raise LoginRequiredError(f"账号 {acc_name} 未登录且无法自动登录")
 
 
 def save_session_state(context: BrowserContext, account: dict, tag: str = "") -> None:

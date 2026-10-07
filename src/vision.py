@@ -74,7 +74,7 @@ _PI_AUTH_FILE = Path.home() / ".pi" / "agent" / "auth.json"
 _PROMPT = (
     "这是抖音网页版聊天页截图, 左侧是会话列表。图中敏感文字与头像已被黑色遮罩盖住, "
     "只有火花/连击图标保持原样。请只输出左侧会话列表中**每一行**的位置, 不要任何解释。\n"
-    "输出严格 JSON 数组, 每个元素形如 {\"x\": <整数>, \"y\": <整数>}, "
+    '输出严格 JSON 数组, 每个元素形如 {"x": <整数>, "y": <整数>}, '
     "x/y 为该会话行在图片内的像素坐标(原点在左上角), 建议取行内火花图标或行中部的点。\n"
     "按从上到下顺序输出所有能看到的会话行; 若无法判断则输出 []。"
 )
@@ -405,8 +405,10 @@ def locate_rows(page) -> list[dict]:
             log("[vision] 视觉兜底未启用, 跳过")
             return []
         if not _provider_chain():
-            log("[vision] 未配置视觉模型 key(AGNES_API_KEY/ZHIPU_API_KEY 或 "
-                "~/.pi/agent/auth.json), 跳过")
+            log(
+                "[vision] 未配置视觉模型 key(AGNES_API_KEY/ZHIPU_API_KEY 或 "
+                "~/.pi/agent/auth.json), 跳过"
+            )
             return []
         shot = _redacted_screenshot(page)
         if not shot:

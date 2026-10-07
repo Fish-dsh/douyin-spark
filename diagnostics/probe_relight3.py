@@ -53,12 +53,14 @@ def main():
             mounted = False
             while time.time() - t0 < 240:
                 st = page.evaluate(JS_STATE)
-                log(f"[probe3] +{time.time()-t0:5.0f}s {json.dumps(st)}")
+                log(f"[probe3] +{time.time() - t0:5.0f}s {json.dumps(st)}")
                 if st["ed"]:
                     mounted = True
                     break
                 time.sleep(10)
-            log(f"[probe3] 结论: 点击后{'挂载了(慢加载)' if mounted else '4分钟内始终无输入框'}")
+            log(
+                f"[probe3] 结论: 点击后{'挂载了(慢加载)' if mounted else '4分钟内始终无输入框'}"
+            )
             with open("/tmp/probe_relight3.png", "wb") as f:
                 f.write(page.screenshot(full_page=False))
         finally:

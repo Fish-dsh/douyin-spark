@@ -37,12 +37,14 @@ from .sender import (
     click_friend,
     confirm_send,
     cv_send_fallback,
+    read_tail,
     send_message,
     send_sticker,
     synthetic_click_row,
     verify_chat_opened_ready,
 )
 from .session import (
+    LoginRequiredError,
     available_mb,
     close_session,
     free_page_memory,
@@ -372,9 +374,13 @@ def process_friend(page, account: dict, name: str, dry_run: bool) -> tuple[str, 
 
     log(f"[发送] 文案: {SEND_STICKER}")
     log(f"[debug] 调用 send_message, text={SEND_STICKER}")
+    # 基线取在**文字发送之前**而非身份闸门之后: 表情层可能已静默发出去一条(只是自身
+    # 没证实), 若用更早的基线, 那条表情气泡会被文字确认当成「我这条的新增证据」→ 假成功。
+    base = read_tail(page)
+    log(f"[确认] 文字层基线: 气泡数={base[0]}, 尾部={base[1][:24]!r}")
     sent, method = send_message(page, SEND_STICKER)
     log(f"[发送] 生效策略: {method}, sent={sent}")
-    okc, detail = confirm_send(page, SEND_STICKER)
+    okc, detail = confirm_send(page, SEND_STICKER, baseline=base)
     log(f"[确认] {detail}")
     log(f"[debug] confirm_send 返回 okc={okc}, detail={detail}")
     if sent and okc:
@@ -426,7 +432,8 @@ def _discover_with_hang_retry(
     (2026-09-30 事故: 渲染挂死被误判为选择器失效, 白烧 35 分钟 API(旧 AI 链))。
 
     返回 (pending, 退出码): 退出码 0 = 发现成功(pending 可为空);
-    1 = 渲染挂死重开仍空白/一般异常; 3 = 自愈后重试仍失败(需冷启动重跑)。
+    1 = 渲染挂死重开仍空白/一般异常; 2 = 未登录且无法自动登录(重试无益, 但不影响
+    其他账号); 3 = 自愈后重试仍失败(需冷启动重跑)。
     KeyboardInterrupt 不在此捕获, 交由调用方统一处理(与原行为一致)。
     """
     _HANG_RETRIES = 2
@@ -477,6 +484,12 @@ def _discover_with_hang_retry(
             close_session(browser, context)
             log(f"[timing] 发现阶段耗时 {_fmt_duration(time.monotonic() - _t0)}")
             return [], 3
+        except LoginRequiredError as exc:
+            # 登录态失效: 重试/自愈都救不回(需要人工登录), 但**绝不能带走其他账号**。
+            close_session(browser, context)
+            log(f"[登录] 本账号登录态失效, 跳过本账号: {exc}")
+            log(f"[timing] 发现阶段耗时 {_fmt_duration(time.monotonic() - _t0)}")
+            return [], 2
         except Exception as exc:
             log(f"发现阶段异常: {exc}")
             if page is not None:
@@ -574,16 +587,18 @@ def _verify_send_phase(p2, cfg, account, state: dict, pending: list[str]) -> int
 def _send_phase(p2, cfg, account, state: dict, pending: list[str], dry_run: bool):
     """发送阶段: 逐好友发送, 含瞬时故障重试/本地恢复/渲染挂死处理。
 
-    返回 (ok_count, fail_count, failed_names, skipped_names)。
+    返回 (ok_count, fail_count, failed_names, skipped_names, login_halted)。
 
     `skipped_names`: 本地策略判定"不值得再试"的失败好友(未知错误 / 登录类) ——
     不进入补扫。抄自同类无人值守项目的 continue_on_failure: 一个救不回的好友
     不该继续吃掉后面好友的时间。
+    `login_halted`: True = 会话登录态失效导致整段中断, 本账号今晚不可能再成功。
     """
     shared_browser = None
     reuse = cfg.get("browser_reuse", DEFAULT_BROWSER_REUSE)
     recycle_mb = cfg.get("browser_recycle_mem_mb", DEFAULT_BROWSER_RECYCLE_MB)
     ok_count = fail_count = 0
+    halted = False
     failed_names: list[str] = []
     skipped_names: list[str] = []
     _t0 = time.monotonic()
@@ -621,6 +636,10 @@ def _send_phase(p2, cfg, account, state: dict, pending: list[str], dry_run: bool
                     continue
             except KeyboardInterrupt:
                 raise
+            except LoginRequiredError as exc:
+                log(f"【{fname}】登录态失效且无法自动登录, 终止本账号剩余好友: {exc}")
+                status, sent = "logged_out", False
+                break
             except Exception as exc:
                 log(f"【{fname}】处理异常: {exc}")
                 reason = str(exc)
@@ -683,6 +702,7 @@ def _send_phase(p2, cfg, account, state: dict, pending: list[str], dry_run: bool
 
         if status == "logged_out":
             log("[中断] 登录态失效, 停止处理剩余好友")
+            halted = True
             break
         if sent:
             if fname not in state["sent"]:
@@ -706,12 +726,21 @@ def _send_phase(p2, cfg, account, state: dict, pending: list[str], dry_run: bool
                 skipped_names.append(fname)
                 log(f"【{fname}】处理失败(本地策略: 跳过, 不再补扫, 继续下一个好友)")
 
+    if halted:
+        # 登录态失效时**当前这位**连同其后的好友一个都没发, 却既不 +fail 也不留名:
+        # 收尾行会印「发送 3 / 失败 0」, health_check 判该账号已收尾且零失败 →
+        # 整晚静默漏发没人知道(无人值守验收标准下这是最坏的一种谎)。
+        for fname in pending[idx:]:
+            fail_count += 1
+            skipped_names.append(fname)
+            log(f"【{fname}】处理失败(登录态失效, 本轮未处理)")
+
     if reuse and shared_browser is not None:
         close_session(shared_browser, None)
         memory_report("session-closed")
 
     log(f"[timing] 发送阶段耗时 {_fmt_duration(time.monotonic() - _t0)}")
-    return ok_count, fail_count, failed_names, skipped_names
+    return ok_count, fail_count, failed_names, skipped_names, halted
 
 
 def _retry_phase(p2, cfg, account, state: dict, failed_names: list[str]):
@@ -796,6 +825,17 @@ def process_account(
             if rc != 0:
                 return rc
             log(f"今日({today})没有需要续火花的好友, 账号 {name} 结束")
+            # 「今日无待续」也必须落一行历史。过去这条路径直接 return, 于是:
+            # ①昨日漏发要到第二晚才被比对到(空晚在 streak_history 里根本不存在);
+            # ②选择器/火花图标改版导致「全员看起来没火花」与「真的都没火花」在历史
+            #   里长得一模一样 —— 无人值守一个月, 这正是最难发现的那种静默故障。
+            streak_history.save_daily_record(
+                account=name, discovered=[], sent=state.get("sent", []), failed=[]
+            )
+            streak_history.trigger_if_gap_detected(
+                account=name,
+                self_heal_fn=lambda et, em, extra="": self_heal(et, em, extra),
+            )
             return 0
 
         if not force and not in_window(now, start, end):
@@ -816,7 +856,7 @@ def process_account(
             return _verify_send_phase(p2, cfg, account, state, pending)
 
         # ---- 阶段2: 发送会话 ----
-        ok_count, fail_count, failed_names, skipped_names = _send_phase(
+        ok_count, fail_count, failed_names, skipped_names, login_halted = _send_phase(
             p2, cfg, account, state, pending, dry_run
         )
 
@@ -848,7 +888,25 @@ def process_account(
             account=name,
             self_heal_fn=lambda et, em, extra="": self_heal(et, em, extra),
         )
-    return 0
+    # 登录态失效而中断: 本账号今晚不可能再成功, 给 rc=2(未登录, cron 不重试),
+    # 但这是**账号级**返回值 —— run() 会记录它并继续跑后面的账号。
+    return 2 if login_halted else 0
+
+
+def _merge_rc(cur: int, new: int) -> int:
+    """账号级退出码合并: 取「最该让 cron 据此行动」的那个, 而不是最后一个。
+
+    3(自愈后仍需冷启动重跑) > 1(一般异常, 可重试一次) > 2(未登录, 重试无益)。
+    若按「最后一个赢」, 前面的账号可重试失败会被后面一个掉线的账号盖成 rc=2,
+    于是 run_cron 放弃重试, 那位好友今晚就是真漏发。未知退出码一律优先(宁可
+    多报, 也不把没见过的故障降级成 0)。
+    """
+    if not new:
+        return cur
+    if not cur:
+        return new
+    rank = {3: 3, 1: 2, 2: 1}
+    return new if rank.get(new, 9) >= rank.get(cur, 9) else cur
 
 
 def run() -> None:
@@ -940,7 +998,7 @@ def run() -> None:
                         f"[账号 {account.get('name', idx)}] 返回码 {rc}, "
                         "记录并继续处理后续账号"
                     )
-                    worst_rc = rc
+                    worst_rc = _merge_rc(worst_rc, rc)
             else:
                 log(
                     f"【账号 {account.get('name', idx)} 未配置 account/password 且无登录态, 跳过】"

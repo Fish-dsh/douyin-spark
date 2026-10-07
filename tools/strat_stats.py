@@ -8,8 +8,14 @@ runtime/spark.log 里**已经存在**的行, 不要求热路径埋任何计数�
     [定位] 策略『X』命中并点击了...          → 定位层命中
     [定位] 第N轮 策略『X』未命中: ...        → 定位层未命中
     [发送] 生效策略: 表情已发送...            → 发送层: 表情 赢
+    [发送] 生效策略: 表情已发送(降级 ...      → 发送层: 表情赢但**无新增证据**(见下)
+    [发送] 生效策略: 表情面板已关闭但无任何新增…判未发送 → 表情点了个空(旧代码会算成功)
     [发送] 生效策略: 表情失败...              → 发送层: 表情 输
     [发送] 生效策略: 策略A 生效... / 策略B... → 发送层: 文字A/文字B 赢
+    [确认] 确认成功: 新增气泡 3->4 ...         → 文字层: 有「这条消息是新出现的」硬证据
+    [确认] 确认成功(降级 ...                   → 文字层: 证据读不到, 按旧口径放行
+    [确认] 未能确认发送 (...)                  → 文字层: 判失败(会走视觉兜底)
+    [确认] 文字层基线: 气泡数=None              → 基线都没读到, 这一晚的确认全是降级
     [核对] 身份核对: 目标『X』在当前会话面板确认 → 闸门真读到了面板
     [核对] 身份核对: 面板未渲染...             → 闸门读不到(放行, 等于这一秒没闸门)
     [核对] 身份核对冲突: ...                   → 闸门拦下了发送
@@ -19,6 +25,8 @@ runtime/spark.log 里**已经存在**的行, 不要求热路径埋任何计数�
 首层赢下 95% 的仗 = 后面几层是纯保险, 改动它们要格外谨慎。
 闸门单独成一段: 它只需要回答「昨天那 N 次核对里, 有几次是真判出来的」——
 盲放行非零就说明 root 判据对当前布局还有漏配, 冲突拦截非零就得逐个去手机端复核。
+确认单独成一段(2026-10-07 同型教训): 「成功」里有多少是证据判出来的、多少是读不到
+证据放行的, 必须分开看。降级比例持续 100% = 这一层等于没验证, 与闸门恒盲同罪。
 
 用法:
     .venv/bin/python tools/strat_stats.py                    # 默认 runtime/spark.log
@@ -45,6 +53,7 @@ _CV = re.compile(r"\[cv_fallback\] used=(\d+) found=(\d+) clicked=(\d+) verified
 _CV_DETAIL = re.compile(r"\[cv_fallback\] .*?detail=([A-Za-z_][A-Za-z0-9_]*)")
 _GATE = re.compile(r"\[核对\] (.*)")
 _FAIL = re.compile(r"\[失败\] (.*)")
+_CONFIRM = re.compile(r"\[确认\] (.*)")
 
 
 # 闸门只回答一个问题: 这次核对是**真判出来的**, 还是读不到而放行。
@@ -84,8 +93,16 @@ def _classify_fail(detail: str) -> str | None:
 
 
 def _classify_send(detail: str) -> str | None:
+    # 「表情已发送」有两种成色: 带尾部新增证据的硬确认, 和读不到证据只凭面板关闭的
+    # 降级确认(2026-10-07 审计: 旧代码把后者当成前者, 于是「表情层成功」从不被验证过)。
+    # 降级比例必须单独看得见, 否则这一层的失证会一直伪装成 100% 赢率。
+    if detail.startswith("表情已发送(降级"):
+        return "表情(降级)"
     if detail.startswith("表情已发送"):
         return "表情"
+    if detail.startswith("表情面板已关闭但"):
+        # 面板关了但列表一条没多: 表情点了个空 —— 以前这条路会返回「成功」并写 state
+        return "表情判空"
     if detail.startswith("表情失败"):
         return "表情!"
     if detail.startswith("策略A 生效"):
@@ -94,6 +111,22 @@ def _classify_send(detail: str) -> str | None:
         return "文字B"
     if detail.startswith(("策略A/B均失败", "未定位到输入框")):
         return "文字全败"
+    return None
+
+
+# [确认] 只回答一个问题: 这次「发送成功」是**证据判出来的**, 还是读不到证据放行的。
+# 与身份闸门同一类失效形态(判据恒默认 = 恒「成功」), 所以同样单独成段。
+def _classify_confirm(detail: str) -> str | None:
+    if detail.startswith("确认成功: "):
+        return "硬证据确认"
+    if detail.startswith("确认成功(降级"):
+        return "降级确认(证据不可读)"
+    if detail.startswith("未能确认发送"):
+        return "未能确认"
+    if detail.startswith("确认发送时出错"):
+        return "确认异常"
+    if detail.startswith("文字层基线"):
+        return "基线读不到" if "气泡数=None" in detail else "基线可读"
     return None
 
 
@@ -139,14 +172,11 @@ def parse(files: list[Path]) -> dict[str, dict[str, int]]:
                 m = _EFF.search(line)
                 if m:
                     cls = _classify_send(m.group(1).strip())
-                    if cls == "表情":
-                        counts[(day, "发送/表情✓")] += 1
-                        counts[(day, "发送/总会话数")] += 1
-                    elif cls == "表情!":
-                        counts[(day, "发送/表情✗")] += 1
-                    elif cls in ("文字A", "文字B"):
+                    if cls in ("表情", "表情(降级)", "文字A", "文字B"):
                         counts[(day, f"发送/{cls}✓")] += 1
                         counts[(day, "发送/总会话数")] += 1
+                    elif cls in ("表情!", "表情判空"):
+                        counts[(day, f"发送/{cls}✗")] += 1
                     elif cls == "文字全败":
                         counts[(day, "发送/文字兜底也失败✗")] += 1
                     continue
@@ -163,6 +193,12 @@ def parse(files: list[Path]) -> dict[str, dict[str, int]]:
                     name = _classify_fail(m.group(1))
                     if name:
                         counts[(day, f"失败/{name}")] += 1
+                    continue
+                m = _CONFIRM.search(line)
+                if m:
+                    name = _classify_confirm(m.group(1).strip())
+                    if name:
+                        counts[(day, f"确认/{name}")] += 1
     return counts
 
 
@@ -204,6 +240,8 @@ def main() -> int:
     )
     snd_layers = [
         "表情",
+        "表情(降级)",
+        "表情判空",
         "文字A",
         "文字B",
         "文字兜底也失败",
@@ -216,6 +254,31 @@ def main() -> int:
             print(line)
         for line in _render(counts, d, "发送", snd_layers, "✓", "✗"):
             print(line)
+        conf_keys = sorted(
+            {k.split("/", 1)[1] for (_, k) in counts if k.startswith("确认/")}
+        )
+        if conf_keys:
+            hard = counts.get((d, "确认/硬证据"), 0)
+            degraded = counts.get((d, "确认/降级确认(证据不可读)"), 0)
+            failed = counts.get((d, "确认/未能确认"), 0)
+            errored = counts.get((d, "确认/确认异常"), 0)
+            base_ok = counts.get((d, "确认/基线可读"), 0)
+            base_bad = counts.get((d, "确认/基线读不到"), 0)
+            sticker_degraded = counts.get((d, "发送/表情(降级)✓"), 0)
+            print(
+                f"  发送确认: 硬证据 {hard} / 降级 {degraded} / 未确认 {failed} / "
+                f"异常 {errored} (文字层)"
+            )
+            print(
+                f"    基线可读 {base_ok} / 读不到 {base_bad}; "
+                f"表情层无新增证据仍算成功 {sticker_degraded} 次"
+            )
+            if hard == 0 and degraded:
+                print("    → ⚠ 当晚**没有一次**发送是被证据确认的(等于发送层无验证)")
+            if base_bad and base_bad == base_ok + base_bad:
+                print(
+                    "    → ⚠ 消息列表尾部一直读不到(类名失效或面板未挂载), 确认全在降级跑"
+                )
         used = counts.get((d, "cv/used"), 0)
         if used:
             found = counts.get((d, "cv/found"), 0)

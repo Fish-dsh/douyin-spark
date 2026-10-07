@@ -62,9 +62,7 @@ class TestClassify(unittest.TestCase):
         )
 
     def test_login(self):
-        self.assertEqual(
-            recovery.classify("process_friend", "未登录"), recovery.LOGIN
-        )
+        self.assertEqual(recovery.classify("process_friend", "未登录"), recovery.LOGIN)
 
     def test_streak_gap_is_unknown(self):
         # 漏发无法在本地恢复 → 未知类 → 告警, 不臆测重试

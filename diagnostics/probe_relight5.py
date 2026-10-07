@@ -58,7 +58,9 @@ def main():
                     mounted_at = time.time() - t0
                     break
                 time.sleep(2)
-            log(f"[probe5] 结论: {'挂载 +' + format(mounted_at, '.0f') + 's' if mounted_at else '90s 未挂载'}")
+            log(
+                f"[probe5] 结论: {'挂载 +' + format(mounted_at, '.0f') + 's' if mounted_at else '90s 未挂载'}"
+            )
             with open("/tmp/probe_relight5.png", "wb") as f:
                 f.write(page.screenshot(full_page=False))
         finally:
