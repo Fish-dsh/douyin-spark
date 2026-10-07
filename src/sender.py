@@ -319,21 +319,31 @@ def click_friend(page: Page, name: str, rounds: int = 4, round_wait_ms: int = 25
 # 2026-10-06 评审: 不用屏幕坐标(x>=380 这类, 列表宽度一变即失效), 改用
 # DOM 包含关系——「当前会话面板」定义为消息输入框向上找到的第一个宽祖先,
 # 目标昵称只需出现在该祖先内。祖先取宽不取窄, 判读偏差只会倒向放行而非误拦。
+# 2026-10-07 板端实测把这条判据收紧: 「第一个够宽的祖先」实测停在输入行容器上
+# (componentsRightPanel 之外, 0.41 视口宽 × 0.07 高, 叶子文本 0 字), 于是 panel_len
+# 恒为 0 → 昨晚 17/17 次核对全部「面板未渲染或读不到文本, 无法判定, 放行」= 这道闸从
+# 上线起就是瞎的。实测祖先链: 输入行(0.41w/0.07h, leaf0) → notHeaderArea(0.62w/0.9h,
+# leaf102, 不含标题栏昵称) → RightPanelwrapper(0.62w/1.0h, leaf106, **昵称命中 1**) →
+# 整页(1.0w, leaf281, 命中 2 = 把会话列表里所有昵称都算进来, 假确认)。故改为在
+# 「够宽但不整页」的祖先里取**最高**的那个: 既不会窄到只剩输入框, 也不会宽到吞掉列表。
 _JS_CHAT_IDENTITY = """(name) => {
     const out = {box: false, hits: 0, panel_len: 0, top_texts: []};
     try {
-        const ed = document.querySelector('[contenteditable="true"]');
+        const visible = (e) => {
+            const r = e.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+        };
+        const ed = Array.from(document.querySelectorAll('[contenteditable="true"]'))
+            .find(visible);
         if (!ed) return out;
-        const er = ed.getBoundingClientRect();
-        out.box = er.width > 0 && er.height > 0;
-        if (!out.box) return out;
-        let root = null;
-        let p = ed;
-        for (let i = 0; i < 10; i++) {
+        out.box = true;
+        let root = null, rootH = 0, p = ed;
+        for (let i = 0; i < 12; i++) {
             p = p.parentElement;
             if (!p) break;
             const r = p.getBoundingClientRect();
-            if (r.width >= window.innerWidth * 0.4) { root = p; break; }
+            const wr = r.width / window.innerWidth;
+            if (wr >= 0.4 && wr <= 0.9 && r.height > rootH) { root = p; rootH = r.height; }
         }
         if (!root) return out;
         let scanned = 0;
@@ -392,21 +402,23 @@ def verify_chat_opened(page: Page, name: str) -> tuple:
 def verify_chat_opened_ready(
     page: Page, name: str, retries: int = 2, wait_ms: int = 4000
 ) -> tuple:
-    """发送主链路的身份核对: 骨架期先等待复检, 尽量拿到可判定的结论。
+    """发送主链路的身份核对: 结论不稳定就先复检, 尽量拿到可判定的结论。
 
-    终态语义与 verify_chat_opened 完全一致(只有 conflict 拦截), 所以不会新增中止
-    分支; 面板一开头就读得到时**一次都不等**, 所以对正常好友零额外耗时。
+    复检条件是「不是 confirmed」而不是「读不到」: 现在 root 修好了, conflict 是**真会
+    拦下发送**的判决, 所以它必须是连续两读都成立 —— 半渲染的面板(消息区已有文本、标题栏
+    昵称还没挂上)不该变成漏发。confirmed 首读即放行, 正常好友零额外耗时。
+    终态语义与 verify_chat_opened 一致(只有 conflict 拦截), 不新增中止分支。
     """
     state, detail = _identity_state(page, name)
     waited = 0
-    while state == "unreadable" and waited < retries:
+    while state != "confirmed" and waited < retries:
         waited += 1
         page.wait_for_timeout(wait_ms)
         state, detail = _identity_state(page, name)
     if state == "confirmed":
         return True, detail
     if state == "conflict":
-        return False, f"{detail}, 拦截发送"
+        return False, f"{detail}, 复检后仍判冲突, 拦截发送"
     extra = f"(已复检 {waited} 次仍未渲染)" if waited else ""
     return True, f"{detail}, 无法判定, 放行{extra}"
 

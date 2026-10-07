@@ -391,10 +391,20 @@ class TestVerifyChatOpenedReady(unittest.TestCase):
 
     def test_skeleton_then_conflict_blocks(self):
         """骨架→渲染完成时读到的是别人的会话: 拦截(这条以前会被盲发)。"""
-        self.page.evaluate.side_effect = [self.SKELETON, self.CONFLICT]
+        self.page.evaluate.side_effect = [self.SKELETON, self.CONFLICT, self.CONFLICT]
         ok, detail = verify_chat_opened_ready(self.page, "好友J")
         self.assertFalse(ok)
         self.assertIn("冲突", detail)
+
+    def test_single_conflict_read_is_rechecked_not_blocking(self):
+        """首读判冲突可能是半渲染(消息区有文本、标题栏昵称还没挂上)。
+        root 修好后 conflict 会真的拦下发送, 所以必须连续两读成立才拦 —— 否则
+        一次时序抖动就把「本来能发」变成漏发。"""
+        self.page.evaluate.side_effect = [self.CONFLICT, self.CONFIRMED]
+        ok, detail = verify_chat_opened_ready(self.page, "好友J")
+        self.assertTrue(ok)
+        self.assertIn("确认", detail)
+        self.assertEqual(self.page.evaluate.call_count, 2)
 
     def test_always_skeleton_still_passes(self):
         """复检用尽仍读不到 → 维持原放行语义(不新增中止分支)。"""
