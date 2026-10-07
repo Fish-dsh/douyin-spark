@@ -19,10 +19,10 @@ from pathlib import Path
 _PROJECT_DIR = Path(__file__).resolve().parent
 
 
-def _under_test() -> bool:
-    """当前进程是否是测试入口(供单测把日志从生产 spark.log 挪走)。
+def _offline_entry() -> bool:
+    """当前进程是否是**非生产入口**(单测或 diagnostics 探针), 用于把监控面挪走。
 
-    单测会跑 process_account / discovery 等真实代码路径, 一旦写进
+    两者都会跑 process_account / discovery 等真实代码路径, 一旦写进
     `runtime/spark.log`, 就往**生产监控面**注入了 `==== 账号 X 完成: …` 这类
     伪造收尾行 —— 2026-10-04 板子上单测一口气写了 42 条伪造完成行,
     足以让 health_check 对真实的漏发判 OK(告警被测试数据顶掉)。
@@ -35,6 +35,8 @@ def _under_test() -> bool:
     path = Path(main_file)
     if path.name.startswith("test_"):
         return True
+    if path.parent.name == "diagnostics":
+        return True
     return path.name == "__main__.py" and path.parent.name in {
         "unittest",
         "pytest",
@@ -44,7 +46,9 @@ def _under_test() -> bool:
 
 LOG_FILE = Path(
     os.environ.get("SPARK_LOG_FILE")
-    or _PROJECT_DIR / "runtime" / ("spark.test.log" if _under_test() else "spark.log")
+    or _PROJECT_DIR
+    / "runtime"
+    / ("spark.test.log" if _offline_entry() else "spark.log")
 )
 
 _log_fh = None

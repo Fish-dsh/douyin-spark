@@ -13,7 +13,7 @@ from pathlib import Path
 
 from playwright.sync_api import sync_playwright
 
-from logutil import _under_test, log
+from logutil import _offline_entry, log
 
 from . import recovery, streak_history
 from .config import (
@@ -65,11 +65,11 @@ _PID_FILE = None  # type: ignore[assignment]
 # 「活着但卡死」(如 Playwright 调用挂起而 timeout 未触发)会被豁免分支静音整晚。
 # 主流程在每个业务事件上敲 heartbeat.json; 豁免改看「心跳是否新鲜」——
 # 进程活着 + 心跳新鲜 = 真在推进, 才不判定。写失败绝不阻断主流程。
-# 测试入口分流(2026-10-07): pytest 有 conftest 的 _redirect_heartbeat 夹具兜底,
+# 非生产入口分流(2026-10-07): pytest 有 conftest 的 _redirect_heartbeat 夹具兜底,
 # 但板端 venv 无 pytest, 只能 `python -m unittest tests.test_x` 逐模块跑, 夹具不加载
 # → 心跳直写生产 heartbeat.json(实测把它覆盖成 verify_send_start/main)。同源判据再兜一层。
 def _heartbeat_filename() -> str:
-    return "heartbeat.test.json" if _under_test() else "heartbeat.json"
+    return "heartbeat.test.json" if _offline_entry() else "heartbeat.json"
 
 
 _HEARTBEAT_FILE = RUNTIME_DIR / _heartbeat_filename()
