@@ -67,7 +67,8 @@ cron 建议（板子，晚于 00:00 主任务）：
 
 ## 维护
 
-- **查看日志**：`tail -f runtime/spark.log` 实时观察；每轮结束会打印「成功 / 失败」统计（跳过项不再单独计数，见日志中「已发送/已续/非待续」的逐条跳过行）。日志文件通过 logrotate 按天轮转，不会撑爆磁盘。
+- **查看日志**：`tail -f runtime/spark.log` 实时观察；每轮结束会打印「成功 / 失败」统计（跳过项不再单独计数，见日志中「已发送/已续/非待续」的逐条跳过行）。日志由 logrotate 按天轮转（模板 `logrotate.conf`，`rotate 40` + gzip），不会撑爆磁盘：一晚实测 ~100KB 原文 / ~12KB gzip，40 份上限 ≈ 0.5~2MB。
+- **月度回看**：`python tools/strat_stats.py --all --days 30` 一次读尽 `runtime/spark.log*`（含 `.gz`）；只读默认入口时它只看当前那份，历史轮转不会被统计。
 - **手动强制发送**：`python spark.py --force` 忽略发送窗口与今日幂等限制，立即尝试给所有需续好友发送（用于补发或测试）。
 - **发送链路验证**：`python spark.py --verify-send` 窗口内对**全部待续好友**（含置顶强制续）逐一真实发送并确认（会写 `state.json` 防重发，通过要求日志有「发送成功」正向证据）。
 - **重新登录**：登录态彻底失效时，重跑 `python login.py --password`（用 `.env` 账号密码）。
