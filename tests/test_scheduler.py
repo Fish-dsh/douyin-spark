@@ -1398,6 +1398,16 @@ class TestHeartbeat(unittest.TestCase):
         ):
             _scheduler_mod._heartbeat("stage", "acc")  # 不抛异常即通过
 
+    def test_heartbeat_name_redirects_under_test_entry(self):
+        """板端无 pytest → `python -m unittest` 逐模块跑时 conftest 夹具不加载,
+        心跳必须靠 logutil._under_test 同源判据自行分流, 否则覆盖生产 heartbeat.json。"""
+        with patch.object(_scheduler_mod, "_under_test", return_value=True):
+            self.assertEqual(
+                _scheduler_mod._heartbeat_filename(), "heartbeat.test.json"
+            )
+        with patch.object(_scheduler_mod, "_under_test", return_value=False):
+            self.assertEqual(_scheduler_mod._heartbeat_filename(), "heartbeat.json")
+
     def test_process_friend_beats_on_start(self):
         with tempfile.TemporaryDirectory() as tmpd:
             hb = Path(tmpd) / "heartbeat.json"
