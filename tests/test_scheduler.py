@@ -1710,6 +1710,48 @@ class TestSendPhasePageReuse(unittest.TestCase):
         )
         self.assertEqual(open_session.call_count, 2)
 
+    def test_discarding_kept_page_closes_its_context(self):
+        """保留页被丢弃时必须先关闭它的 context(否则每丢弃一次漏一个 context)。"""
+        state = {"date": "2026-10-07", "sent": []}
+        page = MagicMock(name="page")
+        page.is_closed.return_value = False
+        ctx = MagicMock(name="ctx")
+        with (
+            patch.dict(
+                "os.environ",
+                {"SPARK_REUSE_PAGE": "1", "SPARK_PAGE_REUSE_MAX": "3"},
+            ),
+            patch(
+                "src.scheduler.open_session",
+                return_value=(MagicMock(), ctx, page),
+            ),
+            # 保留页不可用 → 丢弃它(必须先关掉它的 context)
+            patch("src.scheduler._page_usable", return_value=False),
+            patch(
+                "src.scheduler.process_friend", side_effect=[("ok", True), ("ok", True)]
+            ),
+            patch("src.scheduler.save_session_state"),
+            patch("src.scheduler.close_session") as close_session,
+            patch("src.scheduler.free_page_memory"),
+            patch("src.scheduler.memory_report"),
+            patch("src.scheduler.available_mb", return_value=2048),
+            patch("src.scheduler.write_state"),
+            patch("src.scheduler.random.uniform", return_value=0.0),
+            patch("src.scheduler.time.sleep"),
+        ):
+            _send_phase(
+                None,
+                {"browser_reuse": True},
+                {"name": "main"},
+                state,
+                ["A", "B"],
+                False,
+            )
+        closed_ctxs = [
+            c.args[1] for c in close_session.call_args_list if len(c.args) > 1
+        ]
+        self.assertIn(ctx, closed_ctxs)
+
     def test_upper_bound_friends_per_page(self):
         """上限 2 → 四个好友至少开两次会话(不会无限复用同一个页面)。"""
         open_session = self._call(
