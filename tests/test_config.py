@@ -14,6 +14,7 @@ from src.config import (
     CHAT_URL,
     CONFIG_FILE,
     ENV_FILE,
+    RUNTIME_DIR,
     SEND_STICKER,
     STATE_FILE,
     in_window,
@@ -81,6 +82,69 @@ class TestLoadConfig(unittest.TestCase):
         ):
             load_config()
         self.assertEqual(cm.exception.code, 1)
+
+
+class TestConfigProfiles(unittest.TestCase):
+    """perf_profile 与 extends(2026-11-01): 本机开发配置继承生产配置。"""
+
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmpdir.name)
+        self.config_path = self.root / "config.json"
+
+    def tearDown(self):
+        self.tmpdir.cleanup()
+
+    def _write(self, name: str, data: dict) -> Path:
+        path = self.root / name
+        path.write_text(json.dumps(data), encoding="utf-8")
+        return path
+
+    def test_perf_profile_defaults_to_low(self):
+        self.config_path.write_text(json.dumps({"send_window": {}}), encoding="utf-8")
+        with patch("src.config.CONFIG_FILE", self.config_path):
+            self.assertEqual(load_config()["perf_profile"], "low")
+
+    def test_perf_profile_passthrough(self):
+        self.config_path.write_text(
+            json.dumps({"send_window": {}, "perf_profile": "HIGH"}), encoding="utf-8"
+        )
+        with patch("src.config.CONFIG_FILE", self.config_path):
+            self.assertEqual(load_config()["perf_profile"], "high")
+
+    def test_unknown_perf_profile_falls_back_to_low(self):
+        self.config_path.write_text(
+            json.dumps({"send_window": {}, "perf_profile": "turbo"}), encoding="utf-8"
+        )
+        with patch("src.config.CONFIG_FILE", self.config_path):
+            self.assertEqual(load_config()["perf_profile"], "low")
+
+    def test_extends_merges_base_then_overrides(self):
+        self._write(
+            "config.json",
+            {
+                "send_window": {"start": "23:30", "end": "00:30"},
+                "headless": False,
+                "accounts": [{"name": "main"}],
+            },
+        )
+        dev_path = self._write(
+            "config.dev.json",
+            {"extends": "config.json", "perf_profile": "high", "headless": True},
+        )
+        with patch("src.config.CONFIG_FILE", dev_path):
+            cfg = load_config()
+        self.assertEqual(cfg["perf_profile"], "high")
+        self.assertTrue(cfg["headless"])
+        self.assertEqual(cfg["send_window"]["start"], "23:30")
+        self.assertEqual(cfg["accounts"][0]["name"], "main")
+
+    def test_extends_missing_base_exits(self):
+        dev_path = self._write("config.dev.json", {"extends": "nope.json"})
+        with patch("src.config.CONFIG_FILE", dev_path):
+            with self.assertRaises(SystemExit) as cm:
+                load_config()
+            self.assertEqual(cm.exception.code, 1)
 
 
 class TestLoadState(unittest.TestCase):
@@ -248,7 +312,9 @@ class TestConstants(unittest.TestCase):
         self.assertEqual(CONFIG_FILE, BASE_DIR / "config.json")
 
     def test_state_file_path(self):
-        self.assertEqual(STATE_FILE, BASE_DIR / "runtime" / "state.json")
+        # RUNTIME_DIR 可被 SPARK_RUNTIME_DIR 重定向(tests/conftest.py 就把它指到
+        # 临时目录), 故断言 STATE_FILE 跟随 RUNTIME_DIR 而不是写死 BASE_DIR/runtime。
+        self.assertEqual(STATE_FILE, RUNTIME_DIR / "state.json")
 
     def test_env_file_path(self):
         self.assertEqual(ENV_FILE, BASE_DIR / ".env")
@@ -258,6 +324,68 @@ class TestConstants(unittest.TestCase):
 
     def test_send_sticker(self):
         self.assertEqual(SEND_STICKER, "续火花")
+
+
+class TestPerfProfileNormalization(unittest.TestCase):
+    def _load(self, data):
+        import json
+        import tempfile
+        from unittest.mock import patch
+
+        from src.config import load_config
+
+        p = Path(tempfile.mkdtemp()) / "config.json"
+        p.write_text(json.dumps(data), encoding="utf-8")
+        with patch("src.config.CONFIG_FILE", p):
+            return load_config()
+
+    def _base(self, profile):
+        return {
+            "send_window": {"start": "23:30", "end": "00:30"},
+            "accounts": [],
+            "perf_profile": profile,
+        }
+
+    def test_strip_and_lower(self):
+        self.assertEqual(self._load(self._base(" High "))["perf_profile"], "high")
+
+    def test_unknown_falls_back_to_low(self):
+        self.assertEqual(self._load(self._base("turbo"))["perf_profile"], "low")
+
+
+class TestEnvPath(unittest.TestCase):
+    def test_relative_resolves_under_project_root(self):
+        from unittest.mock import patch
+
+        from src import config
+
+        default = config.BASE_DIR / "runtime"
+        with patch.dict("os.environ", {"SPARK_RUNTIME_DIR": "runtime-dev"}):
+            self.assertEqual(
+                config._env_path("SPARK_RUNTIME_DIR", default),
+                config.BASE_DIR / "runtime-dev",
+            )
+
+    def test_blank_uses_default(self):
+        from unittest.mock import patch
+
+        from src import config
+
+        default = config.BASE_DIR / "runtime"
+        with patch.dict("os.environ", {"SPARK_RUNTIME_DIR": "   "}):
+            self.assertEqual(config._env_path("SPARK_RUNTIME_DIR", default), default)
+
+    def test_absolute_passthrough(self):
+        from pathlib import Path as _Path
+        from unittest.mock import patch
+
+        from src import config
+
+        with patch.dict("os.environ", {"SPARK_RUNTIME_DIR": "/tmp/spark-x"}):
+            self.assertEqual(
+                config._env_path("SPARK_RUNTIME_DIR", config.BASE_DIR / "runtime"),
+                _Path("/tmp/spark-x"),
+            )
 
 
 if __name__ == "__main__":

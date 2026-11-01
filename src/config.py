@@ -3,6 +3,11 @@
 时间口径: 全项目按「机器本地时」判定(窗口/state 日期/健康检查/日志)。
 板子时区为 Asia/Shanghai(CST), cron 00:00 本地时命中窗口 23:30-00:30。
 历史版本曾误用 UTC(重构时引入), 2026-08-15 核对板子后按用户决定改回本地时。
+
+测试/生产分离(2026-11-01): SPARK_CONFIG / SPARK_RUNTIME_DIR 两个环境变量
+只改**指针**, 不设时 CONFIG_FILE/RUNTIME_DIR/STATE_FILE/LOG_FILE 与旧版逐字节相同
+(浏览器参数档位另有 low/high 两套, 见 session.build_launch_args);
+本机开发见 config.dev.json + run_dev.sh。
 """
 
 from __future__ import annotations
@@ -16,8 +21,23 @@ from pathlib import Path
 from logutil import log
 
 BASE_DIR = Path(__file__).resolve().parent.parent
-CONFIG_FILE = BASE_DIR / "config.json"
-RUNTIME_DIR = BASE_DIR / "runtime"
+
+
+def _env_path(name: str, default: Path) -> Path:
+    """读取路径类环境变量: 相对路径按项目根解析, 未设置时用默认值。
+
+    SPARK_CONFIG=config.dev.json   本机开发配置(extends 生产配置 + 桌面档参数)
+    SPARK_RUNTIME_DIR=runtime-dev  状态/日志/截图全落开发目录, 不污染 runtime/
+    """
+    raw = os.environ.get(name)
+    if not raw or not raw.strip():
+        return default
+    path = Path(raw.strip())
+    return path if path.is_absolute() else BASE_DIR / path
+
+
+CONFIG_FILE = _env_path("SPARK_CONFIG", BASE_DIR / "config.json")
+RUNTIME_DIR = _env_path("SPARK_RUNTIME_DIR", BASE_DIR / "runtime")
 STATE_FILE = RUNTIME_DIR / "state.json"
 ENV_FILE = BASE_DIR / ".env"
 CHAT_URL = "https://www.douyin.com/chat"
@@ -30,17 +50,38 @@ SEND_STICKER = "续火花"
 DEFAULT_BROWSER_REUSE = True
 DEFAULT_BROWSER_RECYCLE_MB = 300
 
+# 浏览器参数档位(2026-11-01): low = 板端 1.5G 内存档(单渲染进程/256MB JS 堆/
+# 禁 GPU), high = 本机桌面档(放开 GPU 与多渲染进程/2GB JS 堆)。默认 low,
+# 生产不写这个字段也仍是板端档位, 保证既有部署零变化。
+PERF_PROFILES = ("low", "high")
+DEFAULT_PERF_PROFILE = "low"
 
-def load_config() -> dict:
-    if not CONFIG_FILE.is_file():
-        log("错误: 未找到 config.json")
+
+def _read_config(path: Path) -> dict:
+    """读取单个 JSON 配置文件; 缺失/损坏时按旧口径 sys.exit(1)。"""
+    if not path.is_file():
+        log(f"错误: 未找到配置文件 {path}")
         log("请先 cp config.example.json config.json 并填写好友与窗口")
         sys.exit(1)
     try:
-        cfg = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8"))
     except Exception as exc:
-        log(f"错误: config.json 解析失败: {exc}")
+        log(f"错误: {path.name} 解析失败: {exc}")
         sys.exit(1)
+    if not isinstance(data, dict):
+        log(f"错误: {path.name} 顶层必须是 JSON 对象")
+        sys.exit(1)
+    return data
+
+
+def load_config() -> dict:
+    cfg = _read_config(CONFIG_FILE)
+    # extends: 只支持一层(开发配置 extends 生产配置), 避免变成配置继承框架。
+    base_name = cfg.pop("extends", None)
+    if isinstance(base_name, str) and base_name.strip():
+        merged = _read_config(CONFIG_FILE.parent / base_name.strip())
+        merged.update(cfg)
+        cfg = merged
     if not isinstance(cfg.get("send_window"), dict):
         log("警告: config.json 缺少 send_window 或格式不正确，使用默认 23:30-00:30")
         cfg["send_window"] = {"start": "23:30", "end": "00:30"}
@@ -50,6 +91,11 @@ def load_config() -> dict:
         cfg["browser_reuse"] = DEFAULT_BROWSER_REUSE
     if "browser_recycle_mem_mb" not in cfg:
         cfg["browser_recycle_mem_mb"] = DEFAULT_BROWSER_RECYCLE_MB
+    profile = str(cfg.get("perf_profile") or DEFAULT_PERF_PROFILE).strip().lower()
+    if profile not in PERF_PROFILES:
+        log(f"警告: perf_profile={profile!r} 不认识, 回落到 {DEFAULT_PERF_PROFILE}")
+        profile = DEFAULT_PERF_PROFILE
+    cfg["perf_profile"] = profile
     if "accounts" not in cfg:
         log("警告: config.json 缺少 accounts 字段，使用空列表")
         cfg["accounts"] = []

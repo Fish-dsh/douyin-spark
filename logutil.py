@@ -44,11 +44,22 @@ def _offline_entry() -> bool:
     }
 
 
+def _runtime_dir() -> Path:
+    """日志/状态所在目录: 默认项目内 runtime/, 可用 SPARK_RUNTIME_DIR 指向开发目录。
+
+    2026-11-01 本机/板端分离: 开发跑 run_dev.sh 时日志落 runtime-dev/spark.log,
+    不再往生产监控面(runtime/spark.log)里掺行。
+    """
+    raw = os.environ.get("SPARK_RUNTIME_DIR")
+    if raw and raw.strip():
+        path = Path(raw.strip())
+        return path if path.is_absolute() else _PROJECT_DIR / path
+    return _PROJECT_DIR / "runtime"
+
+
 LOG_FILE = Path(
     os.environ.get("SPARK_LOG_FILE")
-    or _PROJECT_DIR
-    / "runtime"
-    / ("spark.test.log" if _offline_entry() else "spark.log")
+    or _runtime_dir() / ("spark.test.log" if _offline_entry() else "spark.log")
 )
 
 _log_fh = None

@@ -9,6 +9,7 @@ from unittest.mock import MagicMock, patch
 
 from src import vision_cv
 from src.sender import (
+    SEND_BUTTON_SELECTORS,
     click_friend,
     confirm_send,
     cv_send_fallback,
@@ -633,3 +634,87 @@ class TestCvSendFallback(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestGeometrySendButton(unittest.TestCase):
+    """2026-11-01 板端取证: 发送键是纯图标, 必须靠几何+命中校验点它。"""
+
+    def _fake(self, cands, emptied):
+        state = {"n": 0}
+
+        def fake(js, *args):
+            if "cands" in js:  # _JS_FIND_SEND_BTN
+                return {"cands": cands}
+            if "cleaned" in js:  # _JS_BOX_EMPTY
+                i = min(state["n"], len(emptied) - 1)
+                state["n"] += 1
+                return emptied[i]
+            raise AssertionError(f"未预期 JS: {js[:60]}")
+
+        return fake
+
+    def test_clicks_rightmost_candidate(self):
+        page = MagicMock()
+        page.evaluate.side_effect = self._fake(
+            [{"x": 755, "y": 561, "tag": "SPAN", "cls": "send"}], [True]
+        )
+        desc = try_send_button_or_enter(page)
+        self.assertIn("几何", desc)
+        page.mouse.click.assert_called_once_with(755, 561)
+
+    def test_skips_candidate_that_did_not_send(self):
+        page = MagicMock()
+        page.evaluate.side_effect = self._fake(
+            [
+                {"x": 755, "y": 561, "tag": "SPAN", "cls": "send"},
+                {"x": 708, "y": 562, "tag": "SPAN", "cls": "emoji"},
+            ],
+            [False, True],
+        )
+        desc = try_send_button_or_enter(page)
+        self.assertIn("(708,562", desc)
+        self.assertEqual(page.mouse.click.call_count, 2)
+        page.keyboard.press.assert_called_with("Escape")
+
+    def test_no_candidate_falls_back_to_enter(self):
+        page = MagicMock()
+        page.evaluate.side_effect = self._fake([], [True])
+        page.locator.return_value.first.wait_for.side_effect = Exception("nope")
+        desc = try_send_button_or_enter(page)
+        self.assertIn("Enter", desc)
+        page.keyboard.press.assert_called_with("Enter")
+
+
+class TestStickerOcclusion(unittest.TestCase):
+    def test_occluded_item_is_not_clicked(self):
+        """目标表情被别的层盖住时不许瞎点: 直接失败交给文字层, 别浪费 6s 等面板。"""
+        page = MagicMock()
+        page.evaluate.side_effect = [
+            {"x": 708, "y": 562},  # emoji button
+            True,  # panel visible
+            {
+                "error": "sticker_occluded",
+                "at": {"x": 476, "y": 335, "tag": "DIV", "cls": "chatList"},
+            },
+        ]
+        sent, method = send_sticker(page, "续火花")
+        self.assertFalse(sent)
+        self.assertIn("遮挡", method)
+        page.mouse.click.assert_called_once_with(708, 562)
+
+
+class TestSendButtonSelectors(unittest.TestCase):
+    """2026-11-01 板端 DOM 实测: 发送键是 <svg class="messageMsgInputpublishBtn
+    e2e-send-msg-btn">, 没有「发送」文字也没有 data-e2e 属性。历史上的五条选择器
+    全靠文案/属性, 一条都不命中 → 每晚「未找到发送按钮, 改用 Enter」→ 文字层整月
+    假成功。防止有人把类名选择器删掉。
+    """
+
+    def test_class_based_selectors_present(self):
+        self.assertIn("svg[class*='publishBtn']", SEND_BUTTON_SELECTORS)
+        self.assertIn("[class*='e2e-send-msg-btn']", SEND_BUTTON_SELECTORS)
+
+    def test_class_selectors_tried_before_text_selectors(self):
+        cls_idx = SEND_BUTTON_SELECTORS.index("svg[class*='publishBtn']")
+        text_idx = SEND_BUTTON_SELECTORS.index("button:has-text('发送')")
+        self.assertLess(cls_idx, text_idx)

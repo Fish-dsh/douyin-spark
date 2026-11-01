@@ -404,5 +404,93 @@ class TestLaunchBrowser(unittest.TestCase):
             self.assertEqual(os.environ["DISPLAY"], ":0")
 
 
+class TestBuildLaunchArgs(unittest.TestCase):
+    """档位选择(2026-11-01): low=板端档零回归, high=本机桌面档放开资源上限。"""
+
+    def test_low_profile_headless_is_unchanged(self):
+        from src.session import build_launch_args
+
+        self.assertIs(build_launch_args({}, True), LAUNCH_ARGS)
+        self.assertIs(build_launch_args({"perf_profile": "low"}, True), LAUNCH_ARGS)
+
+    def test_unknown_profile_falls_back_to_low(self):
+        from src.session import build_launch_args
+
+        self.assertIs(build_launch_args({"perf_profile": "turbo"}, True), LAUNCH_ARGS)
+
+    def test_high_profile_drops_board_resource_caps(self):
+        from src.session import build_launch_args
+
+        args = build_launch_args({"perf_profile": "high"}, True)
+        self.assertNotIn("--disable-gpu", args)
+        self.assertNotIn("--renderer-process-limit=1", args)
+        self.assertNotIn("--disable-software-rasterizer", args)
+        self.assertIn(
+            "--js-flags=--max-old-space-size=2048 --max-semi-space-size=128", args
+        )
+        self.assertIn("--renderer-process-limit=4", args)
+
+    def test_high_profile_keeps_detection_and_safety_flags(self):
+        from src.session import build_launch_args
+
+        args = build_launch_args({"perf_profile": "high"}, True)
+        for flag in (
+            "--disable-blink-features=AutomationControlled",
+            "--no-sandbox",
+            "--disable-dev-shm-usage",
+        ):
+            self.assertIn(flag, args)
+
+    def test_high_profile_headless_has_no_swiftshader(self):
+        from src.session import build_launch_args
+
+        args = build_launch_args({"perf_profile": "high"}, True)
+        self.assertNotIn("--enable-unsafe-swiftshader", args)
+
+    def test_high_profile_with_virtual_display_adds_swiftshader(self):
+        from src.session import build_launch_args
+
+        args = build_launch_args(
+            {"perf_profile": "high", "display": ":99", "headless": False}, False
+        )
+        self.assertIn("--enable-unsafe-swiftshader", args)
+
+    def test_anti_throttle_flags_present_in_both_profiles(self):
+        """后台节流三连是板端"面板打开慢/点到旧布局"的嫌疑, 两档都要有。"""
+        from src.session import build_launch_args
+
+        for profile in ("low", "high"):
+            args = build_launch_args({"perf_profile": profile}, True)
+            for flag in (
+                "--disable-background-timer-throttling",
+                "--disable-renderer-backgrounding",
+                "--disable-backgrounding-occluded-windows",
+            ):
+                self.assertIn(flag, args)
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestLaunchArgsProfilesHeaded(unittest.TestCase):
+    """板端实跑形态是 low + headed, 之前两档都只测了 headless。"""
+
+    def test_low_headed_swaps_rasterizer_for_swiftshader(self):
+        from src.session import LAUNCH_ARGS, build_launch_args
+
+        args = build_launch_args({"perf_profile": "low"}, headless=False)
+        self.assertNotIn("--disable-software-rasterizer", args)
+        self.assertIn("--enable-unsafe-swiftshader", args)
+        self.assertIn("--disable-gpu", args)
+        self.assertIsNot(args, LAUNCH_ARGS)
+
+    def test_high_with_display_drops_compositing_flag(self):
+        from src.session import build_launch_args
+
+        args = build_launch_args(
+            {"perf_profile": "high", "display": ":99"}, headless=False
+        )
+        self.assertNotIn("--disable-gpu-compositing", args)
+        self.assertIn("--use-angle=swiftshader", args)
+        self.assertNotIn("--disable-gpu", args)

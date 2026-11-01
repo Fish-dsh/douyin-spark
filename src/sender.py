@@ -29,12 +29,57 @@ INPUT_SELECTORS = [
 ]
 
 SEND_BUTTON_SELECTORS = [
+    # 2026-11-01 板端 DOM 实测: 发送键是 <svg class="messageMsgInputpublishBtn
+    # e2e-send-msg-btn">, 既没有「发送」文字也没有 data-e2e 属性 —— 原来的五条
+    # 选择器一条都命中不了, 这就是文字层每晚「未找到发送按钮, 改用 Enter」的原因。
+    "svg[class*='publishBtn']",
+    "[class*='e2e-send-msg-btn']",
     "button:has-text('发送')",
     "[data-e2e*='send']",
     "button[class*='send']",
     "[class*='send'] button",
     "svg[data-e2e*='send']",
 ]
+
+_JS_FIND_SEND_BTN = """
+() => {
+  const box = document.querySelector('[contenteditable="true"]')
+    || document.querySelector('textarea');
+  if (!box) return {cands: []};
+  const ir = box.getBoundingClientRect();
+  if (ir.width <= 0 || ir.height <= 0) return {cands: []};
+  const cy = ir.y + ir.height / 2;
+  const seen = new Set();
+  const cands = [];
+  for (const el of document.querySelectorAll('button, span, div, svg, img, i')) {
+    const r = el.getBoundingClientRect();
+    if (r.width < 14 || r.width > 72 || r.height < 14 || r.height > 72) continue;
+    if (Math.abs(r.y + r.height / 2 - cy) > Math.max(ir.height, 28)) continue;
+    if (r.x < ir.right - 6) continue;              // 必须在输入框右边界之外
+    if (r.right > window.innerWidth + 2) continue;
+    const meta = ((el.getAttribute('aria-label') || '') + '|' +
+                  (el.getAttribute('title') || '') + '|' +
+                  (el.getAttribute('data-e2e') || '') + '|' +
+                  (el.className || '').toString()).toLowerCase();
+    // 表情/图片/附件/提醒: 点了会弹面板, 不是发送键
+    if (/表情|emoji|图片|image|photo|相册|upload|file|附件|mention/.test(meta)) continue;
+    const x = Math.round(r.x + r.width / 2);
+    const y = Math.round(r.y + r.height / 2);
+    // 命中校验: 点下去真正吃到事件的是不是它(被浮层/兄弟节点盖住就跳过)
+    const hit = document.elementFromPoint(x, y);
+    if (!hit) continue;
+    if (hit !== el && !el.contains(hit) && !hit.contains(el)) continue;
+    const key = x + ',' + y;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    cands.push({x: x, y: y, tag: el.tagName,
+                cls: (el.className || '').toString().slice(0, 40)});
+  }
+  cands.sort((a, b) => (b.x - a.x) || (b.y - a.y));   // 最靠右的优先
+  return {cands: cands.slice(0, 3)};
+}
+"""
+
 
 _JS_BOX_EMPTY = """
 () => {
@@ -173,19 +218,66 @@ def press_enter(page: Page) -> None:
         log(f"[发送] 按 Enter 失败: {exc}")
 
 
-def try_send_button_or_enter(page: Page) -> bool:
+def _click_geometry_send_button(page: Page) -> str:
+    """按几何位置点输入行最右侧的图标按钮; 命中返回坐标描述, 全失败返回 ""。
+
+    2026-11-01 板端取证: 抖音发送键是纯图标(没有「发送」文字, 也没有 data-e2e),
+    SEND_BUTTON_SELECTORS 一条都不命中 → 退回 keyboard.press('Enter'), 而 JS 重写
+    contenteditable 之后 Enter 不再触发发送 → send_message 依旧报「生效」, 真正的
+    送达全靠 cv_fallback 截图点 (755,561)。这里补一条不依赖文案/类名的路径:
+    取输入框右侧同高的候选 → elementFromPoint 校验命中 → 点它, 用「输入框是否清空」
+    验证是否真的发出; 点错(例如弹出了表情面板)就按 Escape 关掉再试下一个候选。
+    """
+    try:
+        got = page.evaluate(_JS_FIND_SEND_BTN)
+    except Exception:
+        return ""
+    cands = got.get("cands") if isinstance(got, dict) else None
+    if not isinstance(cands, list):
+        return ""
+    for cand in cands:
+        if not isinstance(cand, dict) or "x" not in cand or "y" not in cand:
+            continue
+        try:
+            page.mouse.click(cand["x"], cand["y"])
+        except Exception:
+            continue
+        page.wait_for_timeout(700)
+        try:
+            if page.evaluate(_JS_BOX_EMPTY):
+                return f"({cand['x']},{cand['y']} {cand.get('tag', '')})"
+        except Exception:
+            pass
+        try:
+            page.keyboard.press("Escape")
+        except Exception:
+            pass
+        page.wait_for_timeout(300)
+    return ""
+
+
+def try_send_button_or_enter(page: Page) -> str:
+    """触发发送; 返回做了什么的描述(调用方写进日志, 不再谎报「已发送」)。
+
+    顺序: 几何定位(命中校验) → 具名选择器 → Enter 兜底。Enter 只作为最后手段,
+    因为它在本项目历史上多次「按了但没发出」。
+    """
+    hit = _click_geometry_send_button(page)
+    if hit:
+        log(f"[发送] 已点击发送按钮(几何命中: {hit})")
+        return f"已点击发送按钮(几何 {hit})"
     for sel in SEND_BUTTON_SELECTORS:
         try:
             b = page.locator(sel).first
             b.wait_for(state="visible", timeout=1500)
             b.click(timeout=2000)
             log(f"[发送] 已点击发送按钮(选择器: {sel})")
-            return True
+            return f"已点击发送按钮(选择器 {sel})"
         except Exception:
             continue
     log("[发送] 未找到发送按钮, 改用 Enter")
     page.keyboard.press("Enter")
-    return True
+    return "已按 Enter(未找到发送按钮, 未验证)"
 
 
 def send_message(page: Page, text: str):
@@ -204,11 +296,11 @@ def send_message(page: Page, text: str):
         if result.get("ok"):
             if result.get("btnClicked"):
                 log("[发送] 策略A 生效: JS注入+发送按钮点击")
-            else:
-                log("[发送] 策略A 生效: JS注入+文本(input事件已触发)")
-                # JS 没找到发送按钮, 尝试 Playwright 的发送按钮查找
-                try_send_button_or_enter(page)
-            return True, "策略A 生效: JS注入+发送"
+                return True, "策略A 生效: JS注入+发送按钮点击"
+            log("[发送] 策略A 生效: JS注入+文本(input事件已触发)")
+            # JS 找不到含「发送」文案的按钮是常态(纯图标), 走命中校验的几何点击
+            act = try_send_button_or_enter(page)
+            return True, f"策略A 生效: JS注入+{act}"
         else:
             log(f"[发送] 策略A JS注入失败: {result.get('reason', 'unknown')}")
     except Exception as exc:
@@ -220,8 +312,8 @@ def send_message(page: Page, text: str):
         page.wait_for_timeout(200)
         log("[发送] 策略B: 已点击输入框, 开始键盘输入")
         page.keyboard.type(text, delay=30)
-        try_send_button_or_enter(page)
-        return True, "策略B 生效: click + keyboard.type + 发送按钮/Enter"
+        act = try_send_button_or_enter(page)
+        return True, f"策略B 生效: click + keyboard.type + {act}"
     except Exception as exc:
         log(f"[发送] 策略B 失败: {exc}")
 
@@ -584,6 +676,18 @@ def send_sticker(page: Page, sticker_name: str) -> tuple:
                         y: Math.round(r.y + r.height / 2)};
             }
         }
+        // 2026-11-01 板端 DOM 实测: 表情键是 <svg class="messageMsgInputiconAction">,
+        // 既无 title/aria-label/data-e2e, 只能靠类名 —— 像素启发会先扫到它左边的
+        // 上传键, 坐标偏一格就点空(面板不开), 所以类名优先于像素。
+        for (const el of document.querySelectorAll('[class*="iconAction"]')) {
+            const r = el.getBoundingClientRect();
+            if (r.width >= 12 && r.width <= 48 && r.height >= 12 && r.height <= 48
+                && r.y > ir.y - 200
+                && !/upload|file|publish/i.test((el.className || '').toString())) {
+                return {x: Math.round(r.x + r.width / 2),
+                        y: Math.round(r.y + r.height / 2)};
+            }
+        }
         // 像素启发兜底: 先 svg 后 img, 容忍度放宽
         for (const sel of ['svg', 'img']) {
             for (const el of document.querySelectorAll(sel)) {
@@ -612,15 +716,27 @@ def send_sticker(page: Page, sticker_name: str) -> tuple:
             items = document.querySelectorAll(
                 '[class*="emojiItem"]:not([class*="Desc"]), [class*="stickerItem"]');
         }
+        let occluded = null;
         for (const item of items) {
-            if ((item.innerText || '').trim().includes(name)) {
-                const r = item.getBoundingClientRect();
-                if (r.width > 0 && r.height > 0) {
-                    return {x: Math.round(r.x + r.width / 2),
-                            y: Math.round(r.y + r.height / 2)};
-                }
+            if (!(item.innerText || '').trim().includes(name)) continue;
+            let r = item.getBoundingClientRect();
+            if (!(r.width > 0 && r.height > 0)) continue;
+            // 面板是滚动容器: 目标可能在可视区外但矩形仍有尺寸, 直接点会点到面板外
+            try { item.scrollIntoView({block: 'nearest', inline: 'nearest'}); } catch (e) {}
+            r = item.getBoundingClientRect();
+            const x = Math.round(r.x + r.width / 2);
+            const y = Math.round(r.y + r.height / 2);
+            if (x <= 0 || y <= 0 || x >= window.innerWidth || y >= window.innerHeight) continue;
+            const hit = document.elementFromPoint(x, y);
+            if (!hit) continue;
+            if (hit !== item && !item.contains(hit) && !hit.contains(item)) {
+                if (!occluded) occluded = {x: x, y: y, tag: hit.tagName,
+                    cls: (hit.className || '').toString().slice(0, 40)};
+                continue;
             }
+            return {x: x, y: y};
         }
+        if (occluded) return {error: 'sticker_occluded', at: occluded};
         return {error: 'sticker_not_found'};
     }"""
     JS_PANEL_VISIBLE = """() => {
@@ -680,6 +796,12 @@ def send_sticker(page: Page, sticker_name: str) -> tuple:
 
         target = page.evaluate(JS_FIND_STICKER, sticker_name)
         if "error" in target:
+            if target.get("error") == "sticker_occluded":
+                at = target.get("at") or {}
+                return False, (
+                    f"表情项被遮挡, 点不到: ({at.get('x')},{at.get('y')}) 处是 "
+                    f"{at.get('tag', '')}.{at.get('cls', '')}"
+                )
             return False, f"表情面板中未找到『{sticker_name}』"
         log(f"[表情] 目标表情: ({target['x']},{target['y']})")
 
