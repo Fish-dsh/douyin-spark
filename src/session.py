@@ -36,7 +36,51 @@ LAUNCH_ARGS = [
     "--no-first-run",
     "--js-flags=--max-old-space-size=256 --max-semi-space-size=32",
     "--renderer-process-limit=1",
+    # 2026-11-01: 后台节流三连。板端 headed 跑在 Xvfb 上, 窗口很容易被判
+    # "不可见/被遮挡", chromium 随即把定时器与渲染降频 —— 表现正是「表情面板
+    # 打开慢 → 按旧布局取坐标 → 点到空白处, 面板被关掉但没发出消息」。
+    # 板端近一周「首轮必失败、第二轮重进好友才成功」与这条吻合。
+    "--disable-background-timer-throttling",
+    "--disable-renderer-backgrounding",
+    "--disable-backgrounding-occluded-windows",
 ]
+
+# 桌面档(perf_profile=high, 2026-11-01): 本机 18 核 / 有显卡(或 WSLg) 时没必要
+# 套板子的 1.5G 内存参数 —— 单渲染进程串行 + 256MB JS 堆会把重型 SPA 拖成
+# 60s 级等待。去掉这些限制即可, 不是"另一套策略", 只改资源上限。
+_DESKTOP_DROP = {
+    "--disable-gpu",
+    "--disable-software-rasterizer",
+    "--renderer-process-limit=1",
+    "--js-flags=--max-old-space-size=256 --max-semi-space-size=32",
+}
+_DESKTOP_JS_FLAGS = "--js-flags=--max-old-space-size=2048 --max-semi-space-size=128"
+_DESKTOP_RENDERER_LIMIT = "--renderer-process-limit=4"
+
+
+def build_launch_args(cfg: dict, headless: bool) -> list:
+    """按 cfg 的 perf_profile 生成 chromium 启动参数。
+
+    low(默认) = 板端档: 行为与 2026-10 之前完全一致(headless 时直接返回
+    LAUNCH_ARGS 本体, 保证既有断言的对象同一性不变)。
+    high = 本机桌面档: 放开 GPU / 多渲染进程 / 大 JS 堆。
+    """
+    profile = str(cfg.get("perf_profile") or "low").lower()
+    if profile == "high":
+        args = [a for a in LAUNCH_ARGS if a not in _DESKTOP_DROP]
+        args += [_DESKTOP_JS_FLAGS, _DESKTOP_RENDERER_LIMIT]
+        if not headless and cfg.get("display"):
+            # 虚拟显示(Xvfb)仍要 SwiftShader; 但桌面档要真合成, 不能只
+            # 关掉 --disable-gpu 又把 --disable-gpu-compositing 加回来
+            args += [a for a in _SOFTWARE_GL_ARGS if a != "--disable-gpu-compositing"]
+        return args
+    if headless:
+        return LAUNCH_ARGS
+    # --disable-software-rasterizer 与虚拟显示冲突, headed 下必须移除
+    return [
+        a for a in LAUNCH_ARGS if a != "--disable-software-rasterizer"
+    ] + _SOFTWARE_GL_ARGS
+
 
 # 2026-10-05 板子实测修订: 原先连 image/font 一起拦, 依据是"图片是软渲染下的
 # 内存大头"。实测证伪 —— A=现状全拦 / B=放行抖音自家 / C=完全不拦, 三档峰值
@@ -129,14 +173,11 @@ def launch_browser(p, cfg: dict):
     headless: 默认 True; 设 false 时以有头模式启动(用于 Xvfb/WSLg 虚拟显示,
     规避抖音对 headless chromium 的登录拦截页, 2026-09-24 实测)。
     display: 有头模式下注入 DISPLAY 环境变量(如板子 Xvfb :99)。
+    perf_profile: low(板端档) / high(本机桌面档), 见 build_launch_args。
     """
     headless = bool(cfg.get("headless", True))
-    if headless:
-        args = LAUNCH_ARGS
-    else:
-        # --disable-software-rasterizer 与虚拟显示冲突, headed 下必须移除
-        args = [a for a in LAUNCH_ARGS if a != "--disable-software-rasterizer"]
-        args += _SOFTWARE_GL_ARGS
+    args = build_launch_args(cfg, headless)
+    if not headless:
         display = cfg.get("display")
         if display:
             os.environ["DISPLAY"] = str(display)

@@ -105,6 +105,21 @@ ls -dt /tmp/spark-config-backup-* | tail -n +6 | xargs rm -rf
 
 **小改动（≤30 行、行为零变化）可逐项声明「不涉及①/②/③/④」替代；但⑤记档不适用此豁免——动了状态类文件就必须同轮记档。涉及五项任一必须显式给结论。**
 
+## 本机开发 / 板端生产分离（2026-11-01）
+
+生产只有一条入口：cron → `run_cron.sh` → `config.json`。本机开发/调试走 `./run_dev.sh`，它导出两个**只改指针**的环境变量后再跑 `spark.py`（不设这两个变量时，CONFIG_FILE/RUNTIME_DIR/STATE_FILE/LOG_FILE 与旧版逐字节相同；浏览器参数另有 low/high 两档，见下）：
+
+| 变量 | 生产（不设） | 本机开发（`run_dev.sh` 设） |
+|---|---|---|
+| `SPARK_CONFIG` | `config.json` | `config.dev.json`（`extends: config.json` + `perf_profile: high` + `headless: false`） |
+| `SPARK_RUNTIME_DIR` | `runtime/` | `runtime-dev/`（state/storage/日志/截图全隔离，不污染生产监控面） |
+
+- `perf_profile`：`low` = 板端 1.5G 档（`--disable-gpu` / `--renderer-process-limit=1` / 256MB JS 堆）；`high` = 桌面档（放开 GPU、`--renderer-process-limit=4`、2GB JS 堆）。缺省即 `low`，所以生产配置不用改。
+- 两档都带**防后台节流三连**（注意：这是相对 10 月版的**唯一**参数变化，low 档板端同样生效，上板前应视为「行为有变」而非零改动；`--disable-renderer-backgrounding` 理论上会抬高 RSS，板端 1.5G 需实测）：`--disable-background-timer-throttling` / `--disable-renderer-backgrounding` / `--disable-backgrounding-occluded-windows`。板端 headed 跑在 Xvfb 上，窗口极易被判「被遮挡」，chromium 随即降频 —— 与「表情面板打开慢 → 按旧布局取坐标 → 点到空白处」的现象吻合。
+- `extends` 只支持一层，只为「开发配置继承生产配置」而存在，不要扩散成配置框架。
+- `runtime-dev/` 下没有 `storage*.json` → 首次跑需扫码登录一次；`state*.json` 也独立，不与生产幂等记录互相污染。
+- 本机 18 核 / 板子 4 核 1.5G：**不要**用板子的低配参数或耗时标准衡量本机（2026-11-01 实测：同页面 60s 级等待主要来自抖音侧慢路径，不是 CPU 不够）。
+
 ## 常见故障速查
 
 | 现象 | 排查方向 |
@@ -125,3 +140,4 @@ ls -dt /tmp/spark-config-backup-* | tail -n +6 | xargs rm -rf
 | 内存 | 充足 | 1.5G（≤1G 占用） |
 | 操作方式 | 直接运行 | ssh 插件/`ssh orangepi` 免密 / scp 回退 sshpass |
 | 真机验证 | .venv/bin/python | 需板子真机复验版本相关改动 |
+| chromium 档位 | `perf_profile: high`（`./run_dev.sh`） | `perf_profile: low`（缺省，1.5G 档） |

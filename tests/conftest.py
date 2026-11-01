@@ -2,10 +2,18 @@
 
 from __future__ import annotations
 
+import os
 import tempfile
 from pathlib import Path
 
 import pytest
+
+# 必须早于任何 src.* 导入: logutil.LOG_FILE 在导入时求值, 晚设就来不及。
+# 裸 pytest(.venv/bin/pytest)不在 _offline_entry 的识别范围内, 不兜住会往
+# 生产监控面 runtime/spark.log 里掺行。
+os.environ.setdefault(
+    "SPARK_RUNTIME_DIR", tempfile.mkdtemp(prefix="spark-test-runtime-")
+)
 
 
 @pytest.fixture(autouse=True)

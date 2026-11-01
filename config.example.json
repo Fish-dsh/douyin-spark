@@ -1,7 +1,11 @@
 {
-  "send_window": { "start": "23:30", "end": "00:30" },
+  "send_window": {
+    "start": "23:30",
+    "end": "00:30"
+  },
   "auto_login": true,
   "block_resources": true,
+  "perf_profile": "low",
   "browser_reuse": true,
   "headless": false,
   "display": ":99",
