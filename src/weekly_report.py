@@ -28,13 +28,15 @@ from __future__ import annotations
 
 import argparse
 import gzip
+import json
 import re
 import sys
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
+from datetime import time as dtime
 from pathlib import Path
 
-from . import health_check
+from . import events, health_check
 from .config import RUNTIME_DIR
 
 LOG_FILE = RUNTIME_DIR / "spark.log"
@@ -46,6 +48,16 @@ GRACE_DAYS = 7
 # 逐好友回看"最后一次成功"的天数: 要比报告窗口长, 否则断得久的人查不到来历。
 SUCCESS_LOOKBACK_DAYS = 30
 JUDGE_AFTER_HOUR = 2  # 凌晨 2 点前不判"今天这轮漏跑"(硬截止 01:35)
+
+# 保守口径(2026-11-01 会话50, 外部评审建议后定): 7 天只是二手来源(补签 7 天 /
+# SVIP 每月 1 次), 起算点与截止时刻都没有一手证据, 所以工程上按 6 天设计、
+# 预留 1 天余量 —— 但报告必须把这句假设标出来, 不能把假设当规则。
+ASSUMED_GRACE_DAYS = 6
+OFFICIAL_RULE_LABEL = "RESCUE_WINDOW_ASSUMED_6D / OFFICIAL_RULE_UNVERIFIED"
+# 使用者的可动手时间: 每周日下午(住校连读, 只有这半天有手机)。
+# 所以"还剩几天"不是有效指标, 有效的是"距下次能动手还剩几小时"。
+HUMAN_WEEKDAY = 6  # Sunday
+HUMAN_HOUR = 14
 
 _LINE_DATE_RE = re.compile(r"^\[(\d{4}-\d{2}-\d{2})[ T]")
 _COMPLETE_RE = re.compile(
@@ -236,6 +248,126 @@ def _fmt_md(day: date) -> str:
     return f"{day.month}-{day.day:02d}"
 
 
+def next_human_time(now: datetime) -> datetime:
+    """下次他能真正动手的时间: 每周日下午 HUMAN_HOUR 点。"""
+    ahead = (HUMAN_WEEKDAY - now.weekday()) % 7
+    cand = (now + timedelta(days=ahead)).replace(
+        hour=HUMAN_HOUR, minute=0, second=0, microsecond=0
+    )
+    if cand <= now:
+        cand += timedelta(days=7)
+    return cand
+
+
+def action_window(human: datetime, deadline: datetime) -> tuple[int, str]:
+    """人工处理余量 M = 保守截止 - 下次能动手。返回 (小时, 等级)。"""
+    hours = int((deadline - human).total_seconds() // 3600)
+    if hours >= 48:
+        level = "正常"
+    elif hours >= 24:
+        level = "注意"
+    elif hours > 0:
+        level = "紧急"
+    else:
+        level = "ACTION_WINDOW_AT_RISK"
+    return hours, level
+
+
+def _load_json(path: Path) -> dict | None:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def collect_health(now: datetime) -> dict:
+    """健康面: 心跳/看门狗/结构化事件/告警日志/内存, 全部容错。
+
+    原则: **没有数据 ≠ 健康**。读不到就明确写"未采集", 不写绿色对勾 ——
+    这正是板上 alerts.log 断在 10-20 之后暴露出来的教训。
+    """
+    hb = _load_json(RUNTIME_DIR / "heartbeat.json")
+    wd = _load_json(RUNTIME_DIR / "watchdog_state.json")
+    rows = events.read_events()
+    alert_last = ""
+    alert_bad = 0
+    alert_lines = 0
+    try:
+        with (RUNTIME_DIR / "alerts.log").open(encoding="utf-8", errors="replace") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                alert_lines += 1
+                alert_last = line
+                if "delivered=0" in line or "delivered=False" in line:
+                    alert_bad += 1
+    except OSError:
+        pass
+    mem_min = None
+    for rec in rows:
+        val = rec.get("mem_available_mb")
+        if isinstance(val, (int, float)):
+            mem_min = val if mem_min is None else min(mem_min, val)
+    return {
+        "heartbeat": hb,
+        "watchdog": wd,
+        "event_rows": len(rows),
+        "layers": events.layer_stats(rows) if rows else {},
+        "alerts_last": alert_last,
+        "alerts_lines": alert_lines,
+        "alerts_bad": alert_bad,
+        "mem_min": mem_min,
+    }
+
+
+def _health_lines(health: dict, now: datetime) -> list[str]:
+    out = ["", "【健康】(没有数据 ≠ 健康)"]
+    hb = health.get("heartbeat")
+    if hb:
+        age_min = int((now.timestamp() - float(hb.get("ts") or 0)) // 60)
+        out.append(
+            f"  心跳：{hb.get('stage', '?')} @ {hb.get('iso', '?')}"
+            f"（{age_min} 分钟前，task {str(hb.get('task_id') or '无')[:13]}）"
+        )
+    else:
+        out.append("  ❌ 心跳：没有文件（这轮可能根本没启动）")
+
+    wd = health.get("watchdog")
+    if wd:
+        out.append(f"  看门狗：{wd.get('status', '?')} @ {wd.get('ts', '?')}")
+    else:
+        out.append("  ❌ 看门狗：还没有运行过（未采集，不是「没问题」）")
+
+    n = health.get("event_rows") or 0
+    if n:
+        layers = health.get("layers") or {}
+        top = sorted(layers.items(), key=lambda kv: -kv[1]["attempts"])[:4]
+        seg = "；".join(
+            f"{name} {st['attempts']}次/验证{st['verified_success']}/独有{st['unique_recovery']}"
+            for name, st in top
+        )
+        out.append(f"  事件：{n} 条 — {seg}")
+    else:
+        out.append("  ❌ 事件：events.jsonl 还没有数据（部署后开始采集）")
+
+    if health.get("alerts_last"):
+        bad = health.get("alerts_bad") or 0
+        out.append(
+            f"  告警日志：{health.get('alerts_lines')} 行，最后一行 {health['alerts_last'][:46]}"
+            f"（未送达 {bad} 次）"
+        )
+    else:
+        out.append("  ❌ 告警日志：没有记录（从未写入过）")
+
+    mem = health.get("mem_min")
+    if mem is not None:
+        out.append(f"  最低可用内存：{mem:.0f}MB")
+    else:
+        out.append("  内存：未采集")
+    return out
+
+
 def _tail(note: str) -> list[str]:
     tail = ["", "今晚 00:00 会自动再跑一次。"]
     if note:
@@ -244,7 +376,13 @@ def _tail(note: str) -> list[str]:
 
 
 def build_report(
-    today: date, start: date, end: date, days: dict[date, Day], note: str = ""
+    today: date,
+    start: date,
+    end: date,
+    days: dict[date, Day],
+    note: str = "",
+    health: dict | None = None,
+    now: datetime | None = None,
 ) -> str:
     """生成给人看的周报正文(纯文本, 手机/终端都读得下)。"""
     nights = (end - start).days + 1
@@ -285,6 +423,8 @@ def build_report(
         lines.append(f"  ✅ 全部正常，共续上 {sent} 次，0 次失败")
         lines.append("")
         lines.append("需要你动手的：没有 🎉")
+        if health is not None:
+            lines.extend(_health_lines(health, now or datetime.now()))  # noqa: DTZ005
         lines.extend(_tail(note))
         return "\n".join(lines)
 
@@ -294,9 +434,16 @@ def build_report(
         lines.extend(problems)
 
     lines.append("")
+    cur = now or datetime.now()  # noqa: DTZ005 — 全项目时间口径=机器本地时
+    human = next_human_time(cur)
     if broken:
         for name, fail_day, ago in broken:
             left = GRACE_DAYS - ago
+            # 保守截止时刻: 失败日 + 6 天, 当天 23:59(不假设平台按自然日 0 点算)。
+            deadline = datetime.combine(
+                fail_day + timedelta(days=ASSUMED_GRACE_DAYS), dtime(23, 59)
+            )
+            hours, level = action_window(human, deadline)
             if left > 0:
                 lines.append(
                     f"👉 {name}：从 {_fmt_md(fail_day)} 起没发成功，已 {ago} 天，"
@@ -307,12 +454,18 @@ def build_report(
                     f"👉 {name}：已 {ago} 天，超过约 {GRACE_DAYS} 天的补救窗口，"
                     "可能要重新开始攒了"
                 )
+            lines.append(
+                f"   保守口径最晚 {_fmt_md(deadline.date())} 要补上"
+                f"（按 {ASSUMED_GRACE_DAYS} 天算）；你下次能动手 {_fmt_md(human.date())}"
+                f" 下午，余量 {hours} 小时 → {level}"
+            )
         lines.append(
             "   做法：打开抖音和 TA 连续互发消息 3 天（列表会显示“重燃中 x/3”）"
         )
     else:
         lines.append("需要你动手的：打开抖音看一眼上面那几晚的聊天（失败当晚已重试过）")
 
+    lines.extend(_health_lines(health, cur) if health is not None else [])
     lines.extend(_tail(note))
     return "\n".join(lines)
 
@@ -334,7 +487,9 @@ def run(days_back: int = 7) -> int:
     note = ""
     if eff_start > start:
         note = f"（日志最早只到 {_fmt_md(eff_start)}，更早的夜晚没有记录，未计入）"
-    report = build_report(today, eff_start, end, days, note)
+    note = (note + " " if note else "") + f"（补救窗口口径：{OFFICIAL_RULE_LABEL}）"
+    health = collect_health(now)
+    report = build_report(today, eff_start, end, days, note, health=health, now=now)
 
     print(report)
     try:

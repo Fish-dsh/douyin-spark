@@ -13,6 +13,7 @@ from src.sender import (
     click_friend,
     confirm_send,
     cv_send_fallback,
+    last_bubble_is_self,
     press_enter,
     send_message,
     send_sticker,
@@ -718,3 +719,29 @@ class TestSendButtonSelectors(unittest.TestCase):
         cls_idx = SEND_BUTTON_SELECTORS.index("svg[class*='publishBtn']")
         text_idx = SEND_BUTTON_SELECTORS.index("button:has-text('发送')")
         self.assertLess(cls_idx, text_idx)
+
+
+class TestLastBubbleIsSelf(unittest.TestCase):
+    """2026-11-01 会话50: 表情层判据「最后一条文本含表情名」分不清是谁发的 ——
+    续火花是双方互发同一个表情, 好友回一个同款也会命中。这里只测旁证函数本身,
+    判定逻辑不变(今晚不改发送行为)。
+    """
+
+    def test_returns_flag_from_page(self):
+        page = MagicMock()
+        page.evaluate.return_value = True
+        self.assertIs(last_bubble_is_self(page), True)
+        page.evaluate.return_value = False
+        self.assertIs(last_bubble_is_self(page), False)
+
+    def test_unreadable_returns_none(self):
+        page = MagicMock()
+        page.evaluate.return_value = None
+        self.assertIsNone(last_bubble_is_self(page))
+        page.evaluate.return_value = "yes"
+        self.assertIsNone(last_bubble_is_self(page))
+
+    def test_exception_returns_none(self):
+        page = MagicMock()
+        page.evaluate.side_effect = RuntimeError("boom")
+        self.assertIsNone(last_bubble_is_self(page))
