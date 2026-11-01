@@ -745,3 +745,48 @@ class TestRunInProgressGate(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestRotatedLog(unittest.TestCase):
+    """spark.log 被 logrotate 切走后, 健康检查仍要认到当日的收尾记录。
+
+    2026-11-01 实例: 板子 orangepi-truncate-logs 因 /var/log 用量超 75% 触发
+    logrotate --force, 把当日日志轮转成 spark.log.1, live 文件归零, 于是
+    check_log_has_today() 误报「今日无运行记录」。
+    """
+
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmpdir.name)
+        self.old = (health_check.LOG_FILE, health_check.STATE_FILE)
+        health_check.LOG_FILE = self.root / "spark.log"
+        health_check.STATE_FILE = self.root / "state.json"
+
+    def tearDown(self):
+        (health_check.LOG_FILE, health_check.STATE_FILE) = self.old
+        self.tmpdir.cleanup()
+
+    def test_rotated_log_still_counts(self):
+        day = health_check.today()
+        rotated = self.root / "spark.log.1"
+        rotated.write_text(
+            f"[{day} 00:02:27] ==================== 账号: main ====================\n"
+            f"[{day} 00:24:13] ==== 账号 main 完成: 发送 4 个 / 失败 0 个 ====\n",
+            encoding="utf-8",
+        )
+        health_check.LOG_FILE.write_text("", encoding="utf-8")
+        health_check.STATE_FILE.write_text(
+            json.dumps({"date": day, "sent": []}), encoding="utf-8"
+        )
+
+        ok, msg = health_check.check_log_has_today()
+
+        self.assertTrue(ok, msg)
+
+    def test_empty_live_and_no_rotation_is_still_failure(self):
+        health_check.LOG_FILE.write_text("", encoding="utf-8")
+
+        ok, msg = health_check.check_log_has_today()
+
+        self.assertFalse(ok)
+        self.assertIn("无", msg)
