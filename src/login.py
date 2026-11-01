@@ -174,7 +174,7 @@ def _any(page: Page, selectors: tuple[str, ...]) -> bool:
     return any(_element_visible(page, s) for s in selectors)
 
 
-def is_logged_in(page: Page) -> bool:
+def is_logged_in(page: Page, quick: bool = False) -> bool:
     """判断当前 douyin.com 页面是否已登录.
 
     检测策略:
@@ -187,7 +187,11 @@ def is_logged_in(page: Page) -> bool:
     """
     # 页面骨架阶段 innerText 只有导航文案("开启读屏标签"等), 此时判定必然误判;
     # 等出现实质内容(或超时)再检测 —— 实测骨架到渲染完成相差约 37s。
-    _wait_for_content(page)
+    # 性能(2026-11-01): quick=True 用于「页面显然已经加载完」的重复复核
+    # (例如同一好友流程里第二次调用), 跳过最多 12s 的骨架内容轮询。
+    # 判定逻辑本身不变, 只是不再等一个已经满足的条件。
+    if not quick:
+        _wait_for_content(page)
 
     url = page.url
     path = url.removeprefix("https://www.douyin.com").split("?", 1)[0].rstrip("/")

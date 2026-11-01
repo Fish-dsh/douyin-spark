@@ -30,7 +30,7 @@ from .config import (
 )
 from .debug import dump_page
 from .discovery import HealRetryFailed, RenderHangDetected, discover_pending_friends
-from .finder import page_render_state, wait_chat_list, wait_chat_ui
+from .finder import chat_page_ready, page_render_state, wait_chat_list, wait_chat_ui
 from .net_sniff import sniff_report
 from .self_heal import self_heal
 from .sender import (
@@ -312,13 +312,22 @@ def process_friend(
     _t0 = time.monotonic()
 
     try:
-        page.goto(CHAT_URL, wait_until="domcontentloaded", timeout=30000)
-        page.wait_for_timeout(500)
+        # 性能(2026-11-01): 旧实现每个好友都整页 goto 一次, 板端实测每次重载
+        # + 恢复登录态 + 等列表 ≈ 30s, 9 个好友就是 4-5 分钟纯等待; 而会话列表
+        # 靠 WS 实时更新, 同一个账号内根本没有重载的必要。改为: 已在聊天页且列
+        # 表就绪就跳过, 否则照旧重载(任何不确定都退回重载, 保守)。
+        # 出问题不用改代码: 环境变量 SPARK_SKIP_RELOAD=0 即可恢复旧行为。
+        _skip_reload = os.environ.get("SPARK_SKIP_RELOAD", "1") != "0"
+        if _skip_reload and chat_page_ready(page):
+            log("[perf] 已在聊天页且会话列表就绪, 跳过本次整页重载")
+        else:
+            page.goto(CHAT_URL, wait_until="domcontentloaded", timeout=30000)
+            page.wait_for_timeout(500)
         if not wait_chat_ui(page):
             log("[warn] 聊天区域未完全就绪, 继续尝试")
         from .login import is_logged_in
 
-        if not is_logged_in(page):
+        if not is_logged_in(page, quick=True):
             log("[登录] 会话已失效, 终止后续好友")
             log(
                 f"[timing] process_friend({name}) 耗时 {_fmt_duration(time.monotonic() - _t0)}"

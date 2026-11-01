@@ -8,6 +8,29 @@ from logutil import log
 
 from .debug import dump_page
 
+# 性能(2026-11-01): 判断「已经在聊天页且列表有内容」, 用于跳过一次整页重载。
+_JS_CHAT_READY = """() => {
+    if (!location.pathname.includes('/chat')) return false;
+    let n = 0;
+    for (const it of document.querySelectorAll(
+        '[class*="conversation"], [class*="Conversation"], [class*="semi-list-item"]')) {
+        if (((it.innerText || '').trim())) n++;
+    }
+    return n >= 3;
+}"""
+
+
+def chat_page_ready(page: Page) -> bool:
+    """页面已在 /chat 且会话列表已渲染出 ≥3 条有文字的会话。
+
+    只用于「要不要重新 goto」这一个决策; 读不到一律返回 False(退回重载, 保守)。
+    """
+    try:
+        return bool(page.evaluate(_JS_CHAT_READY))
+    except Exception:
+        return False
+
+
 CHAT_UI_SELECTORS = [
     "[data-e2e='chat']",
     "[data-e2e*='chat']",
@@ -25,6 +48,16 @@ def find(page: Page, selectors, wait_ms: int = 1500):
     """
     if isinstance(selectors, str):
         selectors = [selectors]
+    # 性能(2026-11-01): 旧实现逐个 wait_for_selector, 全不命中时 6 个候选 × 1.5s
+    # = 9s 纯等待, 加上随后的 dump_page 截图, 每个好友白烧 ~15s(板端实测)。
+    # 先做一次零等待探测, 命中即刻返回; 没命中再走原来的等待循环, 上限不变。
+    try:
+        for sel in selectors:
+            if page.query_selector(sel) is not None:
+                log(f"命中选择器(即时): {sel}")
+                return page.locator(sel).first
+    except Exception:
+        pass
     for sel in selectors:
         try:
             handle = page.wait_for_selector(sel, state="attached", timeout=wait_ms)
@@ -83,15 +116,23 @@ def wait_chat_list(page: Page, tries: int = 30, interval_ms: int = 5000) -> bool
         "() => Array.from(document.querySelectorAll('[class*=conversation]'))"
         ".filter(el => (el.innerText || '').trim().length > 0).length"
     )
-    for i in range(tries):
+    # 性能(2026-11-01): 原实现固定 5s 一档, 每好友至少白等一个 5s 台阶(板端实测)。
+    # 判定条件与**总预算**完全不变, 只把粒度改成 250ms、首拍立刻查。
+    budget_ms = tries * interval_ms
+    step_ms = 250
+    waited = 0
+    i = 0
+    while waited < budget_ms:
+        i += 1
         try:
             count = page.evaluate(js)
         except Exception:
             count = 0
         if count and count > 0:
-            log(f"[wait] 会话列表已渲染出 {count} 个会话项 (第 {i + 1} 轮)")
+            log(f"[wait] 会话列表已渲染出 {count} 个会话项 (第 {i} 轮)")
             return True
-        page.wait_for_timeout(interval_ms)
+        page.wait_for_timeout(step_ms)
+        waited += step_ms
     log(
         f"[ERROR] 等待会话列表内容超时({tries * interval_ms // 1000}s): "
         "会话列表始终未渲染出内容。可能原因: ①页面渲染挂死(body 空, 应重开会话) "
