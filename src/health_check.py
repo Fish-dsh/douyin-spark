@@ -37,6 +37,7 @@ cron 建议(板子, 实际 crontab 同为 01:45 —— 必须晚于主任务最�
 from __future__ import annotations
 
 import argparse
+import gzip
 import json
 import os
 import re
@@ -182,17 +183,47 @@ def _failed_friend_names(lines: list[str]) -> list[str]:
     return names
 
 
+def _rotated_log_files() -> list[Path]:
+    """spark.log 的同目录轮转副本(.1 / .2.gz ...), 新的在前。
+
+    板子的 orangepi-truncate-logs 每 15 分钟看一次 /var/log 用量(zram 50M), 超过
+    75% 就执行 logrotate --force /etc/logrotate.conf —— 这会连带把本项目写在本目录
+    的 runtime/spark.log 一起切走(2026-11-01 15:15 实例: 当日两个账号 00:24 都已
+    收尾, 白天被强制轮转, live 文件归零)。只读 live 文件就会把「日志被轮转」误判成
+    「今日没运行」, 对用户发假告警。故按 mtime 倒序把所有轮转副本一并纳入。
+    """
+    candidates = []
+    for q in LOG_FILE.parent.glob(LOG_FILE.name + ".*"):
+        if q.name.endswith("-journal") or not q.is_file():
+            continue
+        candidates.append(q)
+    candidates.sort(key=lambda q: q.stat().st_mtime, reverse=True)
+    return candidates
+
+
+def _read_log_text(path: Path) -> str:
+    try:
+        if path.suffix == ".gz":
+            with gzip.open(path, "rt", encoding="utf-8", errors="replace") as fh:
+                return fh.read()
+        return path.read_text(encoding="utf-8", errors="replace")
+    except Exception:
+        return ""
+
+
 def check_log_has_today() -> tuple[bool, str]:
-    if not LOG_FILE.is_file():
+    if not LOG_FILE.is_file() and not _rotated_log_files():
         return False, f"spark.log 不存在: {LOG_FILE}"
     today_local = today()
-    try:
-        text = LOG_FILE.read_text(encoding="utf-8", errors="replace")
-    except Exception as exc:
-        return False, f"spark.log 读取失败: {exc}"
-    lines = [ln for ln in text.splitlines() if ln.startswith(f"[{today_local}")]
+    lines: list[str] = []
+    seen: set[str] = set()
+    for path in [LOG_FILE, *_rotated_log_files()]:
+        for ln in _read_log_text(path).splitlines():
+            if ln.startswith(f"[{today_local}") and ln not in seen:
+                seen.add(ln)
+                lines.append(ln)
     if not lines:
-        return False, f"spark.log 无 {today} 的运行记录"
+        return False, f"spark.log 无 {today_local} 的运行记录"
 
     stats, no_pending, skipped = _today_outcomes(lines)
 
