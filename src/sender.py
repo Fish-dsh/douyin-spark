@@ -505,8 +505,10 @@ def confirm_send(
     verified=None 表示降级放行(不是验证过), False 表示确证没发出去。
     """
     aid = attempt or events.attempt_id()
-    # 首次检查前多等一会儿，给 DOM 更新时间
-    page.wait_for_timeout(1500)
+    # 性能(2026-11-01): 原实现无条件先睡 1.5s 再查, 而判据本身是硬信号(气泡新增/
+    # 尾部窗口移动), 早查一次不会引入误判。改为 300ms 首拍 + 之后每轮 1s,
+    # 总窗口仍覆盖原 5 轮, 只是不再白等。
+    page.wait_for_timeout(300)
     for i in range(retries):
         if i > 0:
             page.wait_for_timeout(1000)
@@ -1118,7 +1120,8 @@ def send_sticker(
         # 注意: 表情发送成功后不要再走文字兜底, 避免重复发送。
         closed_no_ev = None
         for _ in range(6):
-            page.wait_for_timeout(500)
+            # 性能(2026-11-01): 首拍 250ms(气泡通常立刻出现), 之后维持 500ms。
+            page.wait_for_timeout(250 if _ == 0 else 500)
             n1, last, prev = read_tail(page)
             ev, ev_msg = _evidence(base, n1, last, prev)
             if ev is True:

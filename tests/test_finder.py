@@ -17,6 +17,9 @@ from src.finder import (
 class TestFind(unittest.TestCase):
     def setUp(self):
         self.page = MagicMock()
+        # 2026-11-01 性能改动: find() 先做一次零等待探测(query_selector),
+        # 默认给 None 才能测到原来的等待循环; 快路径另有用例覆盖。
+        self.page.query_selector.return_value = None
 
     def test_first_selector_matches(self):
         locator_mock = MagicMock()
@@ -120,8 +123,10 @@ class TestWaitChatList(unittest.TestCase):
 
         wait_chat_list(self.page, tries=3, interval_ms=100)
 
-        self.assertEqual(self.page.evaluate.call_count, 3)
-        self.assertEqual(self.page.wait_for_timeout.call_count, 3)
+        # 性能改写(2026-11-01): 总预算 tries*interval_ms=300ms 不变, 但轮询粒度固定
+        # 250ms 且首拍立刻查(旧实现按 3 轮各固定睡 100ms)。故超时前恰好查 2 次。
+        self.assertEqual(self.page.evaluate.call_count, 2)
+        self.assertEqual(self.page.wait_for_timeout.call_count, 2)
 
     def test_evaluate_exception_handled(self):
         self.page.evaluate.side_effect = [Exception("error"), 2]
@@ -188,6 +193,30 @@ class TestPageRenderState(unittest.TestCase):
         sig = inspect.signature(wait_chat_list)
         self.assertEqual(sig.parameters["tries"].default, 30)
         self.assertEqual(sig.parameters["interval_ms"].default, 5000)
+
+
+class TestFindFastPath(unittest.TestCase):
+    """2026-11-01 性能改动: 命中时不空等 —— 一次 query_selector 即可返回。"""
+
+    def test_immediate_hit_skips_waiting(self):
+        page = MagicMock()
+        page.query_selector.return_value = MagicMock()
+        locator_mock = MagicMock()
+        page.locator.return_value.first = locator_mock
+
+        result = find(page, ["[data-test='a']"])
+
+        self.assertEqual(result, locator_mock)
+        page.wait_for_selector.assert_not_called()
+
+    def test_probe_exception_falls_back_to_waiting_loop(self):
+        page = MagicMock()
+        page.query_selector.side_effect = RuntimeError("boom")
+        page.wait_for_selector.return_value = None
+        with patch("src.finder.dump_page"):
+            result = find(page, ["[data-test='a']"])
+        self.assertIsNone(result)
+        page.wait_for_selector.assert_called_once()
 
 
 if __name__ == "__main__":
