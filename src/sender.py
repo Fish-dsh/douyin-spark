@@ -10,6 +10,11 @@ from .debug import dump_page
 from .finder import find
 
 try:
+    from . import events
+except ImportError:  # 以顶层模块方式加载时(src/ 在 sys.path 上)
+    import events  # type: ignore[no-redef]
+
+try:
     from . import vision
 except ImportError:  # 以顶层模块方式加载时(src/ 在 sys.path 上)
     import vision  # type: ignore[no-redef]
@@ -161,6 +166,40 @@ def _norm_tail(r) -> tuple:
     return None, "", ""
 
 
+_JS_LAST_BUBBLE_SELF = """
+() => {
+  let list = document.querySelector(
+    '[class*="messageMessageListlist"], [class*="messageMessageList"], [class*="MessageList"], [data-e2e*="message-list"]');
+  if (!list) return null;
+  let boxes = [...list.querySelectorAll(
+    '[class*="messageMessageBoxmessageBox"], [class*="messageMessageBox"], [class*="MessageBox"], [class*="bubble"]')];
+  if (!boxes.length) {
+    boxes = [...list.children].filter(e => (e.innerText || '').trim() || e.querySelector('img[alt], img[title]'));
+  }
+  if (!boxes.length) return null;
+  const box = boxes[boxes.length - 1];
+  const br = box.getBoundingClientRect();
+  const lr = list.getBoundingClientRect();
+  if (!br.width || !lr.width) return null;
+  return (br.x + br.width / 2) > (lr.x + lr.width / 2);
+}
+"""
+
+
+def last_bubble_is_self(page: Page):
+    """最后一条可见消息是否我方发出; 读不到返回 None。
+
+    2026-11-01 会话50: 续火花是**双方互发同一个表情**, 而表情层的成功判据是
+    「最后一条文本里含表情名」——好友回一个同样的表情也会命中。此函数只提供
+    旁证并写入事件, **不参与判定**(改判定会改变今晚的发送行为)。
+    """
+    try:
+        v = page.evaluate(_JS_LAST_BUBBLE_SELF)
+    except Exception:
+        return None
+    return v if isinstance(v, bool) else None
+
+
 def read_tail(page: Page) -> tuple:
     """读消息列表尾部证据; 任何异常都归一成 (None, "", "") 交由调用方降级处理。"""
     try:
@@ -256,15 +295,27 @@ def _click_geometry_send_button(page: Page) -> str:
     return ""
 
 
-def try_send_button_or_enter(page: Page) -> str:
+def try_send_button_or_enter(
+    page: Page, *, attempt: str | None = None, friend: str = ""
+) -> str:
     """触发发送; 返回做了什么的描述(调用方写进日志, 不再谎报「已发送」)。
 
     顺序: 几何定位(命中校验) → 具名选择器 → Enter 兜底。Enter 只作为最后手段,
     因为它在本项目历史上多次「按了但没发出」。
     """
+    aid = attempt or events.attempt_id()
     hit = _click_geometry_send_button(page)
     if hit:
         log(f"[发送] 已点击发送按钮(几何命中: {hit})")
+        events.emit(
+            "send_button",
+            "click",
+            "ok",
+            friend=friend,
+            attempt=aid,
+            verified=None,
+            extra={"via": "geometry"},
+        )
         return f"已点击发送按钮(几何 {hit})"
     for sel in SEND_BUTTON_SELECTORS:
         try:
@@ -272,39 +323,101 @@ def try_send_button_or_enter(page: Page) -> str:
             b.wait_for(state="visible", timeout=1500)
             b.click(timeout=2000)
             log(f"[发送] 已点击发送按钮(选择器: {sel})")
+            events.emit(
+                "send_button",
+                "click",
+                "ok",
+                friend=friend,
+                attempt=aid,
+                verified=None,
+                extra={"via": "selector", "sel": sel[:40]},
+            )
             return f"已点击发送按钮(选择器 {sel})"
         except Exception:
             continue
     log("[发送] 未找到发送按钮, 改用 Enter")
     page.keyboard.press("Enter")
+    events.emit(
+        "send_button",
+        "click",
+        "unknown",
+        friend=friend,
+        attempt=aid,
+        verified=None,
+        error_class="no_send_button",
+    )
     return "已按 Enter(未找到发送按钮, 未验证)"
 
 
-def send_message(page: Page, text: str):
+def send_message(
+    page: Page,
+    text: str,
+    *,
+    attempt: str | None = None,
+    parent: str | None = None,
+    friend: str = "",
+    account: str = "",
+):
     """发送一条消息; 返回 (是否已尝试发送, 生效策略描述)。
 
     优先使用 JS 注入 + 发送按钮点击(比 keyboard.type 更可靠, 尤其在表情按钮点击后焦点漂移的场景)。
+
+    attempt 由调用方与 confirm_send 共用 —— 同一次尝试里先 ok 后被验证否掉,
+    才统计得出 false_positive(谎报)。
     """
+    aid = attempt or events.attempt_id()
     # 先确保输入框可见可用
     box = find(page, INPUT_SELECTORS)
     if box is None:
+        events.emit(
+            "input",
+            "find_box",
+            "failed",
+            friend=friend,
+            account=account,
+            attempt=aid,
+            parent=parent,
+            error_class="no_input_box",
+        )
         return False, "未定位到输入框"
 
     # 策略A: JS 注入 + 发送按钮点击 (最可靠)
     try:
         result = page.evaluate(_JS_INJECT_AND_SEND, {"text": text})
+        events.emit(
+            "input",
+            "inject",
+            "ok" if result.get("ok") else "failed",
+            friend=friend,
+            account=account,
+            attempt=aid,
+            verified=None,
+            extra={
+                "btn_clicked": bool(result.get("btnClicked")),
+                "reason": result.get("reason"),
+            },
+        )
         if result.get("ok"):
             if result.get("btnClicked"):
                 log("[发送] 策略A 生效: JS注入+发送按钮点击")
                 return True, "策略A 生效: JS注入+发送按钮点击"
             log("[发送] 策略A 生效: JS注入+文本(input事件已触发)")
             # JS 找不到含「发送」文案的按钮是常态(纯图标), 走命中校验的几何点击
-            act = try_send_button_or_enter(page)
+            act = try_send_button_or_enter(page, attempt=aid, friend=friend)
             return True, f"策略A 生效: JS注入+{act}"
         else:
             log(f"[发送] 策略A JS注入失败: {result.get('reason', 'unknown')}")
     except Exception as exc:
         log(f"[发送] 策略A JS注入异常: {exc}")
+        events.emit(
+            "input",
+            "inject",
+            "failed",
+            friend=friend,
+            account=account,
+            attempt=aid,
+            error_class=type(exc).__name__,
+        )
 
     # 策略B: 点击输入框 + keyboard.type (兜底)
     try:
@@ -312,11 +425,30 @@ def send_message(page: Page, text: str):
         page.wait_for_timeout(200)
         log("[发送] 策略B: 已点击输入框, 开始键盘输入")
         page.keyboard.type(text, delay=30)
-        act = try_send_button_or_enter(page)
+        act = try_send_button_or_enter(page, attempt=aid, friend=friend)
         return True, f"策略B 生效: click + keyboard.type + {act}"
     except Exception as exc:
         log(f"[发送] 策略B 失败: {exc}")
+        events.emit(
+            "input",
+            "type",
+            "failed",
+            friend=friend,
+            account=account,
+            attempt=aid,
+            error_class=type(exc).__name__,
+        )
 
+    events.emit(
+        "text",
+        "send",
+        "failed",
+        friend=friend,
+        account=account,
+        attempt=aid,
+        verified=None,
+        error_class="strategy_ab_failed",
+    )
     return False, "策略A/B均失败"
 
 
@@ -350,7 +482,14 @@ def tail_evidence(before: tuple, page: Page) -> tuple:
 
 
 def confirm_send(
-    page: Page, text: str, retries: int = 5, baseline: tuple | None = None
+    page: Page,
+    text: str,
+    retries: int = 5,
+    baseline: tuple | None = None,
+    *,
+    attempt: str | None = None,
+    friend: str = "",
+    account: str = "",
 ):
     """发送后确认; 返回 (是否确认成功, 描述)。
 
@@ -361,7 +500,11 @@ def confirm_send(
     二者在「今晚一次都没发出去」时同样成立 → 假成功 → 火花断了没人知道。调用方应在
     动手前用 read_tail(page) 取基线传进来。无基线(老调用方/测试)时保持旧行为, 并在
     说明里标注降级, 让 strat_stats 看得见降级比例, 而不是把它当成验证过。
+
+    每个 return 前一行的 events.emit 是「凭什么认为发好了」的唯一机读证据;
+    verified=None 表示降级放行(不是验证过), False 表示确证没发出去。
     """
+    aid = attempt or events.attempt_id()
     # 首次检查前多等一会儿，给 DOM 更新时间
     page.wait_for_timeout(1500)
     for i in range(retries):
@@ -378,6 +521,16 @@ def confirm_send(
             if ev is None:
                 # 判据不足以证明新增 → 退回旧口径(不放行任何「读得到但没证据」的自信)
                 if empty and last and text in last:
+                    events.emit(
+                        "text",
+                        "verify",
+                        "ok",
+                        friend=friend,
+                        account=account,
+                        attempt=aid,
+                        verified=None,
+                        extra={"degraded": ev_msg, "text_match": True},
+                    )
                     return (
                         True,
                         (
@@ -386,11 +539,31 @@ def confirm_send(
                         ),
                     )
                 if empty:
+                    events.emit(
+                        "text",
+                        "verify",
+                        "ok",
+                        friend=friend,
+                        account=account,
+                        attempt=aid,
+                        verified=None,
+                        extra={"degraded": ev_msg, "text_match": False},
+                    )
                     return (
                         True,
                         f"确认成功(降级 {ev_msg}): 输入框已清空 (最新消息: {last[:30]!r})",
                     )
                 if last and text in last:
+                    events.emit(
+                        "text",
+                        "verify",
+                        "ok",
+                        friend=friend,
+                        account=account,
+                        attempt=aid,
+                        verified=None,
+                        extra={"degraded": ev_msg, "text_match": True},
+                    )
                     return (
                         True,
                         (
@@ -400,8 +573,28 @@ def confirm_send(
                     )
             elif ev is True:
                 if text in last:
+                    events.emit(
+                        "text",
+                        "verify",
+                        "ok",
+                        friend=friend,
+                        account=account,
+                        attempt=aid,
+                        verified=True,
+                        extra={"ev": ev_msg, "text_match": True},
+                    )
                     return True, f"确认成功: {ev_msg}, 文案相符"
                 if empty:
+                    events.emit(
+                        "text",
+                        "verify",
+                        "ok",
+                        friend=friend,
+                        account=account,
+                        attempt=aid,
+                        verified=True,
+                        extra={"ev": ev_msg, "text_match": False},
+                    )
                     return True, f"确认成功: {ev_msg}, 输入框已清空"
                 log(f"[确认] 已有新增消息但文案/输入框对不上: {ev_msg}")
             elif empty:
@@ -418,12 +611,40 @@ def confirm_send(
             else:
                 preview = last[:30] if last else "(空)"
                 log(f"[确认] {retries}次检查均未确认({ev_msg}) (最新消息: {preview!r})")
+                events.emit(
+                    "text",
+                    "verify",
+                    "failed",
+                    friend=friend,
+                    account=account,
+                    attempt=aid,
+                    verified=False,
+                    extra={"ev": ev_msg},
+                )
                 return False, f"未能确认发送 ({ev_msg}, 最新消息: {preview!r})"
         except Exception as exc:
             if i < retries - 1:
                 log(f"[确认] 第{i + 1}次检查异常: {exc}, 重试")
             else:
+                events.emit(
+                    "text",
+                    "verify",
+                    "failed",
+                    friend=friend,
+                    account=account,
+                    attempt=aid,
+                    error_class=type(exc).__name__,
+                )
                 return False, f"确认发送时出错: {exc}"
+    events.emit(
+        "text",
+        "verify",
+        "unknown",
+        friend=friend,
+        account=account,
+        attempt=aid,
+        error_class="timeout",
+    )
     return False, "确认发送超时"
 
 
@@ -655,11 +876,23 @@ def synthetic_click_row(page: Page, name: str):
         return None
 
 
-def send_sticker(page: Page, sticker_name: str) -> tuple:
+def send_sticker(
+    page: Page,
+    sticker_name: str,
+    *,
+    attempt: str | None = None,
+    parent: str | None = None,
+    friend: str = "",
+    account: str = "",
+) -> tuple:
     """发送抖音内置表情包; 返回 (是否已尝试, 生效策略描述)。
 
     流程: 找表情按钮 → 打开面板 → 等待内容加载 → 找指定表情 → 点击(自动发送)。
+
+    attempt/parent 用于结构化事件(2026-11-01 会话50): 同一好友的同一轮尝试共用
+    一个 attempt id, 上一层失败的 id 作为下一层的 parent, 才能算出「独立救回」。
     """
+    aid = attempt or events.attempt_id()
     JS_FIND_EMOJI_BTN = """() => {
         const editable = document.querySelector('[contenteditable="true"]');
         if (!editable) return null;
@@ -769,8 +1002,26 @@ def send_sticker(page: Page, sticker_name: str) -> tuple:
     try:
         btn = page.evaluate(JS_FIND_EMOJI_BTN)
         if not btn:
+            events.emit(
+                "sticker",
+                "find_button",
+                "failed",
+                friend=friend,
+                account=account,
+                attempt=aid,
+                error_class="no_emoji_btn",
+            )
             return False, "未找到表情按钮"
         log(f"[表情] 表情按钮: ({btn['x']},{btn['y']})")
+        events.emit(
+            "sticker",
+            "find_button",
+            "ok",
+            friend=friend,
+            account=account,
+            attempt=aid,
+            extra={"x": btn["x"], "y": btn["y"]},
+        )
         page.mouse.click(btn["x"], btn["y"])
 
         # 面板打开等待: 循环内一检测到即 break, 故加大上限只影响「本会失败」的场景,
@@ -778,11 +1029,22 @@ def send_sticker(page: Page, sticker_name: str) -> tuple:
         # 抢救刚挂载的面板, 其工具栏初始化更慢, 表情面板在点击后 >3s 才渲染出
         # (截图证实最终打开且 续火花 表情可见), 旧 6×500ms 窗口过早判失败退到文字兜底,
         # 而兜底又因面板此时刚弹出发起 Enter 被拦截 → 假发送。放宽到 12×500ms=6s。
+        opened = False
         for _ in range(12):
             page.wait_for_timeout(500)
             if page.evaluate(JS_PANEL_VISIBLE):
+                opened = True
                 break
-        else:
+        if not opened:
+            events.emit(
+                "sticker",
+                "open_panel",
+                "failed",
+                friend=friend,
+                account=account,
+                attempt=aid,
+                error_class="panel_not_open",
+            )
             return False, "表情面板未打开"
 
         try:
@@ -792,10 +1054,28 @@ def send_sticker(page: Page, sticker_name: str) -> tuple:
                 timeout=5000,
             )
         except Exception:
+            events.emit(
+                "sticker",
+                "load_panel",
+                "failed",
+                friend=friend,
+                account=account,
+                attempt=aid,
+                error_class="panel_content_timeout",
+            )
             return False, "表情面板内容未加载"
 
         target = page.evaluate(JS_FIND_STICKER, sticker_name)
         if "error" in target:
+            events.emit(
+                "sticker",
+                "find_item",
+                "failed",
+                friend=friend,
+                account=account,
+                attempt=aid,
+                error_class=target.get("error"),
+            )
             if target.get("error") == "sticker_occluded":
                 at = target.get("at") or {}
                 return False, (
@@ -804,11 +1084,31 @@ def send_sticker(page: Page, sticker_name: str) -> tuple:
                 )
             return False, f"表情面板中未找到『{sticker_name}』"
         log(f"[表情] 目标表情: ({target['x']},{target['y']})")
+        events.emit(
+            "sticker",
+            "find_item",
+            "ok",
+            friend=friend,
+            account=account,
+            attempt=aid,
+            extra={"x": target["x"], "y": target["y"]},
+        )
 
         # 基线必须在**点击表情之前**取: 文案固定为「续火花」, 昨晚那条表情还挂在列表
         # 尾部, 只比文本会把残留读成本次发送。
         base = read_tail(page)
         page.mouse.click(target["x"], target["y"])
+        # 点击本身不是证据(没抛异常≠发出去了), verified 只能是 None
+        events.emit(
+            "sticker",
+            "click_item",
+            "ok",
+            friend=friend,
+            account=account,
+            attempt=aid,
+            verified=None,
+            extra={"x": target["x"], "y": target["y"], "n0": base[0]},
+        )
 
         # 点击表情后抖音自动发送并关闭面板。确认信号(2026-10-07 审计后重排):
         # 1) 有「新增气泡/尾部窗口移动」的硬证据 -> 明确成功(最强)
@@ -823,15 +1123,54 @@ def send_sticker(page: Page, sticker_name: str) -> tuple:
             ev, ev_msg = _evidence(base, n1, last, prev)
             if ev is True:
                 if sticker_name in last or page.evaluate(JS_PANEL_CLOSED):
+                    events.emit(
+                        "sticker",
+                        "verify",
+                        "ok",
+                        friend=friend,
+                        account=account,
+                        attempt=aid,
+                        verified=True,
+                        extra={
+                            "ev": ev_msg,
+                            "bubble": n1,
+                            "text_match": sticker_name in last,
+                            "last_is_self": last_bubble_is_self(page),
+                        },
+                    )
                     return True, f"表情已发送: {sticker_name} ({ev_msg})"
                 continue
             if ev is None:
                 if sticker_name in last:
+                    events.emit(
+                        "sticker",
+                        "verify",
+                        "ok",
+                        friend=friend,
+                        account=account,
+                        attempt=aid,
+                        verified=None,
+                        extra={
+                            "degraded": ev_msg,
+                            "text_match": True,
+                            "last_is_self": last_bubble_is_self(page),
+                        },
+                    )
                     return (
                         True,
                         f"表情已发送(降级 {ev_msg}): {sticker_name} (最新消息匹配 {last[:30]!r})",
                     )
                 if page.evaluate(JS_PANEL_CLOSED):
+                    events.emit(
+                        "sticker",
+                        "verify",
+                        "ok",
+                        friend=friend,
+                        account=account,
+                        attempt=aid,
+                        verified=None,
+                        extra={"degraded": ev_msg},
+                    )
                     return (
                         True,
                         f"表情已发送(降级 {ev_msg}): {sticker_name} (面板已关闭, 抖音自动发送)",
@@ -841,12 +1180,42 @@ def send_sticker(page: Page, sticker_name: str) -> tuple:
                 # 不立即返回: 新气泡可能渲染滞后, 用满本轮窗口再下结论。
                 closed_no_ev = ev_msg
         if closed_no_ev is not None:
+            # 证据可读且零新增 = 确证没发出去(表情点了个空)
+            events.emit(
+                "sticker",
+                "verify",
+                "failed",
+                friend=friend,
+                account=account,
+                attempt=aid,
+                verified=False,
+                extra={"ev": closed_no_ev},
+            )
             return False, f"表情面板已关闭但{closed_no_ev}, 判未发送"
+        # 面板没关、窗口用尽: 分不清「没发出」与「发出但面板没关」→ unknown 更诚实
+        events.emit(
+            "sticker",
+            "verify",
+            "unknown",
+            friend=friend,
+            account=account,
+            attempt=aid,
+            verified=None,
+        )
         return (
             False,
             f"表情面板未关闭, 发送可能失败 (最新消息 {read_tail(page)[1][:30]!r})",
         )
     except Exception as exc:
+        events.emit(
+            "sticker",
+            "verify",
+            "failed",
+            friend=friend,
+            account=account,
+            attempt=aid,
+            error_class=type(exc).__name__,
+        )
         return False, f"表情发送异常: {exc}"
 
 
@@ -868,7 +1237,15 @@ _JS_SET_BOX_TEXT = """(text) => {
 }"""
 
 
-def cv_send_fallback(page: Page, text: str, name: str):
+def cv_send_fallback(
+    page: Page,
+    text: str,
+    name: str,
+    *,
+    attempt: str | None = None,
+    parent: str | None = None,
+    account: str = "",
+):
     """Emergency Visual Fallback: 表情+文字各层全部失败后, 用 OpenCV 定位红色↑
     发送按钮抢救一次点击。只走「本来就已失败」的路径, 不改变任何现有层顺序。
 
@@ -878,11 +1255,30 @@ def cv_send_fallback(page: Page, text: str, name: str):
     返回 (发送已确认, 说明); 统计行 [cv_fallback] used/found/clicked/verified
     供 strat_stats 判健康度(找到多验证少 → 立即禁用本层)。
     """
+    aid = attempt or events.attempt_id()
     stats = {"used": 1, "found": 0, "clicked": 0, "verified": 0}
 
-    def _done(detail: str) -> None:
+    def _done(
+        detail: str,
+        result: str = "failed",
+        verified: bool | None = None,
+        error_class: str | None = None,
+    ) -> None:
         fields = " ".join(f"{k}={v}" for k, v in stats.items())
         log(f"[cv_fallback] {fields} detail={detail}")
+        # 7 个出口都汇到这一处: 只打一行, 不逐候选灌事件
+        events.emit(
+            "vision",
+            "cv_fallback",
+            result,
+            friend=name,
+            account=account,
+            attempt=aid,
+            parent=parent,
+            verified=verified,
+            error_class=error_class,
+            extra={**stats, "detail": detail[:60]},
+        )
 
     def _clear() -> None:
         try:
@@ -927,7 +1323,12 @@ def cv_send_fallback(page: Page, text: str, name: str):
         ok_id, id_detail = verify_chat_opened(page, name)
         if not ok_id:
             _clear()
-            _done(f"identity_conflict:{id_detail[:40]}")
+            _done(
+                f"identity_conflict:{id_detail[:40]}",
+                "failed",
+                True,
+                "identity_conflict",
+            )
             return False, "视觉兜底: 点击前身份复核未通过, 放弃"
         page.mouse.click(cand["x"], cand["y"])
         stats["clicked"] = 1
@@ -937,10 +1338,18 @@ def cv_send_fallback(page: Page, text: str, name: str):
             _clear()
         _done(
             f"cand=({cand['x']},{cand['y']}) conf={cand['conf']} "
-            f"area={cand['area']} {detail[:40]}"
+            f"area={cand['area']} {detail[:40]}",
+            "ok" if okc else "failed",
+            okc,
+            None if okc else "not_confirmed",
         )
         return okc, f"视觉兜底点击({'确认' if okc else '未确认'}): {detail}"
     except Exception as exc:
         _clear()
-        _done(f"exception:{type(exc).__name__}:{exc}")
+        _done(
+            f"exception:{type(exc).__name__}:{exc}",
+            "failed",
+            None,
+            type(exc).__name__,
+        )
         return False, f"视觉兜底异常: {exc}"

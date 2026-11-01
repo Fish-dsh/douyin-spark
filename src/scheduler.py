@@ -15,7 +15,7 @@ from playwright.sync_api import sync_playwright
 
 from logutil import _offline_entry, log
 
-from . import recovery, streak_history
+from . import events, recovery, streak_history
 from .config import (
     CHAT_URL,
     DEFAULT_BROWSER_RECYCLE_MB,
@@ -77,7 +77,22 @@ def _heartbeat_filename() -> str:
 _HEARTBEAT_FILE = RUNTIME_DIR / _heartbeat_filename()
 
 
+# 心跳的"身份"字段(2026-11-01 会话50, 外部评审两轮之后): 只有 stage/账号/时间时,
+# 上一轮留下的心跳与这一轮完全无法区分 —— 任何读者都会把旧心跳当成"新任务还活着"。
+# task_id 由 run() 启动时生成, 心跳与 events 模块共用同一个值; seq 在同一轮内递增,
+# 用来判断"心跳在新, 但一步没往前走"(卡死) 与 "心跳根本没更新"(没跑) 是两回事。
+_TASK_ID = ""
+_HB_SEQ = 0
+_HB_STAGE = ""
+_HB_STAGE_TS = 0.0
+
+
 def _heartbeat(stage: str, account: str = "", friend: str = "") -> None:
+    global _HB_SEQ, _HB_STAGE, _HB_STAGE_TS
+    if stage != _HB_STAGE:
+        _HB_STAGE = stage
+        _HB_STAGE_TS = time.time()
+    _HB_SEQ += 1
     try:
         tmp = _HEARTBEAT_FILE.with_suffix(".tmp")
         tmp.parent.mkdir(parents=True, exist_ok=True)
@@ -86,7 +101,10 @@ def _heartbeat(stage: str, account: str = "", friend: str = "") -> None:
                 {
                     "ts": time.time(),
                     "iso": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    "task_id": _TASK_ID,
+                    "seq": _HB_SEQ,
                     "stage": stage,
+                    "stage_start_ts": _HB_STAGE_TS,
                     "account": account,
                     "friend": friend,
                 },
@@ -191,7 +209,9 @@ def _fmt_duration(sec: float) -> str:
     return f"{int(m)}m{s:.1f}s"
 
 
-def _heal_after_send_failure(fname: str, ai_healed: bool, page=None) -> bool:
+def _heal_after_send_failure(
+    fname: str, ai_healed: bool, page=None, *, parent: str | None = None
+) -> bool:
     """发送/确认链路失败(返回 fail 而非抛异常)时补一次本地恢复判定。
 
     这是 except 分支的盲区: 抖音改版若导致"点了没发出去""发到错的地方"等
@@ -210,7 +230,7 @@ def _heal_after_send_failure(fname: str, ai_healed: bool, page=None) -> bool:
         except Exception as exc:
             log(f"【{fname}】发送失败后截图失败(继续无截图自愈): {exc}")
     log(f"【{fname}】发送未确认(非异常路径), 触发本地恢复判定")
-    return bool(
+    ret = bool(
         self_heal(
             "process_friend",
             f"发送未确认: {fname}",
@@ -218,6 +238,18 @@ def _heal_after_send_failure(fname: str, ai_healed: bool, page=None) -> bool:
             screenshot_path=shot,
         )
     )
+    # 自愈只做分类, 修没修好要看重跑 —— 所以 verified 恒为 None
+    events.emit(
+        "heal",
+        "classify",
+        "ok" if ret else "failed",
+        friend=fname,
+        attempt=events.attempt_id(),
+        parent=parent,
+        verified=None,
+        extra={"retry": ret, "reason": "send_unconfirmed"},
+    )
+    return ret
 
 
 def _worth_local_retry(failure_msg: str) -> bool:
@@ -259,10 +291,22 @@ def _recycle_if_low_memory(shared_browser, threshold_mb: float):
     return None, True
 
 
-def process_friend(page, account: dict, name: str, dry_run: bool) -> tuple[str, bool]:
+def process_friend(
+    page, account: dict, name: str, dry_run: bool, *, parent: str | None = None
+) -> tuple[str, bool]:
     """处理单个好友; 返回 (状态, 是否已发送)。状态: ok / fail / logged_out"""
     acc_name = account.get("name", "?") if isinstance(account, dict) else "?"
+    # a0 是本好友这一轮的根 attempt: 表情→文字→视觉→自愈重跑 全部挂在它下面
+    a0 = parent or events.attempt_id()
     log(f"======== 处理好友: {name} (账号 {acc_name}) ========")
+    events.emit(
+        "task",
+        "friend_start",
+        "ok",
+        friend=name,
+        account=acc_name,
+        attempt=a0,
+    )
     log(f"[debug] process_friend 开始: {name}")
     _heartbeat(f"friend_start:{name}", acc_name, name)
     _t0 = time.monotonic()
@@ -354,6 +398,17 @@ def process_friend(page, account: dict, name: str, dry_run: bool) -> tuple[str, 
     # 身份核对: 骨架期(读不到)先复检再裁决, 见 sender.verify_chat_opened_ready。
     ok_id, id_detail = verify_chat_opened_ready(page, name)
     log(f"[核对] {id_detail}")
+    events.emit(
+        "identity",
+        "verify",
+        "ok" if ok_id else "failed",
+        friend=name,
+        account=acc_name,
+        attempt=a0,
+        verified=True if "confirmed" in id_detail else None,
+        error_class=None if ok_id else "identity_conflict",
+        extra={"detail": id_detail[:80]},
+    )
     if not ok_id:
         log(f"[失败] 『{name}』发送前身份核对未通过, 跳过(不盲发)")
         log(
@@ -363,8 +418,26 @@ def process_friend(page, account: dict, name: str, dry_run: bool) -> tuple[str, 
 
     # 固定发送"续火花": 优先表情包, 失败以文字兜底。
     log(f"[发送] 模式: 表情包 ({SEND_STICKER})")
-    sent, method = send_sticker(page, SEND_STICKER)
+    a_sticker = events.attempt_id()
+    sent, method = send_sticker(
+        page,
+        SEND_STICKER,
+        attempt=a_sticker,
+        parent=a0,
+        friend=name,
+        account=acc_name,
+    )
     log(f"[发送] 生效策略: {method}")
+    events.emit(
+        "sticker",
+        "send",
+        "ok" if sent else "failed",
+        friend=name,
+        account=acc_name,
+        attempt=a_sticker,
+        parent=a0,
+        extra={"method": method[:60]},
+    )
     if sent:
         log(
             f"[timing] process_friend({name}) 耗时 {_fmt_duration(time.monotonic() - _t0)}"
@@ -378,10 +451,37 @@ def process_friend(page, account: dict, name: str, dry_run: bool) -> tuple[str, 
     # 没证实), 若用更早的基线, 那条表情气泡会被文字确认当成「我这条的新增证据」→ 假成功。
     base = read_tail(page)
     log(f"[确认] 文字层基线: 气泡数={base[0]}, 尾部={base[1][:24]!r}")
-    sent, method = send_message(page, SEND_STICKER)
+    a_text = events.attempt_id()
+    sent, method = send_message(
+        page,
+        SEND_STICKER,
+        attempt=a_text,
+        parent=a_sticker,
+        friend=name,
+        account=acc_name,
+    )
     log(f"[发送] 生效策略: {method}, sent={sent}")
-    okc, detail = confirm_send(page, SEND_STICKER, baseline=base)
+    okc, detail = confirm_send(
+        page,
+        SEND_STICKER,
+        baseline=base,
+        attempt=a_text,
+        friend=name,
+        account=acc_name,
+    )
     log(f"[确认] {detail}")
+    # 与 confirm_send 共用 a_text: 先报 ok 又被否掉 = false_positive(谎报)
+    events.emit(
+        "text",
+        "send",
+        "ok" if (sent and okc) else "failed",
+        friend=name,
+        account=acc_name,
+        attempt=a_text,
+        parent=a_sticker,
+        verified=okc or None,
+        extra={"strategy_sent": sent, "confirmed": okc},
+    )
     log(f"[debug] confirm_send 返回 okc={okc}, detail={detail}")
     if sent and okc:
         log(
@@ -391,7 +491,10 @@ def process_friend(page, account: dict, name: str, dry_run: bool) -> tuple[str, 
     log(f"[失败] 『{name}』发送未确认成功")
     # Emergency Visual Fallback: 表情+文字各发送层全失败(=本来就要失败)时,
     # OpenCV 定位红色↑按钮抢救一次。正常好友不经过这里, 零回归。
-    ok_cv, cv_detail = cv_send_fallback(page, SEND_STICKER, name)
+    a_cv = events.attempt_id()
+    ok_cv, cv_detail = cv_send_fallback(
+        page, SEND_STICKER, name, attempt=a_cv, parent=a_text, account=acc_name
+    )
     if ok_cv:
         log(f"[发送] 视觉兜底救回: {cv_detail}")
         log(
@@ -953,7 +1056,11 @@ def run() -> None:
         # rc=4 = 本次跳过(已有实例持锁); run_cron.sh 对其单独分支, 不重试、不计成功。
         log("[skip] 未获得 PID 锁(另一实例持锁), 以 rc=4 退出")
         sys.exit(4)
+    global _TASK_ID, _HB_SEQ
+    _TASK_ID = events.start_task()
+    _HB_SEQ = 0
     _heartbeat("run_start")
+    events.emit("task", "start", "ok", extra={"argv": sys.argv[1:]})
     try:
         rng = random.Random()
         if args.force or args.no_jitter:
@@ -1004,6 +1111,18 @@ def run() -> None:
                     f"【账号 {account.get('name', idx)} 未配置 account/password 且无登录态, 跳过】"
                 )
         log(f"[timing] 本次运行总耗时 {_fmt_duration(time.monotonic() - _t0_run)}")
+        # 任务收尾事件(2026-11-01 会话50): 记下可用内存最低值——以前没人记,
+        # 周报只能写"内存未采集"。available_mb() 读不到时返回 None, 事件里如实留空。
+        _mem = available_mb()
+        events.emit(
+            "task",
+            "end",
+            "failed" if worst_rc else "ok",
+            extra={
+                "mem_available_mb": round(_mem, 1) if _mem is not None else None,
+                "rc": worst_rc,
+            },
+        )
         if worst_rc:
             sys.exit(worst_rc)
     finally:
