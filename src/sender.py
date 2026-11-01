@@ -228,6 +228,40 @@ _JS_INJECT_AND_SEND = """
   if (!inserted || !(box.textContent || '').includes(text)) {
     box.textContent = text;
   }
+  // 2026-11-01 板端实测: 注入后输入框里会多出一个前导换行, 发出去气泡开头空一行
+  // (消息原文是 "\n续火花"), 看起来像空白消息。这里把首尾的空 <br>/空块/纯空白
+  // 文本节点清掉 —— 只动首尾, 不碰正文, 也不改任何判定(confirm 用的 innerText.trim()
+  // 本来就忽略首尾空白, 所以行为不变, 只是气泡变整齐)。
+  const trimEdge = () => {
+    for (let i = 0; i < 8; i++) {
+      const f = box.firstChild;
+      if (!f) break;
+      if (f.nodeName === 'BR') { box.removeChild(f); continue; }
+      if (f.nodeType === 3 && !String(f.textContent || '').trim()) { box.removeChild(f); continue; }
+      if (f.nodeType === 1 && !(f.textContent || '').trim() && !f.querySelector('img')) {
+        box.removeChild(f);
+        continue;
+      }
+      break;
+    }
+    for (let i = 0; i < 8; i++) {
+      const l = box.lastChild;
+      if (!l) break;
+      if (l.nodeName === 'BR') { box.removeChild(l); continue; }
+      if (l.nodeType === 3 && !String(l.textContent || '').trim()) { box.removeChild(l); continue; }
+      if (l.nodeType === 1 && !(l.textContent || '').trim() && !l.querySelector('img')) {
+        box.removeChild(l);
+        continue;
+      }
+      break;
+    }
+  };
+  trimEdge();
+  // 清空首尾空行后必须复核: 正文还在才继续, 否则退回直接写 textContent
+  // (宁可气泡难看, 也不能把要发的字弄丢)。
+  if (!(box.innerText || '').replace(/\u200b/g, '').includes(text)) {
+    box.textContent = text;
+  }
   // 触发 input 事件(抖音依赖此事件更新内部状态)
   box.dispatchEvent(new Event('input', { bubbles: true }));
   box.dispatchEvent(new Event('change', { bubbles: true }));
@@ -322,6 +356,22 @@ def try_send_button_or_enter(
             b = page.locator(sel).first
             b.wait_for(state="visible", timeout=1500)
             b.click(timeout=2000)
+            # 2026-11-01: 具名选择器点下去不一定真发出去(板端探针实测: 点完输入框
+            # 还留着文字, 消息列表也不变)。用「输入框是否被清空」复核, 没清空就关掉
+            # 可能被误打开的弹层, 交给下一个候选/Enter —— 宁可多试一步, 不谎报已发送。
+            page.wait_for_timeout(700)
+            try:
+                cleared = page.evaluate(_JS_BOX_EMPTY)
+            except Exception:
+                cleared = True
+            if not cleared:
+                log(f"[发送] 点击 {sel} 后输入框未清空, 视为未生效, 试下一个候选")
+                try:
+                    page.keyboard.press("Escape")
+                except Exception:
+                    pass
+                page.wait_for_timeout(300)
+                continue
             log(f"[发送] 已点击发送按钮(选择器: {sel})")
             events.emit(
                 "send_button",
