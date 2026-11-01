@@ -547,6 +547,22 @@ class TestVerifyChatOpenedReady(unittest.TestCase):
         self.assertIn("已复检 2 次", detail)
         self.assertEqual(self.page.evaluate.call_count, 3)
 
+    def test_strict_skeleton_blocks(self):
+        """复用上一个好友的页面时: 读不到 = 右栏可能还是上一位(半渲染瞬间),
+        放行等于把消息发给不确定的人, 所以 strict 下必须拦。"""
+        self.page.evaluate.return_value = self.SKELETON
+        ok, detail = verify_chat_opened_ready(self.page, "好友J", strict=True)
+        self.assertFalse(ok)
+        self.assertIn("不放行", detail)
+
+    def test_strict_confirmed_still_passes(self):
+        """strict 只收紧「读不到」, 确认过的会话照常放行(正常好友零额外耗时)。"""
+        self.page.evaluate.return_value = self.CONFIRMED
+        ok, detail = verify_chat_opened_ready(self.page, "好友J", strict=True)
+        self.assertTrue(ok)
+        self.assertIn("确认", detail)
+        self.assertEqual(self.page.evaluate.call_count, 1)
+
 
 class TestCvSendFallback(unittest.TestCase):
     """Emergency Visual Fallback: 定位→验证→点击→确认 的闸链与降级。"""

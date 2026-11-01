@@ -332,9 +332,16 @@ def _page_usable(page) -> bool:
         return False
 
 
+# 复用页面时对身份核对的严格度(见 process_friend 内注释); 默认 False = 原语义
+_IDENTITY_STRICT = False
+
+
 def process_friend(
     page, account: dict, name: str, dry_run: bool, *, parent: str | None = None
 ) -> tuple[str, bool]:
+    # 复用上一个好友的页面时, 身份核对「读不到」不许放行: 右栏可能还是上一位,
+    # 半渲染瞬间放行 = 把消息发给不确定的人。由 _send_phase 按本轮是否复用设置。
+    strict_identity = _IDENTITY_STRICT
     """处理单个好友; 返回 (状态, 是否已发送)。状态: ok / fail / logged_out"""
     acc_name = account.get("name", "?") if isinstance(account, dict) else "?"
     # a0 是本好友这一轮的根 attempt: 表情→文字→视觉→自愈重跑 全部挂在它下面
@@ -449,7 +456,7 @@ def process_friend(
             return "fail", False
 
     # 身份核对: 骨架期(读不到)先复检再裁决, 见 sender.verify_chat_opened_ready。
-    ok_id, id_detail = verify_chat_opened_ready(page, name)
+    ok_id, id_detail = verify_chat_opened_ready(page, name, strict=strict_identity)
     log(f"[核对] {id_detail}")
     events.emit(
         "identity",
@@ -475,7 +482,9 @@ def process_friend(
                 )
             except Exception:
                 log("[重试] 合成点击后仍无会话面板")
-            ok_id, id_detail = verify_chat_opened_ready(page, name)
+            ok_id, id_detail = verify_chat_opened_ready(
+                page, name, strict=strict_identity
+            )
             log(f"[重试] 复检: {id_detail}")
 
     if not ok_id:
@@ -804,6 +813,7 @@ def _send_phase(p2, cfg, account, state: dict, pending: list[str], dry_run: bool
             fb = fctx = fpage = None
             keep_page = False
             try:
+                global _IDENTITY_STRICT
                 if (
                     _page_reuse
                     and reuse
@@ -813,15 +823,25 @@ def _send_phase(p2, cfg, account, state: dict, pending: list[str], dry_run: bool
                     and _page_usable(cached[2])
                 ):
                     fb, fctx, fpage = cached
+                    _IDENTITY_STRICT = True
                     log(
                         f"[perf] 复用上一个好友的会话页面(已用 {page_uses}/{_page_reuse_max})"
                     )
                 else:
+                    # 评审指出的真泄漏: 保留页被丢弃时必须关闭它的 context,
+                    # 否则每丢弃一次就漏一个 context(页面+WS+DOM) 在 1.5G 板子上累积。
+                    if cached is not None:
+                        log("[perf] 保留页不再复用, 先关闭它的会话上下文")
+                        try:
+                            close_session(None if reuse else cached[0], cached[1])
+                        except Exception as exc:
+                            log(f"[perf] 关闭保留页失败(忽略): {exc}")
+                        cached = None
+                    _IDENTITY_STRICT = False
                     fb, fctx, fpage = open_session(
                         p2, cfg, account, browser=shared_browser
                     )
                     page_uses = 0
-                    cached = None
                 if reuse and shared_browser is None:
                     shared_browser = fb
                 status, sent = process_friend(fpage, account, fname, dry_run)

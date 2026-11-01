@@ -866,7 +866,7 @@ def verify_chat_opened(page: Page, name: str) -> tuple:
 
 
 def verify_chat_opened_ready(
-    page: Page, name: str, retries: int = 2, wait_ms: int = 4000
+    page: Page, name: str, retries: int = 2, wait_ms: int = 4000, strict: bool = False
 ) -> tuple:
     """发送主链路的身份核对: 结论不稳定就先复检, 尽量拿到可判定的结论。
 
@@ -874,6 +874,10 @@ def verify_chat_opened_ready(
     拦下发送**的判决, 所以它必须是连续两读都成立 —— 半渲染的面板(消息区已有文本、标题栏
     昵称还没挂上)不该变成漏发。confirmed 首读即放行, 正常好友零额外耗时。
     终态语义与 verify_chat_opened 一致(只有 conflict 拦截), 不新增中止分支。
+
+    strict=True 时「读不到」也拦截: 用于**复用上一个好友页面**的场合 —— 那时右栏
+    可能还挂着上一位的会话, 「读不到」正是半渲染瞬间, 放行等于把消息发给不确定的人。
+    全新页面的路径保持放行(昨夜 9/9 已验证), 由调用方决定是否 strict。
     """
     state, detail = _identity_state(page, name)
     waited = 0
@@ -886,6 +890,8 @@ def verify_chat_opened_ready(
     if state == "conflict":
         return False, f"{detail}, 复检后仍判冲突, 拦截发送"
     extra = f"(已复检 {waited} 次仍未渲染)" if waited else ""
+    if strict:
+        return False, f"{detail}, 无法判定, 复用页面下不放行{extra}"
     return True, f"{detail}, 无法判定, 放行{extra}"
 
 
