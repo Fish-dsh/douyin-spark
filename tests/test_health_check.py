@@ -758,12 +758,23 @@ class TestRotatedLog(unittest.TestCase):
     def setUp(self):
         self.tmpdir = tempfile.TemporaryDirectory()
         self.root = Path(self.tmpdir.name)
-        self.old = (health_check.LOG_FILE, health_check.STATE_FILE)
+        self.old = (
+            health_check.LOG_FILE,
+            health_check.STATE_FILE,
+            health_check.CONFIG_FILE,
+        )
         health_check.LOG_FILE = self.root / "spark.log"
         health_check.STATE_FILE = self.root / "state.json"
+        # 必须指向不存在的路径: 板子上真 config.json 声明了两个账号, 不隔离就会
+        # 按「逐账号收尾」判 13800000002 缺失 -> 在板子上跑单测时用例假失败。
+        health_check.CONFIG_FILE = self.root / "config.json"
 
     def tearDown(self):
-        (health_check.LOG_FILE, health_check.STATE_FILE) = self.old
+        (
+            health_check.LOG_FILE,
+            health_check.STATE_FILE,
+            health_check.CONFIG_FILE,
+        ) = self.old
         self.tmpdir.cleanup()
 
     def test_rotated_log_still_counts(self):
