@@ -57,7 +57,10 @@ _HEALABLE_ERRORS = (TimeoutError, OSError, ConnectionError, BrokenPipeError)
 
 # 拟人化节奏(2026-10-05): 原先好友之间零间隔连发、整轮只在开头抖 0-5 分钟,
 # 是"定时批量任务"的强特征。改为好友间随机停顿, 起始抖动放宽到 30 分钟。
-_SEND_GAP_RANGE = (3.0, 15.0)  # 好友之间的随机停顿(秒)
+_SEND_GAP_RANGE = (0.5, 1.2)  # 好友之间的随机停顿(秒)
+# 2026-11-01: 原 3.0–15.0s(平均 9s/好友, 一晚 9 个好友≈2 分钟)。用户判断
+# 这个节奏给得过多: 真人连着点几个「续火花」本来就是一两秒一个, 9s 反而
+# 不像人。改为 0.5–1.2s; 需要回退用环境变量 SPARK_SEND_GAP="3,15"。
 _START_JITTER_MAX = 1800  # 每轮起始随机抖动上限(秒)
 
 _PID_FILE = None  # type: ignore[assignment]
@@ -291,6 +294,44 @@ def _recycle_if_low_memory(shared_browser, threshold_mb: float):
     return None, True
 
 
+def _panel_wait_ms() -> int:
+    """可信点击后等待会话面板挂载的首段预算(毫秒); SPARK_PANEL_WAIT_MS 可覆盖。"""
+    try:
+        v = int(os.environ.get("SPARK_PANEL_WAIT_MS", "2500"))
+    except ValueError:
+        return 2500
+    return v if 500 <= v <= 15000 else 2500
+
+
+def _send_gap_range() -> tuple[float, float]:
+    """好友间停顿区间; SPARK_SEND_GAP="min,max" 可覆盖(非法值回退默认)。"""
+    raw = os.environ.get("SPARK_SEND_GAP", "").strip()
+    if raw:
+        parts = raw.split(",")
+        if len(parts) == 2:
+            try:
+                lo, hi = float(parts[0]), float(parts[1])
+                if 0 <= lo <= hi:
+                    return (lo, hi)
+            except ValueError:
+                pass
+    return _SEND_GAP_RANGE
+
+
+def _page_usable(page) -> bool:
+    """跨好友复用的门槛: 页面没关、仍在聊天页且会话列表已就绪。
+
+    任何一个条件不满足都退回「重开会话」——复用只是省掉重复加载, 不允许
+    把上一轮的不确定状态带进下一个好友。
+    """
+    try:
+        if page is None or page.is_closed():
+            return False
+        return chat_page_ready(page)
+    except Exception:
+        return False
+
+
 def process_friend(
     page, account: dict, name: str, dry_run: bool, *, parent: str | None = None
 ) -> tuple[str, bool]:
@@ -377,6 +418,9 @@ def process_friend(
         )
         return "ok", False
 
+    # 性能(2026-11-01): 首段等待 15s 太长。板端实测(下午探针)可信点击有时根本
+    # 不打开面板, 而合成点击 1s 内就能打开 —— 白等 12.5s/好友。改为首段 2.5s
+    # (SPARK_PANEL_WAIT_MS 可调), 未挂载立刻合成点击抢救, 第二段仍等 15s。
     # 2026-10-06 好友A事故: 点击列表项同秒即返回, 会话面板(含消息输入框)可能尚未
     # 挂载; 直接发送会误把顶部搜索框 input[type=text] 当输入框, 字打进搜索框假发送。
     # 故先等消息输入框(唯一的 contenteditable)可见再走发送链路。
@@ -385,7 +429,7 @@ def process_friend(
     # 快速失败(不盲发: 无面板必败, 盲发只会烧重试预算并留下假发送风险)。
     try:
         page.wait_for_selector(
-            '[contenteditable="true"]', state="visible", timeout=15000
+            '[contenteditable="true"]', state="visible", timeout=_panel_wait_ms()
         )
     except Exception:
         hit = synthetic_click_row(page, name)
@@ -418,6 +462,22 @@ def process_friend(
         error_class=None if ok_id else "identity_conflict",
         extra={"detail": id_detail[:80]},
     )
+    if not ok_id:
+        # 性能(2026-11-01): 复用页面时, 上一个好友的会话面板可能还挂在右栏,
+        # 此时可信点击没生效 → 身份核对看到的是"上一个好友" → 判冲突。板端探针
+        # 实测合成点击能可靠切换会话, 故冲突时先抢救一次(最多一次, 不循环)。
+        hit = synthetic_click_row(page, name)
+        if hit:
+            log(f"[重试] 身份核对未通过, 已向会话行合成点击 {hit}, 再复检一次")
+            try:
+                page.wait_for_selector(
+                    '[contenteditable="true"]', state="visible", timeout=8000
+                )
+            except Exception:
+                log("[重试] 合成点击后仍无会话面板")
+            ok_id, id_detail = verify_chat_opened_ready(page, name)
+            log(f"[重试] 复检: {id_detail}")
+
     if not ok_id:
         log(f"[失败] 『{name}』发送前身份核对未通过, 跳过(不盲发)")
         log(
@@ -715,9 +775,21 @@ def _send_phase(p2, cfg, account, state: dict, pending: list[str], dry_run: bool
     skipped_names: list[str] = []
     _t0 = time.monotonic()
     log(f"[debug] 开始发送阶段, pending={pending}, state.sent={state['sent']}")
+    # 性能(2026-11-01): 旧实现每个好友都新建 context + 整页加载 /chat
+    # (板端实测约 30s/好友, 9 个好友就是 4-5 分钟)。会话列表本身靠 WS 实时
+    # 更新, 同一账号内没有重开的必要; 但也不能无限复用(DOM 会增长), 因此
+    # 上限默认 3 个好友共用一个页面, 且只有「干净成功」才保留。
+    # 出问题不用改代码: SPARK_REUSE_PAGE=0 关闭, SPARK_PAGE_REUSE_MAX=N 调上限。
+    _page_reuse = os.environ.get("SPARK_REUSE_PAGE", "1") != "0"
+    try:
+        _page_reuse_max = max(1, int(os.environ.get("SPARK_PAGE_REUSE_MAX", "3")))
+    except ValueError:
+        _page_reuse_max = 3
+    cached = None  # (browser, ctx, page): 跨好友复用的会话页面
+    page_uses = 0
     for idx, fname in enumerate(pending):
         if idx and not dry_run:
-            gap = random.uniform(*_SEND_GAP_RANGE)
+            gap = random.uniform(*_send_gap_range())
             log(f"[pace] 好友间随机停顿 {gap:.1f}s(拟人化节奏)")
             time.sleep(gap)
         log(f"[debug] 处理好友: {fname}, 已发送={state['sent']}")
@@ -730,13 +802,49 @@ def _send_phase(p2, cfg, account, state: dict, pending: list[str], dry_run: bool
         reason = ""  # 最后一次失败的摘要, 供本地策略分类
         while True:
             fb = fctx = fpage = None
+            keep_page = False
             try:
-                fb, fctx, fpage = open_session(p2, cfg, account, browser=shared_browser)
+                if (
+                    _page_reuse
+                    and reuse
+                    and cached is not None
+                    and not retried
+                    and not ai_healed
+                    and _page_usable(cached[2])
+                ):
+                    fb, fctx, fpage = cached
+                    log(
+                        f"[perf] 复用上一个好友的会话页面(已用 {page_uses}/{_page_reuse_max})"
+                    )
+                else:
+                    fb, fctx, fpage = open_session(
+                        p2, cfg, account, browser=shared_browser
+                    )
+                    page_uses = 0
+                    cached = None
                 if reuse and shared_browser is None:
                     shared_browser = fb
                 status, sent = process_friend(fpage, account, fname, dry_run)
                 save_session_state(fctx, account, tag=" (发送后)")
-                log(f"【{fname}】会话已关闭, 登录态已刷新保存")
+                log(f"【{fname}】会话已刷新保存")
+                # 只有「确认发送成功的干净一轮」才把页面留给下一个好友;
+                # 任何失败/未确认都丢掉重建, 免得把不确定状态传下去。
+                if (
+                    _page_reuse
+                    and reuse
+                    and status == "ok"
+                    and sent
+                    and not fpage.is_closed()
+                    and page_uses + 1 < _page_reuse_max
+                ):
+                    keep_page = True
+                    page_uses += 1
+                    cached = (fb, fctx, fpage)
+                    log(
+                        f"[perf] 保留本页供下一个好友复用(已用 {page_uses}/{_page_reuse_max})"
+                    )
+                else:
+                    cached = None
                 if (
                     status == "fail"
                     and not sent
@@ -804,12 +912,16 @@ def _send_phase(p2, cfg, account, state: dict, pending: list[str], dry_run: bool
             finally:
                 if fpage is not None:
                     free_page_memory(fpage)
-                close_session(None if reuse else fb, fctx)
+                if not keep_page:
+                    close_session(None if reuse else fb, fctx)
                 memory_report(f"friend-{fname}")
                 if reuse and shared_browser is not None:
-                    shared_browser, _ = _recycle_if_low_memory(
+                    shared_browser, _recycled = _recycle_if_low_memory(
                         shared_browser, recycle_mb
                     )
+                    if _recycled:
+                        cached = None
+                        page_uses = 0
             break
 
         if status == "logged_out":
@@ -847,6 +959,7 @@ def _send_phase(p2, cfg, account, state: dict, pending: list[str], dry_run: bool
             skipped_names.append(fname)
             log(f"【{fname}】处理失败(登录态失效, 本轮未处理)")
 
+    cached = None
     if reuse and shared_browser is not None:
         close_session(shared_browser, None)
         memory_report("session-closed")

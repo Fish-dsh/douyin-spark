@@ -1662,5 +1662,61 @@ class TestHeartbeat(unittest.TestCase):
             self.assertEqual(data["account"], "main")
 
 
+class TestSendPhasePageReuse(unittest.TestCase):
+    """跨好友复用会话页面: 只对「干净成功」复用, 失败一律重建。
+
+    背景: 旧实现每个好友都新建 context + 整页加载 /chat(板端 ~30s/好友)。
+    """
+
+    def _call(self, pending, outcomes, max_friends="3"):
+        state = {"date": "2026-10-07", "sent": []}
+        page = MagicMock(name="page")
+        page.is_closed.return_value = False
+        with (
+            patch.dict(
+                "os.environ",
+                {"SPARK_REUSE_PAGE": "1", "SPARK_PAGE_REUSE_MAX": max_friends},
+            ),
+            patch(
+                "src.scheduler.open_session",
+                return_value=(MagicMock(), MagicMock(), page),
+            ) as open_session,
+            patch("src.scheduler._page_usable", return_value=True),
+            patch("src.scheduler.process_friend", side_effect=outcomes),
+            patch("src.scheduler.save_session_state"),
+            patch("src.scheduler.close_session"),
+            patch("src.scheduler.free_page_memory"),
+            patch("src.scheduler.memory_report"),
+            patch("src.scheduler.available_mb", return_value=2048),
+            patch("src.scheduler.write_state"),
+            patch("src.scheduler.random.uniform", return_value=0.0),
+            patch("src.scheduler.time.sleep"),
+        ):
+            _send_phase(
+                None, {"browser_reuse": True}, {"name": "main"}, state, pending, False
+            )
+        return open_session
+
+    def test_clean_success_reuses_one_page(self):
+        """三个好友都干净成功, 且上限 3 → 只开一次会话。"""
+        open_session = self._call(["A", "B", "C"], [("ok", True)] * 3)
+        self.assertEqual(open_session.call_count, 1)
+
+    def test_failure_forces_rebuild(self):
+        """中间一个好友没确认成功 → 下一个必须重建页面, 不复用。"""
+        open_session = self._call(
+            ["A", "B", "C"],
+            [("ok", True), ("ok", False), ("ok", True)],
+        )
+        self.assertEqual(open_session.call_count, 2)
+
+    def test_upper_bound_friends_per_page(self):
+        """上限 2 → 四个好友至少开两次会话(不会无限复用同一个页面)。"""
+        open_session = self._call(
+            ["A", "B", "C", "D"], [("ok", True)] * 4, max_friends="2"
+        )
+        self.assertGreaterEqual(open_session.call_count, 2)
+
+
 if __name__ == "__main__":
     unittest.main()
