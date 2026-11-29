@@ -73,7 +73,7 @@ class TestProcessFriend(unittest.TestCase):
         mock_confirm.return_value = (True, "确认成功")
 
         with patch("src.login.is_logged_in", return_value=True):
-            status, sent = process_friend(self.page, self.cfg, "好友J", False)
+            status, sent = process_friend(self.page, self.cfg, "测试好友", False)
 
         self.assertEqual(status, "ok")
         self.assertTrue(sent)
@@ -93,7 +93,7 @@ class TestProcessFriend(unittest.TestCase):
         mock_confirm.return_value = (True, "确认成功")
 
         with patch("src.login.is_logged_in", return_value=True):
-            process_friend(self.page, self.cfg, "好友J", False)
+            process_friend(self.page, self.cfg, "测试好友", False)
 
         self.page.wait_for_selector.assert_called_once()
         args, kwargs = self.page.wait_for_selector.call_args
@@ -123,7 +123,7 @@ class TestProcessFriend(unittest.TestCase):
         self.page.wait_for_selector.side_effect = TimeoutError("boom")
 
         with patch("src.login.is_logged_in", return_value=True):
-            status, sent = process_friend(self.page, self.cfg, "好友J", False)
+            status, sent = process_friend(self.page, self.cfg, "测试好友", False)
 
         self.assertEqual(status, "fail")
         self.assertFalse(sent)
@@ -157,7 +157,7 @@ class TestProcessFriend(unittest.TestCase):
         mock_sticker.return_value = (True, "表情已发送")
 
         with patch("src.login.is_logged_in", return_value=True):
-            status, sent = process_friend(self.page, self.cfg, "好友J", False)
+            status, sent = process_friend(self.page, self.cfg, "测试好友", False)
 
         self.assertEqual(status, "ok")
         self.assertTrue(sent)
@@ -182,7 +182,7 @@ class TestProcessFriend(unittest.TestCase):
         mock_verify.return_value = (False, "身份核对冲突: 右侧面板未出现目标")
 
         with patch("src.login.is_logged_in", return_value=True):
-            status, sent = process_friend(self.page, self.cfg, "好友J", False)
+            status, sent = process_friend(self.page, self.cfg, "测试好友", False)
 
         self.assertEqual(status, "fail")
         self.assertFalse(sent)
@@ -210,7 +210,7 @@ class TestProcessFriend(unittest.TestCase):
         mock_confirm.return_value = (True, "确认成功")
 
         with patch("src.login.is_logged_in", return_value=True):
-            status, sent = process_friend(self.page, self.cfg, "好友J", False)
+            status, sent = process_friend(self.page, self.cfg, "测试好友", False)
 
         self.assertEqual(status, "ok")
         self.assertTrue(sent)
@@ -224,7 +224,7 @@ class TestProcessFriend(unittest.TestCase):
         mock_click.return_value = None
 
         with patch("src.login.is_logged_in", return_value=True):
-            status, sent = process_friend(self.page, self.cfg, "好友J", False)
+            status, sent = process_friend(self.page, self.cfg, "测试好友", False)
 
         self.assertEqual(status, "fail")
         self.assertFalse(sent)
@@ -235,7 +235,7 @@ class TestProcessFriend(unittest.TestCase):
         mock_wait_ui.return_value = True
 
         with patch("src.login.is_logged_in", return_value=False):
-            status, sent = process_friend(self.page, self.cfg, "好友J", False)
+            status, sent = process_friend(self.page, self.cfg, "测试好友", False)
 
         self.assertEqual(status, "logged_out")
         self.assertFalse(sent)
@@ -247,7 +247,7 @@ class TestProcessFriend(unittest.TestCase):
             patch("src.scheduler.click_friend", return_value=MagicMock()),
             patch("src.login.is_logged_in", return_value=True),
         ):
-            status, sent = process_friend(self.page, self.cfg, "好友J", True)
+            status, sent = process_friend(self.page, self.cfg, "测试好友", True)
 
         self.assertEqual(status, "ok")
         self.assertFalse(sent)
@@ -262,7 +262,7 @@ class TestProcessFriend(unittest.TestCase):
             patch("src.scheduler.click_friend") as mock_click,
             self.assertRaises(RenderHangDetected),
         ):
-            process_friend(self.page, self.cfg, "好友J", False)
+            process_friend(self.page, self.cfg, "测试好友", False)
 
         mock_click.assert_not_called()
 

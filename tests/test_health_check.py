@@ -155,14 +155,14 @@ class TestHealthCheck(unittest.TestCase):
         self._write_state()
         day = self._today()
         lines = [
-            f"[{day} 00:01:00] 【好友JA】处理失败(不中断其他好友)",
+            f"[{day} 00:01:00] 【测试好友A】处理失败(不中断其他好友)",
             f"[{day} 00:02:00] ==== 账号 main 完成: 发送 2 个 / 失败 1 个 ====",
             f"[{day} 00:03:00] ==== 账号 13800000002 完成: 发送 10 个 / 失败 0 个 ====",
         ]
         health_check.LOG_FILE.write_text("\n".join(lines) + "\n", encoding="utf-8")
         ok, msg = health_check.check_log_has_today()
         self.assertFalse(ok)
-        self.assertIn("好友JA", msg)
+        self.assertIn("测试好友A", msg)
 
     def test_log_cold_restart_uses_last_stats_per_account(self):
         """同一账号冷启动重跑: 取最后一次统计, 自愈重试成功后不误报。"""

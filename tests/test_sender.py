@@ -268,10 +268,10 @@ class TestClickFriend(unittest.TestCase):
         loc_mock.click.return_value = None
         self.page.get_by_text.return_value.first = loc_mock
 
-        result = click_friend(self.page, "好友J")
+        result = click_friend(self.page, "测试好友")
 
         self.assertIsNotNone(result)
-        self.page.get_by_text.assert_called_with("好友J", exact=True)
+        self.page.get_by_text.assert_called_with("测试好友", exact=True)
 
     def test_strategy_xpath_fallback(self):
         loc1 = MagicMock()
@@ -284,7 +284,7 @@ class TestClickFriend(unittest.TestCase):
         loc2.click.return_value = None
         self.page.locator.return_value.first = loc2
 
-        result = click_friend(self.page, "好友J")
+        result = click_friend(self.page, "测试好友")
 
         self.assertIsNotNone(result)
         self.page.locator.assert_called()
@@ -298,7 +298,7 @@ class TestClickFriend(unittest.TestCase):
 
         with patch("src.sender.dump_page") as mock_dump:
             mock_dump.return_value = ""
-            result = click_friend(self.page, "好友J")
+            result = click_friend(self.page, "测试好友")
 
         self.assertIsNone(result)
 
@@ -444,9 +444,9 @@ class TestVerifyChatOpened(unittest.TestCase):
             "box": True,
             "hits": 2,
             "panel_len": 500,
-            "top_texts": ["好友J"],
+            "top_texts": ["测试好友"],
         }
-        ok, detail = verify_chat_opened(self.page, "好友J")
+        ok, detail = verify_chat_opened(self.page, "测试好友")
         self.assertTrue(ok)
         self.assertIn("确认", detail)
 
@@ -457,7 +457,7 @@ class TestVerifyChatOpened(unittest.TestCase):
             "panel_len": 500,
             "top_texts": ["另一个好友", "对方正在输入"],
         }
-        ok, detail = verify_chat_opened(self.page, "好友J")
+        ok, detail = verify_chat_opened(self.page, "测试好友")
         self.assertFalse(ok)
         self.assertIn("冲突", detail)
         self.assertIn("另一个好友", detail)
@@ -469,13 +469,13 @@ class TestVerifyChatOpened(unittest.TestCase):
             "panel_len": 0,
             "top_texts": [],
         }
-        ok, detail = verify_chat_opened(self.page, "好友J")
+        ok, detail = verify_chat_opened(self.page, "测试好友")
         self.assertTrue(ok)
         self.assertIn("放行", detail)
 
     def test_js_exception_passes(self):
         self.page.evaluate.side_effect = Exception("boom")
-        ok, detail = verify_chat_opened(self.page, "好友J")
+        ok, detail = verify_chat_opened(self.page, "测试好友")
         self.assertTrue(ok)
         self.assertIn("放行", detail)
 
@@ -497,7 +497,7 @@ class TestVerifyChatOpenedReady(unittest.TestCase):
         "box": True,
         "hits": 1,
         "panel_len": 500,
-        "top_texts": ["好友J"],
+        "top_texts": ["测试好友"],
     }
     CONFLICT: ClassVar[dict] = {
         "box": True,
@@ -511,7 +511,7 @@ class TestVerifyChatOpenedReady(unittest.TestCase):
 
     def test_ready_panel_waits_nothing(self):
         self.page.evaluate.return_value = self.CONFIRMED
-        ok, detail = verify_chat_opened_ready(self.page, "好友J")
+        ok, detail = verify_chat_opened_ready(self.page, "测试好友")
         self.assertTrue(ok)
         self.assertIn("确认", detail)
         self.page.wait_for_timeout.assert_not_called()
@@ -519,7 +519,7 @@ class TestVerifyChatOpenedReady(unittest.TestCase):
 
     def test_skeleton_then_confirmed_passes_after_recheck(self):
         self.page.evaluate.side_effect = [self.SKELETON, self.CONFIRMED]
-        ok, detail = verify_chat_opened_ready(self.page, "好友J")
+        ok, detail = verify_chat_opened_ready(self.page, "测试好友")
         self.assertTrue(ok)
         self.assertIn("确认", detail)
         self.assertEqual(self.page.evaluate.call_count, 2)
@@ -528,7 +528,7 @@ class TestVerifyChatOpenedReady(unittest.TestCase):
     def test_skeleton_then_conflict_blocks(self):
         """骨架→渲染完成时读到的是别人的会话: 拦截(这条以前会被盲发)。"""
         self.page.evaluate.side_effect = [self.SKELETON, self.CONFLICT, self.CONFLICT]
-        ok, detail = verify_chat_opened_ready(self.page, "好友J")
+        ok, detail = verify_chat_opened_ready(self.page, "测试好友")
         self.assertFalse(ok)
         self.assertIn("冲突", detail)
 
@@ -537,7 +537,7 @@ class TestVerifyChatOpenedReady(unittest.TestCase):
         root 修好后 conflict 会真的拦下发送, 所以必须连续两读成立才拦 —— 否则
         一次时序抖动就把「本来能发」变成漏发。"""
         self.page.evaluate.side_effect = [self.CONFLICT, self.CONFIRMED]
-        ok, detail = verify_chat_opened_ready(self.page, "好友J")
+        ok, detail = verify_chat_opened_ready(self.page, "测试好友")
         self.assertTrue(ok)
         self.assertIn("确认", detail)
         self.assertEqual(self.page.evaluate.call_count, 2)
@@ -545,7 +545,7 @@ class TestVerifyChatOpenedReady(unittest.TestCase):
     def test_always_skeleton_still_passes(self):
         """复检用尽仍读不到 → 维持原放行语义(不新增中止分支)。"""
         self.page.evaluate.return_value = self.SKELETON
-        ok, detail = verify_chat_opened_ready(self.page, "好友J", retries=2)
+        ok, detail = verify_chat_opened_ready(self.page, "测试好友", retries=2)
         self.assertTrue(ok)
         self.assertIn("放行", detail)
         self.assertIn("已复检 2 次", detail)
@@ -555,14 +555,14 @@ class TestVerifyChatOpenedReady(unittest.TestCase):
         """复用上一个好友的页面时: 读不到 = 右栏可能还是上一位(半渲染瞬间),
         放行等于把消息发给不确定的人, 所以 strict 下必须拦。"""
         self.page.evaluate.return_value = self.SKELETON
-        ok, detail = verify_chat_opened_ready(self.page, "好友J", strict=True)
+        ok, detail = verify_chat_opened_ready(self.page, "测试好友", strict=True)
         self.assertFalse(ok)
         self.assertIn("不放行", detail)
 
     def test_strict_confirmed_still_passes(self):
         """strict 只收紧「读不到」, 确认过的会话照常放行(正常好友零额外耗时)。"""
         self.page.evaluate.return_value = self.CONFIRMED
-        ok, detail = verify_chat_opened_ready(self.page, "好友J", strict=True)
+        ok, detail = verify_chat_opened_ready(self.page, "测试好友", strict=True)
         self.assertTrue(ok)
         self.assertIn("确认", detail)
         self.assertEqual(self.page.evaluate.call_count, 1)
@@ -590,7 +590,7 @@ class TestCvSendFallback(unittest.TestCase):
             "box": True,
             "hits": 1 if identity_ok else 0,
             "panel_len": 300,
-            "top_texts": ["好友J"],
+            "top_texts": ["测试好友"],
         }
 
         def fake(js, *args):
@@ -612,7 +612,7 @@ class TestCvSendFallback(unittest.TestCase):
     def test_happy_path_clicks_candidate(self):
         self.page.screenshot.return_value = self._shot()
         self.page.evaluate.side_effect = self._eval()
-        ok, detail = cv_send_fallback(self.page, "续火花", "好友J")
+        ok, detail = cv_send_fallback(self.page, "续火花", "测试好友")
         self.assertTrue(ok, detail)
         x, y = self.page.mouse.click.call_args[0]
         self.assertAlmostEqual(x, 755, delta=2)
@@ -622,7 +622,7 @@ class TestCvSendFallback(unittest.TestCase):
     def test_not_found_no_click_and_clears(self):
         self.page.screenshot.return_value = self._shot(circle=(100, 100))  # ROI 外
         self.page.evaluate.side_effect = self._eval()
-        ok, detail = cv_send_fallback(self.page, "续火花", "好友J")
+        ok, detail = cv_send_fallback(self.page, "续火花", "测试好友")
         self.assertFalse(ok)
         self.assertIn("未找到", detail)
         self.page.mouse.click.assert_not_called()
@@ -634,21 +634,21 @@ class TestCvSendFallback(unittest.TestCase):
     def test_identity_conflict_blocks_click(self):
         self.page.screenshot.return_value = self._shot()
         self.page.evaluate.side_effect = self._eval(identity_ok=False)
-        ok, detail = cv_send_fallback(self.page, "续火花", "好友J")
+        ok, detail = cv_send_fallback(self.page, "续火花", "测试好友")
         self.assertFalse(ok)
         self.assertIn("身份复核", detail)
         self.page.mouse.click.assert_not_called()
 
     def test_cv2_unavailable_degrades(self):
         with patch.object(vision_cv, "available", return_value=False):
-            ok, detail = cv_send_fallback(self.page, "续火花", "好友J")
+            ok, detail = cv_send_fallback(self.page, "续火花", "测试好友")
         self.assertFalse(ok)
         self.assertIn("cv2", detail)
         self.page.mouse.click.assert_not_called()
 
     def test_no_editable_aborts(self):
         self.page.evaluate.return_value = None
-        ok, detail = cv_send_fallback(self.page, "续火花", "好友J")
+        ok, detail = cv_send_fallback(self.page, "续火花", "测试好友")
         self.assertFalse(ok)
         self.assertIn("输入框", detail)
 
