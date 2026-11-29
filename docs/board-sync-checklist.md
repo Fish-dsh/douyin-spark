@@ -3,19 +3,44 @@
 目的：把本机已就绪的修复（git 兜底 / `health_check` / `--verify-send` / 时区约定 / ruff 配置）
 同步到板子 `/opt/douyin-spark/`，并完成部署验证。逐项勾选，全部 ✅ 才算同步完成。
 
+## 0. 前置：确认能 fast-forward（2026-11-01 补，板端实测会失败）
+
+板子上的仓库是**快照式**仓库：它有自己的 commit（如 `73889aa5 部署快照: ...`），本机没有那个对象，
+`refs/remotes/localsrc/main` 也可能落后本机几十个提交。所以第 1 节的 `merge --ff-only` **不保证成功**。
+
+- [ ] 先判：`git -C /opt/douyin-spark merge-base --is-ancestor refs/remotes/localsrc/main HEAD && echo OK`
+      输出 `OK` 才能用 `merge --ff-only`；否则（板端实测就是 NOT_FAST_FORWARD）走下面这条：
+      `cd /opt/douyin-spark && tar czf /root/spark-before-sync-$(date +%F-%H%M).tgz --exclude=runtime --exclude=.venv .`
+      `git -C /opt/douyin-spark fetch -q /tmp/spark-mirror.bundle "refs/heads/main:refs/remotes/localsrc/main"`
+      `git -C /opt/douyin-spark reset --hard refs/remotes/localsrc/main`
+      （`reset --hard` 会丢板端本地未推送的提交——所以先打 tar。`config.json` / `runtime/` 都在 .gitignore 里，不受影响）
+- [ ] **不要以 root 跑 git**：板端 `.git/index` 曾属 `root:root`，orangepi 的任何 git 写操作（含 `self_heal` 自动 commit）都会因 index 只读失败。修：
+      `chown -R orangepi:orangepi /opt/douyin-spark/.git /opt/douyin-spark/runtime`
+      之后一律 `sudo -u orangepi git -C /opt/douyin-spark ...`
+
 ## 1. 代码同步
 
 - [ ] 本机（唯一正源 `~/projects/douyin-spark`）先 `git commit`，再整仓同步板子（单向镜像，带 `.git`）：
       `git bundle create /tmp/spark-mirror.bundle --all && scp /tmp/spark-mirror.bundle orangepi:/tmp/`
       板子上：`git -C /opt/douyin-spark fetch -q /tmp/spark-mirror.bundle "refs/heads/main:refs/remotes/localsrc/main" && git -C /opt/douyin-spark merge --ff-only refs/remotes/localsrc/main`
-      （单个文件小改可直接 `scp <file> orangepi:/opt/douyin-spark/`）
+      （单个文件小改可直接 `scp <file> orangepi:/opt/douyin-spark/<相对路径>`）
+- [ ] **scp 多文件必须逐个写目标路径**：`scp a.py b.py orangepi:/opt/douyin-spark/` 会把两个文件都丢进**仓库根**，
+      造成 `/opt/douyin-spark/perf.py` 这类误拷贝 → ruff EXE002「file is executable but no shebang」+ pytest collection error。
 - [ ] 属主/权限（scp 会丢 x 位，这是 8/10 事故根因）：
       `chown -R orangepi:orangepi /opt/douyin-spark && chmod +x /opt/douyin-spark/run_cron.sh && test -x /opt/douyin-spark/run_cron.sh`
 - [ ] 若只传了代码文件：板子上 `cd /opt/douyin-spark && git init -b main && git add -A && git commit -m "chore: board import"`
       （整目录 scp 自带 `.git` 则跳过；`self_heal` 自愈自动 commit 对非 git 仓库静默降级）
 - [ ] 确认 `.gitignore` 生效：`git status --short` 无 `.env` / `runtime/` / `config.json`
 - [ ] 板子 Python 3.11 编译校验：`.venv/bin/python -m py_compile spark.py login.py src/*.py`
-- [ ] 板子单测（可选，依赖齐全时）：`.venv/bin/python -m unittest discover -s tests`
+- [ ] 板子单测：`.venv/bin/python -m pytest -q`（板端 venv 默认没装 pytest，先 `.venv/bin/pip install pytest`；或用 `-m unittest discover -s tests`）
+- [ ] 板端 ruff 门禁（本机 x86 的 ruff 不报 EXE002，只有板端才暴露）：`.venv/bin/ruff check .`
+- [ ] **可执行位反向校验**：git 索引里 `src/perf.py` / `src/events.py` / `tests/test_events.py` / `tests/test_task_watchdog.py` / `tests/test_weekly_report.py` 记录为 100755 但没有 shebang，同步后板端 ruff 会报 EXE002。检查：
+      `find src tests -name '*.py' -perm -u+x -print` 期望输出为空；非空则 `chmod -R a-x src/*.py tests/*.py`
+- [ ] 本次同步新增文件：`src/perf.py`、`tests/test_perf.py`；改动：`src/session.py`、`src/config.py`、`src/spark_status.py`、`src/debug.py`、`src/login.py`、`src/scheduler.py`、`src/sender.py`、`src/finder.py`、`tests/conftest.py`、`run_cron.sh`
+- [ ] 生产档位确认：`grep -c perf_profile config.json` 期望 **0**（生产靠 `run_cron.sh` 的 `export SPARK_PERF_PROFILE=low` 焊死；写了 `mid`/`high` 反而会更快超时）
+- [ ] 清残留（生产目录不该有测试缓存与备份）：
+      `rm -rf .pytest_cache __pycache__ src/__pycache__ tests/__pycache__ .ruff_cache runtime/*.test* board-backups`
+      `ls config.json.bak-* src/*.bak-* 2>/dev/null` 逐个确认后可删
 
 ## 2. 时间口径核对（必查；北京时间口径，不是 UTC）
 

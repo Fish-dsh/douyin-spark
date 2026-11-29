@@ -20,6 +20,8 @@ from pathlib import Path
 
 from logutil import log
 
+from . import perf
+
 BASE_DIR = Path(__file__).resolve().parent.parent
 
 
@@ -50,18 +52,26 @@ SEND_STICKER = "续火花"
 DEFAULT_BROWSER_REUSE = True
 DEFAULT_BROWSER_RECYCLE_MB = 300
 
-# 浏览器参数档位(2026-11-01): low = 板端 1.5G 内存档(单渲染进程/256MB JS 堆/
-# 禁 GPU), high = 本机桌面档(放开 GPU 与多渲染进程/2GB JS 堆)。默认 low,
-# 生产不写这个字段也仍是板端档位, 保证既有部署零变化。
-PERF_PROFILES = ("low", "high")
-DEFAULT_PERF_PROFILE = "low"
+# 性能档位(2026-11-01): 一张表管两件事 —— ① 浏览器资源上限(见
+# session.build_launch_args) ② 全流程等待/超时/轮询/预算(见 perf.py)。
+# low=板端(4 核/1.5G, Xvfb 软渲染) mid=普通笔记本 high=桌面(多核/大内存/有 GPU)。
+# 默认 low, 生产不写这个字段也仍是板端档位, 保证既有部署零变化。
+PERF_PROFILES = perf.PROFILES
+DEFAULT_PERF_PROFILE = perf.DEFAULT_PROFILE
+
+
+def _copy_hint() -> str:
+    """「复制示例配置」的写法按平台给 —— Windows 上没有 cp。"""
+    if sys.platform == "win32":
+        return "copy config.example.json config.json"
+    return "cp config.example.json config.json"
 
 
 def _read_config(path: Path) -> dict:
     """读取单个 JSON 配置文件; 缺失/损坏时按旧口径 sys.exit(1)。"""
     if not path.is_file():
         log(f"错误: 未找到配置文件 {path}")
-        log("请先 cp config.example.json config.json 并填写好友与窗口")
+        log(f"请先 {_copy_hint()} 并填写好友与窗口")
         sys.exit(1)
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -96,6 +106,8 @@ def load_config() -> dict:
         log(f"警告: perf_profile={profile!r} 不认识, 回落到 {DEFAULT_PERF_PROFILE}")
         profile = DEFAULT_PERF_PROFILE
     cfg["perf_profile"] = profile
+    # 档位在此一次性落到 perf 模块, 之后全流程的等待/超时都读它(不再各处写死)。
+    perf.set_profile(profile)
     if "accounts" not in cfg:
         log("警告: config.json 缺少 accounts 字段，使用空列表")
         cfg["accounts"] = []

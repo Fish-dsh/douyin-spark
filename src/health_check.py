@@ -49,12 +49,27 @@ from datetime import datetime
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent.parent
-STATE_FILE = BASE_DIR / "runtime" / "state.json"
-LOG_FILE = BASE_DIR / "runtime" / "spark.log"
-CONFIG_FILE = BASE_DIR / "config.json"
-FAIL_MARKER = BASE_DIR / "runtime" / ".health_failed"
-PID_FILE = BASE_DIR / "runtime" / ".spark.pid"
-HEARTBEAT_FILE = BASE_DIR / "runtime" / "heartbeat.json"
+
+
+def _env_path(name: str, default: Path) -> Path:
+    """路径类环境变量: 相对路径按项目根解析, 与 src/config.py 同口径。"""
+    raw = os.environ.get(name)
+    if not raw or not raw.strip():
+        return default
+    path = Path(raw.strip())
+    return path if path.is_absolute() else BASE_DIR / path
+
+
+# 与 src/config.py / logutil.py 共用 SPARK_CONFIG / SPARK_RUNTIME_DIR: 巡检跟随当前
+# 主任务那份 state/log/config, 否则「主任务在 runtime-dev 里跑, 巡检盯着 runtime/」
+# 会给出漂亮的假绿(2026-11-20 审查)。
+RUNTIME_DIR = _env_path("SPARK_RUNTIME_DIR", BASE_DIR / "runtime")
+STATE_FILE = RUNTIME_DIR / "state.json"
+LOG_FILE = RUNTIME_DIR / "spark.log"
+CONFIG_FILE = _env_path("SPARK_CONFIG", BASE_DIR / "config.json")
+FAIL_MARKER = RUNTIME_DIR / ".health_failed"
+PID_FILE = RUNTIME_DIR / ".spark.pid"
+HEARTBEAT_FILE = RUNTIME_DIR / "heartbeat.json"
 # 抽成模块常量仅为可测: 单测把根目录指到临时区即可验证"活锁/陈旧锁"判定
 _PROC_ROOT = Path("/proc")
 
@@ -76,14 +91,6 @@ _NO_PENDING_ACCOUNT_RE = re.compile(r"没有需要续火花的好友, 账号\s+(
 _SKIP_ACCOUNT_RE = re.compile(r"【账号\s+(.+?)\s+未配置 account/password")
 
 
-def _as_int(text: str) -> int:
-    """正则捕获组 → int; 捕获组是纯数字必然成功, 包 try 只为消除静态检查的无差别告警。"""
-    try:
-        return int(text)
-    except ValueError:
-        return 0
-
-
 def today() -> str:
     return datetime.now().strftime("%Y-%m-%d")
 
@@ -93,7 +100,7 @@ def _configured_accounts() -> list[tuple[str, Path]]:
 
     与 config.get_account_state_file 同规则(state_file 字段优先, 缺省
     state_{name}.json)。健康检查要**逐账号**判收尾, 少查一个账号就等于给
-    「跑了一半」开绿灯(2026-10-04 实测: 账号 13800000002 只发了 3/8 被杀,
+    「跑了一半」开绿灯(2026-10-04 实测: 账号 13800000001 只发了 3/8 被杀,
     却因 main 收尾正常而整轮判 OK)。
     """
     files: list[tuple[str, Path]] = []
@@ -160,8 +167,8 @@ def _today_outcomes(
             if m:
                 acct = _ACCOUNT_RE.search(ln)
                 stats[acct.group(1) if acct else ""] = (
-                    _as_int(m.group(1)),
-                    _as_int(m.group(2)),
+                    int(m.group(1)),
+                    int(m.group(2)),
                 )
                 continue
         m = _NO_PENDING_ACCOUNT_RE.search(ln)
@@ -186,7 +193,7 @@ def _failed_friend_names(lines: list[str]) -> list[str]:
 def _rotated_log_files() -> list[Path]:
     """spark.log 的同目录轮转副本(.1 / .2.gz ...), 新的在前。
 
-    板子的 orangepi-truncate-logs 每 15 分钟看一次 /var/log 用量(zram 50M), 超过
+    板子的 BOARD-truncate-logs 每 15 分钟看一次 /var/log 用量(zram 50M), 超过
     75% 就执行 logrotate --force /etc/logrotate.conf —— 这会连带把本项目写在本目录
     的 runtime/spark.log 一起切走(2026-11-01 15:15 实例: 当日两个账号 00:24 都已
     收尾, 白天被强制轮转, live 文件归零)。只读 live 文件就会把「日志被轮转」误判成
@@ -272,6 +279,40 @@ def check_log_has_today() -> tuple[bool, str]:
     return False, "spark.log 今日有记录但未见收尾(完成统计/无待续), 疑似中途失败"
 
 
+def _win_pid_alive(pid: int) -> bool:
+    """Windows 探活: OpenProcess(只查询权限) + GetExitCodeProcess == STILL_ACTIVE。"""
+    import ctypes
+
+    kernel32 = ctypes.windll.kernel32
+    handle = kernel32.OpenProcess(0x1000, False, pid)
+    if not handle:
+        return False
+    try:
+        code = ctypes.c_ulong()
+        if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+            return False
+        return code.value == 259
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _pid_alive(pid: int) -> bool:
+    """PID 是否存活(跨平台)。
+
+    与 src/runtime_lock.pid_alive 同义但**不复用**: 本文件要能当裸脚本跑
+    (cron 里就是 python src/health_check.py, 那时仓库根不在 sys.path)。
+    Windows 上绝不能写 os.kill(pid, 0) —— 那边它落到 TerminateProcess,
+    等于把要巡检的那个进程杀掉。
+    """
+    if pid <= 0:
+        return False
+    if (_PROC_ROOT / str(pid)).exists():
+        return True
+    if sys.platform == "win32":
+        return _win_pid_alive(pid)
+    return False
+
+
 def _live_run_pid() -> int | None:
     """主任务是否仍在运行 → 返回其 PID; 未运行(含陈旧锁)返回 None。
 
@@ -283,6 +324,8 @@ def _live_run_pid() -> int | None:
         pid = int(PID_FILE.read_text(encoding="utf-8").strip())
     except (OSError, ValueError):
         return None
+    if not _pid_alive(pid):
+        return None
     try:
         # 只认确实在跑 spark.py 的进程: PID 复用给无关进程时不能算"运行中"。
         # **必须是 `spark.py` 而不是 `spark`** —— 项目路径本身就是 /opt/douyin-spark，
@@ -293,7 +336,9 @@ def _live_run_pid() -> int | None:
             (_PROC_ROOT / str(pid) / "cmdline").read_bytes().decode("utf-8", "replace")
         )
     except OSError:
-        return None
+        # Windows 没有 /proc 可查 cmdline: 进程活着就认。那边只当开发机用,
+        # 宁可少一次自动判定, 也不要误报"今晚没跑完"。
+        return pid if sys.platform == "win32" else None
     return pid if "spark.py" in cmdline else None
 
 
@@ -374,8 +419,10 @@ def notify(fail_summary: str) -> bool:
         return False
     unproven = not _cmd_proves_delivery(cmd)
     env = {**os.environ, "HEALTH_FAIL_MSG": fail_summary}
+    # Windows 没有 sh(开发机上跑巡检会直接 FileNotFoundError), 换 cmd /c 执行同一条命令。
+    shell = ["cmd", "/c", cmd] if sys.platform == "win32" else ["sh", "-c", cmd]
     try:
-        proc = subprocess.run(["sh", "-c", cmd], env=env, timeout=60, check=False)
+        proc = subprocess.run(shell, env=env, timeout=60, check=False)
     except Exception as exc:
         print(f"[health] notify_cmd 执行失败: {exc}", file=sys.stderr)
         return False
@@ -414,7 +461,8 @@ def check_headed_config() -> tuple[bool, str]:
         return True, "config.json 非字典, 跳过有头模式配置检查"
     headless = cfg.get("headless")
     display = cfg.get("display")
-    if headless is False and display:
+    if headless is False and (display or sys.platform == "win32"):
+        # Windows 有桌面会话, 有头不需要 Xvfb, display 留空是对的; 板子上则必须有显示号。
         return True, f"有头模式配置正常 (display={display})"
     return (
         False,
@@ -453,32 +501,8 @@ def check_xvfb_display() -> tuple[bool, str]:
     )
 
 
-def check_worklog_drift() -> tuple[bool, str]:
-    """WORKLOG 记档对账(默认关, 设 `HEALTH_WORKLOG_DRIFT=1` 才生效)。
-
-    板子故意不开: 自愈链路会自己 `git commit` 基线, 按天对账会天天误报 → 告警疲劳。
-    开发机要防的正是「AI 改完不记档」, 可在 shell 里临时导出该变量后跑本脚本。
-    """
-    if os.environ.get("HEALTH_WORKLOG_DRIFT") != "1":
-        return True, "记档对账未启用(HEALTH_WORKLOG_DRIFT=1 开启)"
-    wlog = BASE_DIR / "tools" / "wlog.py"
-    if not wlog.is_file():
-        return True, f"未找到 {wlog.name}, 跳过记档对账"
-    try:
-        proc = subprocess.run(
-            [sys.executable, str(wlog), "check"],
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-        )
-    except Exception as exc:
-        return True, f"记档对账执行失败({exc}), 跳过"
-    if proc.returncode == 0:
-        return True, "WORKLOG 记档无欠账"
-    detail = (proc.stderr or proc.stdout or "").strip().replace("\n", " | ")
-    return False, f"WORKLOG 有未记档的状态类提交: {detail[:300]}"
-
+# 注: 早期还有一个「记档对账」检查项, 依赖维护者的私有工作日志工具, 与本项目运行无关,
+# 公开版已移除。健康检查只保留与「这一晚到底跑成没有」直接相关的项。
 
 # 主任务正常运行时长上限(90 分钟 timeout + 抖动 + 余量)。超过即视为挂死, 不再豁免判定。
 _MAX_LEGIT_RUN_MIN = 100
@@ -531,7 +555,6 @@ def main() -> int:
         check_log_has_today,
         check_headed_config,
         check_xvfb_display,
-        check_worklog_drift,
     ):
         ok, msg = fn()
         if not ok:

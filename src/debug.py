@@ -8,9 +8,12 @@ from playwright.sync_api import Page
 
 from logutil import log
 
-from .config import BASE_DIR
+from . import perf
+from .config import RUNTIME_DIR
 
-SCREENSHOT_DIR = BASE_DIR / "runtime" / "heal_screenshots"
+# 跟着 SPARK_RUNTIME_DIR 走(本机开发用 runtime-dev/): 硬编码 BASE_DIR/runtime 会让
+# run_dev.sh 声称的"不碰生产 runtime/"变成假话, 还会把生产失败现场截图轮转删掉。
+SCREENSHOT_DIR = RUNTIME_DIR / "heal_screenshots"
 
 # 每次选择器失败都会落一张截图, 无人值守长期运行须防无界增长
 _SCREENSHOT_KEEP = 20
@@ -25,7 +28,9 @@ def save_screenshot(page: Page, tag: str = "dump") -> str:
         SCREENSHOT_DIR.mkdir(exist_ok=True)
         ts = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
         path = SCREENSHOT_DIR / f"{ts}-{tag}.png"
-        page.screenshot(path=str(path), full_page=False, timeout=15000)
+        page.screenshot(
+            path=str(path), full_page=False, timeout=perf.ms("screenshot_ms")
+        )
         log(f"[debug] 截图已保存: {path}")
         for old in sorted(SCREENSHOT_DIR.glob("*.png"))[:-_SCREENSHOT_KEEP]:
             try:

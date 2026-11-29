@@ -6,7 +6,7 @@
 完整样本另存在 runtime/network_samples/(gitignored)。
 
 用法(仓库根目录):
-    .venv/bin/python tools/observe_net.py [--account 13800000002] [--wait 25]
+    .venv/bin/python tools/observe_net.py [--account 13800000001] [--wait 25]
 """
 
 from __future__ import annotations
@@ -53,7 +53,7 @@ def _walk(obj, path="$", depth=0, hits=None):
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--account", default="13800000002")
+    ap.add_argument("--account", default="13800000001")
     ap.add_argument("--wait", type=int, default=25, help="页面停留秒数")
     args = ap.parse_args()
 

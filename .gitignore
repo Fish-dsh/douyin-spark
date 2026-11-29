@@ -25,3 +25,6 @@ install.log
 
 # 备份文件
 *.bak-*
+
+# 板端部署备份（含 config.json/.env 真凭据，永不入库）
+board-backups/

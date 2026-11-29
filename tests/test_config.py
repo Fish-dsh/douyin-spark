@@ -253,13 +253,13 @@ class TestLoadEnv(unittest.TestCase):
 
     def test_load_account_password(self):
         self.env_path.write_text(
-            "DOUYIN_ACCOUNT=13800138000\nDOUYIN_PASSWORD=secret123\n", encoding="utf-8"
+            "DOUYIN_ACCOUNT=13800000002\nDOUYIN_PASSWORD=secret123\n", encoding="utf-8"
         )
 
         with patch("src.config.ENV_FILE", self.env_path):
             account, password = load_env()
 
-        self.assertEqual(account, "13800138000")
+        self.assertEqual(account, "13800000002")
         self.assertEqual(password, "secret123")
 
     def test_missing_env_file(self):
@@ -271,26 +271,26 @@ class TestLoadEnv(unittest.TestCase):
 
     def test_strips_quotes(self):
         self.env_path.write_text(
-            "DOUYIN_ACCOUNT=\"13800138000\"\nDOUYIN_PASSWORD='secret123'\n",
+            "DOUYIN_ACCOUNT=\"13800000002\"\nDOUYIN_PASSWORD='secret123'\n",
             encoding="utf-8",
         )
 
         with patch("src.config.ENV_FILE", self.env_path):
             account, password = load_env()
 
-        self.assertEqual(account, "13800138000")
+        self.assertEqual(account, "13800000002")
         self.assertEqual(password, "secret123")
 
     def test_ignores_comments_and_empty(self):
         self.env_path.write_text(
-            "# This is a comment\n\nDOUYIN_ACCOUNT=13800138000\n\n# Another comment\nDOUYIN_PASSWORD=secret\n",
+            "# This is a comment\n\nDOUYIN_ACCOUNT=13800000002\n\n# Another comment\nDOUYIN_PASSWORD=secret\n",
             encoding="utf-8",
         )
 
         with patch("src.config.ENV_FILE", self.env_path):
             account, password = load_env()
 
-        self.assertEqual(account, "13800138000")
+        self.assertEqual(account, "13800000002")
         self.assertEqual(password, "secret")
 
     def test_first_match_wins(self):
@@ -381,10 +381,13 @@ class TestEnvPath(unittest.TestCase):
 
         from src import config
 
-        with patch.dict("os.environ", {"SPARK_RUNTIME_DIR": "/tmp/spark-x"}):
+        # 用平台自洽的绝对路径: 写死 "/tmp/spark-x" 在 Windows 上会被解析成
+        # "C:/tmp/spark-x", 用例假失败(2026-11-19 审计)。
+        absolute = _Path(tempfile.gettempdir()) / "spark-x"
+        with patch.dict("os.environ", {"SPARK_RUNTIME_DIR": str(absolute)}):
             self.assertEqual(
                 config._env_path("SPARK_RUNTIME_DIR", config.BASE_DIR / "runtime"),
-                _Path("/tmp/spark-x"),
+                absolute,
             )
 
 

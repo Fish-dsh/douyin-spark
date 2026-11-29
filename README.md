@@ -1,98 +1,182 @@
 # douyin-spark · 抖音自动续火花
 
-一个跑在 OrangePi Zero 3 上的无人值守脚本：每天自动给**有火花且需续**（以及**置顶好友**）的抖音好友发一条"续火花"，维持火苗不断。
+一台机器 + 一条定时任务（Linux cron / Windows 计划任务都行），就能每天自动把该续的聊天火花续掉；跑完自己留账，失败自己喊人。
 
-> **免责声明**：本项目仅供个人学习与自动化实践使用。请遵守《抖音用户协议》，并谨慎控制发送频率。使用本脚本产生的任何账号异常、风控、封禁或其他后果，均由使用者自行承担，作者概不负责。
+不要服务器、不要常开电脑：低配小板、旧笔记本、便宜 VPS 都够用（作者最初就是拿一块 1.5G 内存的 ARM 小板长期跑的，所以对弱机很友好）。
 
-## 工作原理
+> **免责声明**：本项目为个人自动化实践，与抖音官方无关。自动化操作可能触发平台风控，请自行评估风险并遵守平台协议；由此产生的任何后果由使用者自负。
 
-1. **定时触发**：cron 每天 00:00（**板子本地时**，Asia/Shanghai）调用 `run_cron.sh` 启动 `spark.py`（脚本内部自带 ±5 分钟抖动），非窗口期直接退出。
-2. **窗口校验**：`send_window` 配置允许发送的起止时间（HH:MM，按板子本地时判定），只有窗口内才继续。
-3. **登录态复用**：优先以 `runtime/storage.json` 中的 cookie/localStorage 恢复登录；若失效且 `config.json` 的该账号配了 `account`/`password`（`auto_login: true`），用账号密码自动重登，失败则记录退避时间避免频繁触发风控。密码来源是 **config.json 的 accounts 字段，不是 `.env`**——`.env` 只服务根 `login.py --password` 这一条人工登录入口（会话 28 已把这条链焊在 `tests/test_scheduler.py::TestRunBrowserReuse` 的断言里）。
-4. **自动发现好友**：扫描聊天列表，处理「火花需续」(need) 的好友；已续火花(active) 的好友自动跳过；**置顶好友不受状态检测影响、一律强制发送**（保证置顶好友火花不断）。不再支持 config 指定好友列表。
-5. **固定发送"续火花"**：优先发送抖音内置"续火花"表情，表情发送失败时以文字"续火花"兜底。
-6. **幂等**：`runtime/state.json` 记录每天已发好友，同一天不重复发送。
-7. **健康检查**：`health_check.py` 每天巡检（state 日期=今天 + spark.log 当日有收尾记录），失败执行 `config.json` 的 `notify_cmd` 告警并退出码 1，堵住无人值守的静默失败（详见 `docs/operations.md`）。
+`Python 3.11+` · `Playwright (Chromium)` · `MIT` · 全量单元测试（`pytest -q` 末行数字为准，别信写死的数字）
 
-## 目录结构
+---
 
-```
-douyin-spark/
-├── spark.py               # CLI 入口（转调 src/scheduler.run）
-├── login.py               # CLI 壳（登录逻辑实现在 src/login.py）
-├── run_cron.sh            # cron 入口包装脚本（承载 shell 逻辑，规避 cron 对 % 的解析）
-├── ruff.toml              # ruff 配置（豁免 BLE001/S110/S112 并注释原因）
-├── config.example.json    # 配置模板，复制为 config.json 后修改
-├── requirements.txt       # 依赖：playwright + ruff（版本已锁）
-├── logrotate.conf         # logrotate 配置模板（部署时手动复制到 /etc/logrotate.d/）
-├── src/                   # 核心逻辑包
-│   ├── scheduler.py       # 主流程编排（窗口校验、逐账号处理、失败补扫）
-│   ├── spark_status.py    # 火花检测（3策略：CSS class / 文字特征 / 图标扫描）
-│   ├── sender.py          # 点击/发送/确认（click_friend 三策略 + reload 重试）
-│   ├── discovery.py       # 发现编排（置顶强制续、active 跳过、need 待发）
-│   ├── session.py         # 会话生命周期+登录保障+内存控制
-│   ├── finder.py          # 选择器工具（wait_chat_list 等）
-│   ├── config.py          # 配置/state/窗口判定/.env
-│   ├── debug.py           # 截图 dump（runtime/heal_screenshots/）
-│   ├── login.py           # 登录逻辑（登录态存取、auto_login 密码重登）
-│   ├── self_heal.py       # 自愈门面：错误分类 → 本地恢复策略 → 告警（零 API、不改源码）
-│   ├── recovery.py        # 纯函数分类/恢复策略表（自愈的决策表，零依赖）
-│   ├── health_check.py    # 健康检查：state 日期+当日日志收尾校验
-│   └── streak_history.py  # 火花历史检测（覆盖门禁：近 3 天已续好友应再现今日发现名单）
-├── logutil.py             # 日志（控制台 + 持久文件句柄，轮转友好）
-├── tests/                 # unittest 全量测试（318 项，含自愈/调度/健康检查/PID 锁）
-├── runtime/               # 运行时生成物（gitignored）：spark.log / storage.json / state.json / heal_*
-├── .pi/
-│   ├── maintainer.md      # pi 的无人值守修复 Agent 提示词
-│   └── models.json        # glm provider 的 canonical 源（pi 实际读 ~/.pi/agent/models.json，部署时拷贝过去）
-├── docs/
-│   ├── deployment.md      # 部署到 OrangePi + cron + 内存优化
-│   ├── operations.md      # 配置说明 + 登录管理 + 运维/FAQ
-│   ├── self-heal.md       # 自愈机制详解
-│   └── decisions/         # 架构决策记录（ADR）
-├── README.md              # 本文档：快速开始 + 入口
-├── AGENTS.md              # AI agent 操作手册（命令、约定、坑）
-└── WORKLOG.md             # 项目工作日志（会话/事故/决策时间线）
-```
+## 它能做什么
 
-## 本机快速开始（Linux x86）
+- **无人值守**：cron 拉起，跑完自己退出；有 PID 锁，两条实例不会打架。
+- **自动发现**：不维护好友名单。扫描聊天列表，只处理「有火花且今天没动静」的人；置顶好友无条件强制发。
+- **表情优先、文字兜底**：先发内置"续火花"表情，面板打不开才退回文字"续火花"。
+- **按天幂等**：`runtime/state.json` 记住今天给谁发过，同一天不重复骚扰。
+- **登录态自愈**：优先复用 cookie/localStorage，失效时按配置用账号密码重登，失败退避 1 小时。
+- **失败可见**：语义化退出码 + 每日巡检 + 可选告警命令；宁可吵一次，不要静默断火。
 
-先在本机把链路跑通，再部署到板子。
+## 跑多快
+
+参考机是一块 1.5G 内存的 ARM 小板（Orange Pi Zero3，单核大约只有普通笔记本的十分之一），生产配置 2 个账号、每晚 8 个待续好友：
+
+| | 实测 |
+| --- | --- |
+| 一夜总耗时 | **6 分 30 秒**——其中约 3 分钟花在「每个账号开一次浏览器、加载一次整页」，剩下 8 个人共 3 分半 |
+| 人均 | **27 秒**（会话 51 之前是 138 秒，砍掉每人一次冗余整页重载换来的） |
+| 内存峰值 | Chromium 约 **1.28G**，1.5G 的板子压线跑，建议配 512M swap |
+
+真正的瓶颈是抖音页面自己的渲染，不是本机 CPU：换更强的机器收益有限，换更弱的机器也跑得动——因为它大部分时间在等，不在算。
+
+想动性能相关代码之前先看 [板端性能笔记](docs/notes/board-perf.md)：哪几个等待是保命的、哪几条路已经试死、收益天花板在哪。
+
+## 快速开始
+
+Linux：
 
 ```bash
-cd douyin-spark
+git clone <this-repo> douyin-spark && cd douyin-spark
 
-# 1. 创建虚拟环境并安装依赖
-python3 -m venv .venv
-.venv/bin/pip install -r requirements.txt
+./install.sh                                   # 解释器/依赖/浏览器/Xvfb/配置, 幂等, 缺什么直接说
 
-# 2. 安装 chromium（playwright 依赖）
-.venv/bin/playwright install chromium
+# 生成登录态（三选一）
+.venv/bin/python tools/import_browser_cookies.py --account main   # 复用日常 Edge 里已登好的抖音
+.venv/bin/python login.py --manual             # 弹出浏览器，人工扫码/登录后保存
+.venv/bin/python login.py --password           # 用 .env 里的账号密码登录
 
-# 3. 生成配置文件
-cp config.example.json config.json   # 编辑配置（好友自动发现，无需填列表）
-
-# 4. 填写登录凭据（账号密码用于登录）
-cp .env.example .env 2>/dev/null     # 存在则编辑；否则手动创建
-chmod 600 .env                       # 权限收紧，保护账号密码
-
-# 5. 密码登录（用 .env 账号密码生成登录态）
-.venv/bin/python login.py --password # 成功 → 生成 runtime/storage.json
-
-# 6. 演练验证（不真正发送，仅测定位链路）
-.venv/bin/python spark.py --dry-run
-
-# 7. 手动真实跑一次
-.venv/bin/python spark.py
+.venv/bin/python spark.py --dry-run            # 演练：只走定位链路，不真发
+.venv/bin/python spark.py                      # 真发（窗口内）
 ```
 
-## 文档导航
+Windows（PowerShell，命令把 `/` 换成 `\`、`.venv/bin/` 换成 `.venv\Scripts\`）：
 
-| 文档 | 内容 |
-| ---- | ---- |
-| [AGENTS.md](AGENTS.md) | AI agent 操作手册（命令、约定、坑、破坏性操作前检查） |
-| [docs/deployment.md](docs/deployment.md) | 部署到 OrangePi、cron 配置、内存优化、ssh 免密直连操作约定 |
-| [docs/operations.md](docs/operations.md) | config.json 配置、登录管理、常见问题、日常维护 |
-| [docs/self-heal.md](docs/self-heal.md) | 自愈机制（运行时自愈 + 本地恢复策略表 + 告警 + 保底重跑） |
-| [docs/decisions/2026-08-09-self-heal-pi-design.md](docs/decisions/2026-08-09-self-heal-pi-design.md) | 自愈重写架构决策（ADR） |
-| [WORKLOG.md](WORKLOG.md) | 项目工作日志：会话时间线、事故复盘、关键决策 |
+```powershell
+git clone <this-repo> douyin-spark; cd douyin-spark
+
+py -3 -m venv .venv
+.venv\Scripts\pip install -r requirements.txt
+.venv\Scripts\playwright install chromium
+
+copy config.example.json config.json
+
+.venv\Scripts\python tools\import_browser_cookies.py --account main   # 或 login.py --manual 扫码
+.venv\Scripts\python spark.py --dry-run
+.venv\Scripts\python spark.py
+```
+
+浏览器必须是"有头"模式（`headless: false`），否则抖音会拦截——这条是硬约束。Linux 上靠 Xvfb 提供显示号（`display: ":99"`），Windows 直接用桌面会话，`display` 留空即可。部署前先看 [部署文档](docs/deployment.md)。
+
+## 常用命令
+
+| 想干什么 | 命令 |
+| -------- | ---- |
+| 昨晚到底成没成（一句话） | `python spark.py --status` |
+| 今晚还能不能跑（体检） | `python spark.py --doctor` |
+| 演练（不真发） | `python spark.py --dry-run` |
+| 立刻补发（无视时间窗） | `python spark.py --force` |
+| 登录态失效后重新登录 | `python login.py --manual` |
+| 复用浏览器里已登好的抖音 | `python tools/import_browser_cookies.py --account main` |
+| 配置/收尾/有头/显示四项巡检 | `python -m src.health_check` |
+| 这周有人断了吗 | `python -m src.weekly_report` |
+| 提交前自检 | `python tools/verify.py` |
+| 本地开发（不碰正式账本） | `./run_dev.sh --dry-run` |
+
+想省掉扫码：`import_browser_cookies.py` 会让你日常在用的 Edge/Chrome 临时加载一个只申请 `cookies` 权限的小扩展，把已登录会话导成 `runtime/storage_<账号>.json`——主链路照旧读这个文件，发送代码一行没改。要求那个浏览器先**完全退出**（后台残留进程会让新窗口把参数移交给老进程，扩展不加载）。
+
+## 配置速查
+
+`config.json`（模板见 `config.example.json`），最常改的就这几项：
+
+| 字段 | 默认 | 说明 |
+| ---- | ---- | ---- |
+| `send_window` | `23:30`–`00:30` | 允许自动开始的时间窗（本地时），只约束开始时刻 |
+| `accounts` | **必填**（无默认） | 多账号：每项含 `name` / `storage_file` / `state_file`，可加 `account` / `password`；缺这一项整轮什么都不做 |
+| `headless` | `false` | **必须为 false**（抖音会拦无头；弱机无头渲染容易挂死）。漏写这个键也按 `false`（有头）跑 |
+| `display` | `:99` | Xvfb 虚拟显示编号 |
+| `perf_profile` | `low` | `low`=低配机 / `mid`=普通笔记本 / `high`=高性能机（不确定就留 `low`） |
+| `notify_cmd` | `""` | 失败告警命令，`HEALTH_FAIL_MSG` 环境变量带原因 |
+
+全部字段、环境变量、多账号与登录凭据规则见 [配置文档](docs/configuration.md)。
+
+## 部署
+
+Linux + cron：
+
+```bash
+sudo rsync -a --exclude runtime --exclude .venv ./ /opt/douyin-spark/   # 1. 放代码（路径可在 run_cron.sh 改）
+sudo apt install -y xvfb                                                 # 2. 虚拟显示（有头浏览器的前提）
+cd /opt/douyin-spark && ./install.sh                                     # 3. 依赖 + 浏览器 + 配置, 幂等可重跑
+# 4. crontab：
+#   0 0 * * *  cd /opt/douyin-spark && ./run_cron.sh
+#  45 1 * * *  cd /opt/douyin-spark && .venv/bin/python -m src.health_check
+```
+
+Windows + 计划任务（`run_cron.ps1` 与 `run_cron.sh` 判据一一对应：同样的 90 分钟首轮、01:35 硬截止、退出码分流与重试矩阵）：
+
+```powershell
+schtasks /Create /TN douyin-spark /SC DAILY /ST 00:00 /TR ^
+  "powershell -NoProfile -ExecutionPolicy Bypass -File C:\douyin-spark\run_cron.ps1"
+schtasks /Create /TN douyin-spark-check /SC DAILY /ST 01:45 /TR ^
+  "powershell -NoProfile -ExecutionPolicy Bypass -Command ^"cd C:\douyin-spark; .venv\Scripts\python -m src.health_check --quiet --notify-only-on-change^""
+```
+
+细节（同步方式、低配机内存优化、Python 版本对齐）见 [部署文档](docs/deployment.md)。
+
+## 已知限制
+
+- **页面改版会让选择器失效**：扫聊天列表靠四条策略（CSS 类名 → 文本特征 → 火焰图标 → 结构兜底），其中只有一条锚定混淆类名；改版通常先打掉前两条，靠后两条与视觉兜底救场。真遇上改版，按 [页面锚点对照表](docs/ui-map.md) 一条条换，不用通读 1500 行的 `sender.py`。
+- **滑块/行为验证码不处理**：只伪装自动化特征，绝不碰验证码，撞到就退避等下一晚。
+- **不做协议逆向**：火花天数走 WebSocket 二进制 protobuf，硬啃是军备竞赛，本项目天花板是"把 UI 操作做稳"。
+- **Windows 只是能用，不是验证过的生产环境**：2026-11-20 在本机 Windows 上跑过 `spark.py --dry-run` 演练（浏览器真的起来、打开抖音聊天页、判未登录、按退出码 2 收场），但整套链路的生产验证仍在 Linux 板子上做。Windows 上没有 Xvfb，有头模式直接用桌面会话（`display` 留空）。
+- **没装 playwright 浏览器时**：`playwright install chromium` 只装 playwright 自带那份；本机已有 Chrome/Edge 的话，设 `PLAYWRIGHT_CHROMIUM_PATH` 指向 `chrome.exe` 也能跑。启动失败会打印期望路径与两条修法，不会只甩一段英文栈。
+
+## 代码地图
+
+想改哪里先看这里（完整链路见 [docs/architecture.md](docs/architecture.md)）：
+
+```
+install.sh           一条命令装好：解释器/依赖/浏览器/Xvfb/配置（幂等，--check 只检查）
+spark.py             入口：参数 → (--status 走只读查询) → 时间窗校验 → src.scheduler.run()
+run_cron.sh          cron 包装（Linux）：超时兜底、硬截止、退出码转重试
+run_cron.ps1         同一套判据的 Windows 版（计划任务入口）
+src/scheduler.py     唯一的编排者：发现 → 逐个好友 → 表情 → 文字 → 视觉兜底
+src/runtime_lock.py  PID 锁：跨进程互斥，拿不到就退 4
+src/discovery.py     扫聊天列表，挑出「有火花且今天没动静」的人
+src/spark_status.py  火花天数识别：CSS 类名 → 文本特征 → 火焰图标 → 结构兜底
+src/sender.py        发送与确认：表情面板、文字、几何点击、新增气泡判定
+src/self_heal.py     错误分类 → 恢复动作 → 告警
+src/status.py        一句话状态：最近一夜发了几个、失败在哪、下一步查什么
+src/doctor.py        体检：今晚能不能跑（配置语义/登录态年龄/cron/显示/时区/磁盘/锁）
+src/health_check.py  次日巡检（CLI，也是告警出口）
+tools/               自检入口 verify.py + 诊断脚本：策略直方图、任务看门狗、协议嗅探金丝雀
+tests/               全量 `pytest -q`，不开浏览器、不碰真账号（耗时看末行）
+```
+
+依赖是单向的：`logutil` / `src.config` / `src.perf` 是底座，`src.scheduler` 只往下调，兄弟模块之间互不 import（24 个模块，零循环依赖）。
+
+## 文档
+
+README 只放主干，细节都在 `docs/`：
+
+| 读者 | 文档 | 内容 |
+| ---- | ---- | ---- |
+| 人 | [docs/architecture.md](docs/architecture.md) | 一个夜晚的完整链路、每处设计为什么这么定、各模块职责 |
+| 人 | [docs/configuration.md](docs/configuration.md) | 全部配置字段、环境变量、登录凭据从哪里读 |
+| 人 | [docs/deployment.md](docs/deployment.md) | 部署到 Linux 机器、cron、低配机内存优化 |
+| 人 | [docs/operations.md](docs/operations.md) | 退出码、每日巡检、登录管理、时区与 FAQ |
+| **Agent** | [docs/ui-map.md](docs/ui-map.md) | **页面改版对照表**：哪个字/类名/像素变了该改哪一行、改完怎么验 |
+| 人 | [docs/self-heal.md](docs/self-heal.md) | 自愈机制：错误分类、恢复策略表、告警 |
+| 人 | [docs/development.md](docs/development.md) | 跑测试、lint、本地开发、提 PR 前自检 |
+| Agent | [AGENTS.md](AGENTS.md) | 仓库地图、命令清单、改动约定（给 AI/自动化代理看的） |
+| 人 | [docs/notes/](docs/notes/README.md) | **研发实况笔记**：会话工作日志、小板开 GPU 的实测报告、每日交接单（已脱敏） |
+
+## 参与
+
+[![](https://img.shields.io/badge/powered_by-dsh-4D6BFE?style=flat-square&logo=deepseek&logoColor=white)](https://github.com/deepseek-ai/deepseek-harness)
+
+## 许可证
+
+[MIT](LICENSE)。欢迎 fork 自用；如果你把它跑在更差的硬件上还成功了，那挺厉害的。

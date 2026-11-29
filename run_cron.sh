@@ -7,10 +7,15 @@ mkdir -p runtime
 # 有头 chromium 跑在 Xvfb 虚拟显示上(规避抖音 headless 拦截, 2026-09-24)
 # Xvfb 由 xvfb.service 常驻 :99; 可用 SPARK_DISPLAY 覆盖
 export DISPLAY="${SPARK_DISPLAY:-:99}"
+# 生产档位焊死(2026-11-01): 板子只有 4 核/1.5G + Xvfb 软渲染, 慢在抖音侧渲染而不是
+# 本机算力, 高档位收窄超时都是「更快失败」而不是「更快成功」。这里显式落 low,
+# 挡住 config.json / SPARK_PERF_PROFILE / 环境残留任何一条把档位带偏的路。
+# 本机开发不要改这行, 走 run_dev.sh(它用 config.dev.json 的 perf_profile)。
+export SPARK_PERF_PROFILE=low
 # 退出码语义:
 #   0 = 成功/无待续好友/窗口外
 #   3 = 本进程内重试仍失败 → 冷却180s冷启动重跑, 最多3次
-#   1 = 一般异常 → 重试 1 次(2026-09-30 事故: main 失败后 qyf 根本没跑;
+#   1 = 一般异常 → 重试 1 次(2026-09-30 事故: main 失败后 好友F 根本没跑;
 #       但 rc=1 重试前必须检查剩余窗口, 00:20 后不重试, 避免耗尽整窗)
 #   2 = 未登录 → 直接退出, 不重试
 #   4 = 未获得 PID 锁(另一实例持锁) → 本次跳过, 不重试; **不当成功**(2026-10-01 评审:
@@ -50,6 +55,18 @@ for attempt in 1 2 3; do
     fi
     _tmo=90
     [ "$_left" -lt "$_tmo" ] && _tmo="$_left"
+    # 把硬截止时刻(逻辑运行日的 00:00 + 95 分钟)导给 spark.py: 补扫阶段据此判断
+    # 「还有没有余量再多开一人」—— 烧穿 timeout 会得到 rc=124 而 run_cron 对它直接
+    # 退出不重试, 比「少补扫一个」更糟。
+    # 逻辑运行日 ≠ 今天: 窗口跨午夜(23:30-00:30), 23 点后手动补跑的那一次属于**明天**
+    # 那一晚。照「今天零点」算, 硬截止就成了 22 小时前的过去时刻, 补扫余量恒为负
+    # (2026-11-20 审查发现)。判据直接用 _now_min() 的负数语义, 不再另取一次墙上时钟。
+    if [ "$(_now_min)" -lt 0 ]; then
+        _day_zero=$(date -d "tomorrow 00:00" +%s)
+    else
+        _day_zero=$(date -d "today 00:00" +%s)
+    fi
+    export SPARK_DEADLINE_EPOCH=$(( _day_zero + _HARD_STOP_MIN * 60 ))
     if [ "$_tmo" -ne 90 ]; then
         echo "$(date '+%F %T') [run_cron] 第 ${attempt} 轮按硬截止收窄 timeout: ${_tmo}m(距 01:35 剩 ${_left} 分钟)" >> runtime/spark.log
     fi

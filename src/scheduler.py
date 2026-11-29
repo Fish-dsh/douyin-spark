@@ -9,13 +9,12 @@ import random
 import sys
 import time
 from datetime import datetime
-from pathlib import Path
 
 from playwright.sync_api import sync_playwright
 
 from logutil import _offline_entry, log
 
-from . import events, recovery, streak_history
+from . import events, net_sniff, perf, recovery, runtime_lock, streak_history
 from .config import (
     CHAT_URL,
     DEFAULT_BROWSER_RECYCLE_MB,
@@ -31,7 +30,6 @@ from .config import (
 from .debug import dump_page
 from .discovery import HealRetryFailed, RenderHangDetected, discover_pending_friends
 from .finder import chat_page_ready, page_render_state, wait_chat_list, wait_chat_ui
-from .net_sniff import sniff_report
 from .self_heal import self_heal
 from .sender import (
     click_friend,
@@ -57,13 +55,11 @@ _HEALABLE_ERRORS = (TimeoutError, OSError, ConnectionError, BrokenPipeError)
 
 # 拟人化节奏(2026-10-05): 原先好友之间零间隔连发、整轮只在开头抖 0-5 分钟,
 # 是"定时批量任务"的强特征。改为好友间随机停顿, 起始抖动放宽到 30 分钟。
-_SEND_GAP_RANGE = (0.5, 1.2)  # 好友之间的随机停顿(秒)
+# 数值已移入 src/perf.py 的 send_gap_ms(板端 500-1200ms, 桌面档 300-800ms)。
 # 2026-11-01: 原 3.0–15.0s(平均 9s/好友, 一晚 9 个好友≈2 分钟)。用户判断
 # 这个节奏给得过多: 真人连着点几个「续火花」本来就是一两秒一个, 9s 反而
 # 不像人。改为 0.5–1.2s; 需要回退用环境变量 SPARK_SEND_GAP="3,15"。
 _START_JITTER_MAX = 1800  # 每轮起始随机抖动上限(秒)
-
-_PID_FILE = None  # type: ignore[assignment]
 
 
 # 业务心跳(ChatGPT 外部评审 round-2 ④): 健康检查原先只认「进程还活着」, 但
@@ -127,89 +123,24 @@ def _check_clock_sanity() -> None:
         log(f"[warn] 系统时钟异常({now:%Y-%m-%d %H:%M}), RTC 可能未同步")
 
 
-_PID_STALE_SEC = 3 * 3600  # PID 文件超过该年龄一律视为陈旧锁(兜住 PID 复用/无权限读取)
-
-
-def _pid_is_spark(pid: int) -> bool:
-    """该 PID 是否确实是 spark.py 主任务(而非被复用的无关进程)。"""
-    try:
-        cmdline = Path(f"/proc/{pid}/cmdline").read_bytes().decode("utf-8", "replace")
-    except OSError:
-        return False
-    return "spark.py" in cmdline
-
-
-def _acquire_pid_lock() -> bool:
-    """PID 文件互斥: 防止 cron 重叠导致双实例争抢 512MB 内存。返回 True = 获锁成功。
-
-    **豁免位 `SPARK_SKIP_PID_LOCK=1`**(持锁期间手工跑验证子进程专用): 主任务持锁期间想手工跑
-    `spark.py --dry-run/--verify-send` 时, 子进程若照常争锁, 会看见父 PID 存活 → 走
-    "另一实例运行中"分支 → 裸 return → **rc=0 且日志无「待发送≥1」** → `_log_evidence`
-    判定无证据(2026-10-01 评审发现)。置位后本进程不写 PID 文件, 因此也不会在退出时误删
-    父进程的锁。
-    """
-    global _PID_FILE
-    if os.environ.get("SPARK_SKIP_PID_LOCK", "").strip().lower() in (
-        "1",
-        "true",
-        "yes",
-    ):
-        log("[lock] SPARK_SKIP_PID_LOCK 已置位, 跳过 PID 互斥(不写 PID 文件)")
-        return True
-    _PID_FILE = os.path.join(
-        os.path.dirname(os.path.dirname(__file__)), "runtime", ".spark.pid"
-    )
-    try:
-        os.makedirs(os.path.dirname(_PID_FILE), exist_ok=True)
-        if os.path.isfile(_PID_FILE):
-            stale = False
-            try:
-                age = time.time() - os.path.getmtime(_PID_FILE)
-                if age > _PID_STALE_SEC:
-                    stale = True
-                    log(
-                        f"[warn] PID 文件已存在 {age / 3600:.1f}h"
-                        f"(超过 {_PID_STALE_SEC / 3600:.0f}h 上限), 视为陈旧锁并接管"
-                    )
-            except OSError:
-                pass
-            if not stale:
-                old_pid = None
-                try:
-                    old_pid = int(Path(_PID_FILE).read_text(encoding="utf-8").strip())
-                    os.kill(old_pid, 0)
-                except (ValueError, OSError):
-                    old_pid = None
-                if old_pid is not None:
-                    if _pid_is_spark(old_pid):
-                        log(f"[warn] 另一实例运行中(PID {old_pid}), 退出")
-                        return False
-                    log(
-                        f"[warn] PID {old_pid} 存活但 cmdline 非 spark.py"
-                        "(疑似 PID 复用), 视为陈旧锁并接管"
-                    )
-        with open(_PID_FILE, "w", encoding="utf-8") as f:
-            f.write(str(os.getpid()))
-        return True
-    except OSError as exc:
-        log(f"[warn] PID 锁获取失败(继续执行): {exc}")
-        return True
-
-
-def _release_pid_lock() -> None:
-    if _PID_FILE:
-        try:
-            os.unlink(_PID_FILE)
-        except OSError:
-            pass
-
-
 def _fmt_duration(sec: float) -> str:
     """格式化耗时: <60s 显示秒, >=60s 显示分秒。"""
     if sec < 60:
         return f"{sec:.1f}s"
     m, s = divmod(sec, 60)
     return f"{int(m)}m{s:.1f}s"
+
+
+def _fmt_stages(marks: list) -> str:
+    """把 [(阶段名, 秒)] 渲染成日志尾巴: " (打开会话 12.1s / 表情 9.4s)"。
+
+    为什么要有(2026-11-19): 板端一夜的实测数据只到「每个好友总共 27s」这一层,
+    27s 里究竟是渲染、是表情面板、还是发送确认, 日志里看不出来 —— 于是任何优化
+    都只能靠猜。这里把阶段拆开, 下一夜的数字就能直接指出该动哪一段。
+    """
+    if not marks:
+        return ""
+    return " (" + " / ".join(f"{name} {sec:.1f}s" for name, sec in marks) + ")"
 
 
 def _heal_after_send_failure(
@@ -272,6 +203,21 @@ def _discard_shared_browser(browser, context) -> None:
     close_session(browser, None)
 
 
+def _close_handoff(session) -> None:
+    """关掉发现阶段交下来的会话(没有就什么都不做)。
+
+    只在**不走发送阶段**的提前返回路径上调用(无待续/窗口外/覆盖门禁/verify-send):
+    正常情况下这个会话会被发送阶段的第一个好友接过去, 由那边按复用规则关闭。
+    """
+    if not session:
+        return
+    try:
+        browser, context, _page = session
+    except Exception:
+        return
+    close_session(browser, context)
+
+
 def _recycle_if_low_memory(shared_browser, threshold_mb: float):
     """复用模式下按剩余内存决定是否回收浏览器实例。
 
@@ -295,12 +241,16 @@ def _recycle_if_low_memory(shared_browser, threshold_mb: float):
 
 
 def _panel_wait_ms() -> int:
-    """可信点击后等待会话面板挂载的首段预算(毫秒); SPARK_PANEL_WAIT_MS 可覆盖。"""
+    """可信点击后等待会话面板挂载的首段预算(毫秒)。
+
+    2026-11-01: 默认值改由性能档位决定(perf.panel_wait_ms), SPARK_PANEL_WAIT_MS
+    仍可覆盖(区间 500-15000ms), 真机微调不必改代码。
+    """
     try:
-        v = int(os.environ.get("SPARK_PANEL_WAIT_MS", "2500"))
+        v = int(os.environ.get("SPARK_PANEL_WAIT_MS", "") or perf.ms("panel_wait_ms"))
     except ValueError:
-        return 2500
-    return v if 500 <= v <= 15000 else 2500
+        return perf.ms("panel_wait_ms")
+    return v if 500 <= v <= 15000 else perf.ms("panel_wait_ms")
 
 
 def _send_gap_range() -> tuple[float, float]:
@@ -315,7 +265,7 @@ def _send_gap_range() -> tuple[float, float]:
                     return (lo, hi)
             except ValueError:
                 pass
-    return _SEND_GAP_RANGE
+    return perf.send_gap_range_sec()
 
 
 def _page_usable(page) -> bool:
@@ -336,13 +286,95 @@ def _page_usable(page) -> bool:
 _IDENTITY_STRICT = False
 
 
+def _await_chat_panel(page, name: str) -> bool:
+    """等会话面板(消息输入框)挂载; 两次都等不到返回 False。
+
+    2026-10-06 好友A事故: 点击列表项同秒即返回, 面板可能尚未挂载, 直接发送会把
+    顶部搜索框 input[type=text] 当输入框, 字打进搜索框变成假发送。取证 v1-v6
+    (板子实测): 重燃会话对一切可信点击 90s 不挂载, 唯有会话行上的合成事件序列能
+    打开 -> 首等超时后用 synthetic_click_row 抢救一次, 仍不挂载则快速失败
+    (不盲发: 无面板必败, 盲发只会烧重试预算并留下假发送风险)。
+
+    首段时长见 _panel_wait_ms()(默认 2.5s, SPARK_PANEL_WAIT_MS 可调): 板端实测
+    可信点击有时根本不打开面板, 而合成点击 1s 内就能打开, 白等 12.5s/好友不划算。
+    """
+    try:
+        page.wait_for_selector(
+            '[contenteditable="true"]', state="visible", timeout=_panel_wait_ms()
+        )
+    except Exception:
+        hit = synthetic_click_row(page, name)
+        if hit:
+            log(
+                f"[核对] 可信点击未打开面板, 已向会话行合成点击 {hit}, "
+                f"再等 {perf.ms('contenteditable_ms') / 1000:.1f}s"
+            )
+        else:
+            log("[核对] 可信点击未打开面板, 且会话行合成点击定位失败")
+        try:
+            page.wait_for_selector(
+                '[contenteditable="true"]',
+                state="visible",
+                timeout=perf.ms("contenteditable_ms"),
+            )
+        except Exception:
+            log(
+                f"[失败] 『{name}』会话面板两次等待"
+                f"({_panel_wait_ms() / 1000:.1f}s+{perf.ms('contenteditable_ms') / 1000:.1f}s)"
+                f"均未挂载, 快速失败不盲发"
+            )
+            return False
+    return True
+
+
+def _verify_friend_identity(
+    page, name: str, account: str, attempt: str, *, strict: bool = False
+) -> bool:
+    """发送前核对右栏是不是这个人; 未通过时向会话行合成点击抢救一次再复检。
+
+    骨架期(读不到)先复检再裁决, 见 sender.verify_chat_opened_ready。
+    性能(2026-11-01): 复用页面时上一个好友的面板可能还挂在右栏, 此时可信点击没
+    生效 -> 核对看到的是"上一个好友" -> 判冲突。板端探针实测合成点击能可靠切换
+    会话, 故冲突时抢救一次(最多一次, 不循环)。
+    """
+    ok_id, id_detail = verify_chat_opened_ready(page, name, strict=strict)
+    log(f"[核对] {id_detail}")
+    events.emit(
+        "identity",
+        "verify",
+        "ok" if ok_id else "failed",
+        friend=name,
+        account=account,
+        attempt=attempt,
+        verified=True if "confirmed" in id_detail else None,
+        error_class=None if ok_id else "identity_conflict",
+        extra={"detail": id_detail[:80]},
+    )
+    if not ok_id:
+        hit = synthetic_click_row(page, name)
+        if hit:
+            log(f"[重试] 身份核对未通过, 已向会话行合成点击 {hit}, 再复检一次")
+            try:
+                page.wait_for_selector(
+                    '[contenteditable="true"]',
+                    state="visible",
+                    timeout=perf.ms("contenteditable_retry_ms"),
+                )
+            except Exception:
+                log("[重试] 合成点击后仍无会话面板")
+            ok_id, id_detail = verify_chat_opened_ready(page, name, strict=strict)
+            log(f"[重试] 复检: {id_detail}")
+    return ok_id
+
+
 def process_friend(
     page, account: dict, name: str, dry_run: bool, *, parent: str | None = None
 ) -> tuple[str, bool]:
+    """处理单个好友; 返回 (状态, 是否已发送)。状态: ok / fail / logged_out"""
     # 复用上一个好友的页面时, 身份核对「读不到」不许放行: 右栏可能还是上一位,
     # 半渲染瞬间放行 = 把消息发给不确定的人。由 _send_phase 按本轮是否复用设置。
+    # (2026-11-19: 这行原先压在 docstring 上面, 于是本函数其实没有 docstring。)
     strict_identity = _IDENTITY_STRICT
-    """处理单个好友; 返回 (状态, 是否已发送)。状态: ok / fail / logged_out"""
     acc_name = account.get("name", "?") if isinstance(account, dict) else "?"
     # a0 是本好友这一轮的根 attempt: 表情→文字→视觉→自愈重跑 全部挂在它下面
     a0 = parent or events.attempt_id()
@@ -358,6 +390,20 @@ def process_friend(
     log(f"[debug] process_friend 开始: {name}")
     _heartbeat(f"friend_start:{name}", acc_name, name)
     _t0 = time.monotonic()
+    _marks: list = []
+    _prev = [_t0]
+
+    def _mark(stage: str) -> None:
+        """记一段阶段耗时(只用于日志, 任何异常都不许影响发送)。"""
+        now = time.monotonic()
+        _marks.append((stage, now - _prev[0]))
+        _prev[0] = now
+
+    def _timing() -> None:
+        log(
+            f"[timing] process_friend({name}) 耗时 "
+            f"{_fmt_duration(time.monotonic() - _t0)}{_fmt_stages(_marks)}"
+        )
 
     try:
         # 性能(2026-11-01): 旧实现每个好友都整页 goto 一次, 板端实测每次重载
@@ -369,25 +415,24 @@ def process_friend(
         if _skip_reload and chat_page_ready(page):
             log("[perf] 已在聊天页且会话列表就绪, 跳过本次整页重载")
         else:
-            page.goto(CHAT_URL, wait_until="domcontentloaded", timeout=30000)
-            page.wait_for_timeout(500)
+            page.goto(
+                CHAT_URL, wait_until="domcontentloaded", timeout=perf.ms("page_dom_ms")
+            )
+            page.wait_for_timeout(perf.ms("short_settle_ms"))
         if not wait_chat_ui(page):
             log("[warn] 聊天区域未完全就绪, 继续尝试")
         from .login import is_logged_in
 
         if not is_logged_in(page, quick=True):
             log("[登录] 会话已失效, 终止后续好友")
-            log(
-                f"[timing] process_friend({name}) 耗时 {_fmt_duration(time.monotonic() - _t0)}"
-            )
+            _timing()
             return "logged_out", False
         list_ok = wait_chat_list(page)
+        _mark("打开页面")
     except Exception as exc:
         log(f"[错误] 打开聊天页失败: {exc}")
         dump_page(page)
-        log(
-            f"[timing] process_friend({name}) 耗时 {_fmt_duration(time.monotonic() - _t0)}"
-        )
+        _timing()
         return "fail", False
 
     if not list_ok:
@@ -404,8 +449,8 @@ def process_friend(
     if clicked is None:
         log(f"[重试] 首次定位『{name}』失败, 重新加载页面重试")
         try:
-            page.reload(wait_until="domcontentloaded", timeout=20000)
-            page.wait_for_timeout(1000)
+            page.reload(wait_until="domcontentloaded", timeout=perf.ms("reload_ms"))
+            page.wait_for_timeout(perf.ms("post_reload_settle_ms"))
             if not wait_chat_ui(page):
                 log("[重试] 聊天区域未就绪")
             clicked = click_friend(page, name)
@@ -413,16 +458,13 @@ def process_friend(
             log(f"[重试] 重载失败: {exc}")
     if clicked is None:
         log(f"[失败] 未能定位到好友『{name}』, 跳过该好友")
-        log(
-            f"[timing] process_friend({name}) 耗时 {_fmt_duration(time.monotonic() - _t0)}"
-        )
+        _timing()
         return "fail", False
 
+    _mark("定位好友")
     if dry_run:
         log(f"[dry-run] 『{name}』定位链路 OK, 未真正发送 (如需发送请去掉 --dry-run)")
-        log(
-            f"[timing] process_friend({name}) 耗时 {_fmt_duration(time.monotonic() - _t0)}"
-        )
+        _timing()
         return "ok", False
 
     # 性能(2026-11-01): 首段等待 15s 太长。板端实测(下午探针)可信点击有时根本
@@ -434,66 +476,16 @@ def process_friend(
     # 取证 v1-v6(板子实测): 重燃会话对一切可信点击 90s 不挂载面板, 唯有会话行上的
     # 合成事件序列能打开 → 首等超时后用 synthetic_click_row 抢救一次, 仍不挂载则
     # 快速失败(不盲发: 无面板必败, 盲发只会烧重试预算并留下假发送风险)。
-    try:
-        page.wait_for_selector(
-            '[contenteditable="true"]', state="visible", timeout=_panel_wait_ms()
-        )
-    except Exception:
-        hit = synthetic_click_row(page, name)
-        if hit:
-            log(f"[核对] 可信点击未打开面板, 已向会话行合成点击 {hit}, 再等 15s")
-        else:
-            log("[核对] 可信点击未打开面板, 且会话行合成点击定位失败")
-        try:
-            page.wait_for_selector(
-                '[contenteditable="true"]', state="visible", timeout=15000
-            )
-        except Exception:
-            log(f"[失败] 『{name}』会话面板两次等待(15s+15s)均未挂载, 快速失败不盲发")
-            log(
-                f"[timing] process_friend({name}) 耗时 {_fmt_duration(time.monotonic() - _t0)}"
-            )
-            return "fail", False
-
-    # 身份核对: 骨架期(读不到)先复检再裁决, 见 sender.verify_chat_opened_ready。
-    ok_id, id_detail = verify_chat_opened_ready(page, name, strict=strict_identity)
-    log(f"[核对] {id_detail}")
-    events.emit(
-        "identity",
-        "verify",
-        "ok" if ok_id else "failed",
-        friend=name,
-        account=acc_name,
-        attempt=a0,
-        verified=True if "confirmed" in id_detail else None,
-        error_class=None if ok_id else "identity_conflict",
-        extra={"detail": id_detail[:80]},
-    )
-    if not ok_id:
-        # 性能(2026-11-01): 复用页面时, 上一个好友的会话面板可能还挂在右栏,
-        # 此时可信点击没生效 → 身份核对看到的是"上一个好友" → 判冲突。板端探针
-        # 实测合成点击能可靠切换会话, 故冲突时先抢救一次(最多一次, 不循环)。
-        hit = synthetic_click_row(page, name)
-        if hit:
-            log(f"[重试] 身份核对未通过, 已向会话行合成点击 {hit}, 再复检一次")
-            try:
-                page.wait_for_selector(
-                    '[contenteditable="true"]', state="visible", timeout=8000
-                )
-            except Exception:
-                log("[重试] 合成点击后仍无会话面板")
-            ok_id, id_detail = verify_chat_opened_ready(
-                page, name, strict=strict_identity
-            )
-            log(f"[重试] 复检: {id_detail}")
-
-    if not ok_id:
-        log(f"[失败] 『{name}』发送前身份核对未通过, 跳过(不盲发)")
-        log(
-            f"[timing] process_friend({name}) 耗时 {_fmt_duration(time.monotonic() - _t0)}"
-        )
+    if not _await_chat_panel(page, name):
+        _timing()
         return "fail", False
 
+    if not _verify_friend_identity(page, name, acc_name, a0, strict=strict_identity):
+        log(f"[失败] 『{name}』发送前身份核对未通过, 跳过(不盲发)")
+        _timing()
+        return "fail", False
+
+    _mark("打开会话")
     # 固定发送"续火花": 优先表情包, 失败以文字兜底。
     log(f"[发送] 模式: 表情包 ({SEND_STICKER})")
     a_sticker = events.attempt_id()
@@ -506,6 +498,7 @@ def process_friend(
         account=acc_name,
     )
     log(f"[发送] 生效策略: {method}")
+    _mark("表情")
     events.emit(
         "sticker",
         "send",
@@ -517,9 +510,7 @@ def process_friend(
         extra={"method": method[:60]},
     )
     if sent:
-        log(
-            f"[timing] process_friend({name}) 耗时 {_fmt_duration(time.monotonic() - _t0)}"
-        )
+        _timing()
         return "ok", True
     log(f"[失败] 『{name}』表情发送失败, 以文字兜底『{SEND_STICKER}』")
 
@@ -530,6 +521,7 @@ def process_friend(
     base = read_tail(page)
     log(f"[确认] 文字层基线: 气泡数={base[0]}, 尾部={base[1][:24]!r}")
     a_text = events.attempt_id()
+    tally0 = net_sniff.counts(page)
     sent, method = send_message(
         page,
         SEND_STICKER,
@@ -548,6 +540,9 @@ def process_friend(
         account=acc_name,
     )
     log(f"[确认] {detail}")
+    # 网络旁证: 只写日志, 不参与判定(与表情层同口径)
+    net_sniff.note_send_window(page, tally0, name)
+    _mark("文字确认")
     # 与 confirm_send 共用 a_text: 先报 ok 又被否掉 = false_positive(谎报)
     events.emit(
         "text",
@@ -562,9 +557,7 @@ def process_friend(
     )
     log(f"[debug] confirm_send 返回 okc={okc}, detail={detail}")
     if sent and okc:
-        log(
-            f"[timing] process_friend({name}) 耗时 {_fmt_duration(time.monotonic() - _t0)}"
-        )
+        _timing()
         return "ok", True
     log(f"[失败] 『{name}』发送未确认成功")
     # Emergency Visual Fallback: 表情+文字各发送层全失败(=本来就要失败)时,
@@ -573,14 +566,13 @@ def process_friend(
     ok_cv, cv_detail = cv_send_fallback(
         page, SEND_STICKER, name, attempt=a_cv, parent=a_text, account=acc_name
     )
+    _mark("视觉兜底")
     if ok_cv:
         log(f"[发送] 视觉兜底救回: {cv_detail}")
-        log(
-            f"[timing] process_friend({name}) 耗时 {_fmt_duration(time.monotonic() - _t0)}"
-        )
+        _timing()
         return "ok", True
     log(f"[失败] 『{name}』视觉兜底也未成功: {cv_detail}")
-    log(f"[timing] process_friend({name}) 耗时 {_fmt_duration(time.monotonic() - _t0)}")
+    _timing()
     return "fail", False
 
 
@@ -589,7 +581,7 @@ def has_login_state(account: dict) -> bool:
 
     调度判据: 只要"当前能登录"就应处理——登录态有效 ≠ 必须配凭据。
     main 账号有有效 storage.json 但无 account/password, 需靠本函数放行;
-    qyf 无 storage 文件则不放行(未登录不算可处理账号)。
+    好友F 无 storage 文件则不放行(未登录不算可处理账号)。
     """
     try:
         sf = get_account_storage_file(account)
@@ -612,7 +604,11 @@ def _discover_with_hang_retry(
     渲染挂死(body 全空)是瞬时环境问题: 重开会话重试 1-2 次, 不走恢复策略
     (2026-09-30 事故: 渲染挂死被误判为选择器失效, 白烧 35 分钟 API(旧 AI 链))。
 
-    返回 (pending, 退出码): 退出码 0 = 发现成功(pending 可为空);
+    返回 (pending, 退出码, 会话): 退出码 0 = 发现成功(pending 可为空);
+    会话 = (browser, context, page) 或 None。**成功时不再关掉浏览器**(2026-11-19):
+    板端一夜要付两次 chromium 冷启动 + 两次整页加载(发现一次、发送一次), 而发现
+    结束时的页面正好停在聊天页、会话列表已就绪 —— 交给发送阶段第一个好友直接用,
+    两笔开销一起省掉。失败/异常路径一律返回 None(会话已在本函数里关干净)。
     1 = 渲染挂死重开仍空白/一般异常; 2 = 未登录且无法自动登录(重试无益, 但不影响
     其他账号); 3 = 自愈后重试仍失败(需冷启动重跑)。
     KeyboardInterrupt 不在此捕获, 交由调用方统一处理(与原行为一致)。
@@ -625,7 +621,13 @@ def _discover_with_hang_retry(
     while True:
         try:
             browser, context, page = open_session(p2, cfg, account)
+            _t_list = time.monotonic()
             list_ok = wait_chat_list(page)
+            # 与 open_session 的三阶段计时拼起来, 才算得出「固定开销」的完整构成。
+            log(
+                f"[timing] 会话列表就绪 {time.monotonic() - _t_list:.1f}s "
+                f"({'已就绪' if list_ok else '超时但页面有内容'})"
+            )
             if not list_ok and page_render_state(page) == "blank":
                 raise RenderHangDetected("会话列表超时且页面 body 全空(渲染挂死)")
             if list_ok:
@@ -638,13 +640,17 @@ def _discover_with_hang_retry(
                 )
             pending = discover_pending_friends(page, cfg, state, today, force, dry_run)
             _heartbeat("discover_done", account.get("name", "?"))
-            sniff_report(page)
+            net_sniff.sniff_report(page)
             if pending:
                 save_session_state(context, account, tag=" (发现阶段)")
+                memory_report("discovery-handoff")
+                log(f"[timing] 发现阶段耗时 {_fmt_duration(time.monotonic() - _t0)}")
+                # 页面交给发送阶段(见 docstring); 没有待续好友就没有下家, 当场关掉。
+                return pending, 0, (browser, context, page)
             close_session(browser, context)
             memory_report("discovery-closed")
             log(f"[timing] 发现阶段耗时 {_fmt_duration(time.monotonic() - _t0)}")
-            return pending, 0
+            return pending, 0, None
         except RenderHangDetected as exc:
             hang_retries += 1
             close_session(browser, context)
@@ -656,7 +662,7 @@ def _discover_with_hang_retry(
                     f"(瞬时环境问题, 不触发本地恢复): {exc}"
                 )
                 log(f"[timing] 发现阶段耗时 {_fmt_duration(time.monotonic() - _t0)}")
-                return [], 1
+                return [], 1, None
             log(
                 f"[warn] 检测到渲染挂死, 重开会话重试 {hang_retries}/{_HANG_RETRIES}: {exc}"
             )
@@ -664,20 +670,20 @@ def _discover_with_hang_retry(
             log(f"自愈后重试仍失败, 返回码 3 交由 cron 脚本冷启动重跑: {exc}")
             close_session(browser, context)
             log(f"[timing] 发现阶段耗时 {_fmt_duration(time.monotonic() - _t0)}")
-            return [], 3
+            return [], 3, None
         except LoginRequiredError as exc:
             # 登录态失效: 重试/自愈都救不回(需要人工登录), 但**绝不能带走其他账号**。
             close_session(browser, context)
             log(f"[登录] 本账号登录态失效, 跳过本账号: {exc}")
             log(f"[timing] 发现阶段耗时 {_fmt_duration(time.monotonic() - _t0)}")
-            return [], 2
+            return [], 2, None
         except Exception as exc:
             log(f"发现阶段异常: {exc}")
             if page is not None:
                 dump_page(page)
             close_session(browser, context)
             log(f"[timing] 发现阶段耗时 {_fmt_duration(time.monotonic() - _t0)}")
-            return [], 1
+            return [], 1, None
 
 
 def _coverage_gate(account_name: str, pending: list[str], state: dict) -> int:
@@ -765,7 +771,9 @@ def _verify_send_phase(p2, cfg, account, state: dict, pending: list[str]) -> int
     return 1
 
 
-def _send_phase(p2, cfg, account, state: dict, pending: list[str], dry_run: bool):
+def _send_phase(
+    p2, cfg, account, state: dict, pending: list[str], dry_run: bool, first_session=None
+):
     """发送阶段: 逐好友发送, 含瞬时故障重试/本地恢复/渲染挂死处理。
 
     返回 (ok_count, fail_count, failed_names, skipped_names, login_halted)。
@@ -774,6 +782,8 @@ def _send_phase(p2, cfg, account, state: dict, pending: list[str], dry_run: bool
     不进入补扫。抄自同类无人值守项目的 continue_on_failure: 一个救不回的好友
     不该继续吃掉后面好友的时间。
     `login_halted`: True = 会话登录态失效导致整段中断, 本账号今晚不可能再成功。
+    `first_session`: 发现阶段交下来的 (browser, context, page)。第一个好友直接用它,
+    省掉一次 chromium 冷启动 + 一次整页 goto/等列表; 页面不可用则原样重建(保守)。
     """
     shared_browser = None
     reuse = cfg.get("browser_reuse", DEFAULT_BROWSER_REUSE)
@@ -838,9 +848,23 @@ def _send_phase(p2, cfg, account, state: dict, pending: list[str], dry_run: bool
                             log(f"[perf] 关闭保留页失败(忽略): {exc}")
                         cached = None
                     _IDENTITY_STRICT = False
-                    fb, fctx, fpage = open_session(
-                        p2, cfg, account, browser=shared_browser
-                    )
+                    fb = fctx = fpage = None
+                    if first_session is not None:
+                        # 只用一次: 第一个好友接手(或判定不可用后丢弃), 之后一律走重建。
+                        _handoff, first_session = first_session, None
+                        if _page_usable(_handoff[2]):
+                            fb, fctx, fpage = _handoff
+                            log(
+                                "[perf] 沿用发现阶段的会话页面"
+                                "(省一次 chromium 冷启动 + 一次整页加载)"
+                            )
+                        else:
+                            log("[perf] 发现阶段交下来的页面不可用, 重建会话")
+                            close_session(None if reuse else _handoff[0], _handoff[1])
+                    if fpage is None:
+                        fb, fctx, fpage = open_session(
+                            p2, cfg, account, browser=shared_browser
+                        )
                     page_uses = 0
                 if reuse and shared_browser is None:
                     shared_browser = fb
@@ -988,6 +1012,27 @@ def _send_phase(p2, cfg, account, state: dict, pending: list[str], dry_run: bool
     return ok_count, fail_count, failed_names, skipped_names, halted
 
 
+def _budget_left_min() -> float | None:
+    """距整晚硬截止还剩多少分钟; 没有 SPARK_DEADLINE_EPOCH 时返回 None(不限)。
+
+    run_cron.sh 每轮把「今天 00:00 + _HARD_STOP_MIN」的 epoch 导出, 于是这里能知道
+    补扫还有多少余量。不知道余量就不限, 保持手动/开发调用时的旧行为。
+    """
+    raw = os.environ.get("SPARK_DEADLINE_EPOCH", "").strip()
+    if not raw:
+        return None
+    try:
+        return (int(raw) - time.time()) / 60.0
+    except ValueError:
+        return None
+
+
+# 补扫最低余量(分钟): 一个人补扫要重开整页(板端实测 37.6-40.1s)+ 走完整发送链路,
+# 少于这个数就不该再起 —— 烧穿 timeout 会让 run_cron 拿到 rc=124 而**直接退出不重试**,
+# 结果比「补扫没做」更差(2026-10-04 事故同型: 5 人漏发)。
+_RETRY_MIN_BUDGET_MIN = 30.0
+
+
 def _retry_phase(p2, cfg, account, state: dict, failed_names: list[str]):
     """补扫阶段: 对首轮失败好友换新会话重试。返回 (retry_ok, retry_fail)。"""
     retry_ok = retry_fail = 0
@@ -1033,7 +1078,6 @@ def _retry_phase(p2, cfg, account, state: dict, failed_names: list[str]):
 
 
 def process_account(
-    p,
     account: dict,
     cfg: dict,
     now,
@@ -1056,13 +1100,14 @@ def process_account(
     with sync_playwright() as p2:
         # ---- 阶段1: 发现会话(含渲染挂死重开重试) ----
         try:
-            pending, rc = _discover_with_hang_retry(
+            pending, rc, session = _discover_with_hang_retry(
                 p2, cfg, account, state, today, force, dry_run
             )
         except KeyboardInterrupt:
             log("用户中断 (Ctrl+C)")
             sys.exit(130)
         if rc != 0:
+            _close_handoff(session)
             return rc
 
         if not pending:
@@ -1081,6 +1126,7 @@ def process_account(
                 account=name,
                 self_heal_fn=lambda et, em, extra="": self_heal(et, em, extra),
             )
+            _close_handoff(session)
             return 0
 
         if not force and not in_window(now, start, end):
@@ -1089,20 +1135,25 @@ def process_account(
             )
             for fname in pending:
                 log(f"  - {fname}")
+            _close_handoff(session)
             return 0
 
         # ---- P5: 发现覆盖对照 ----
         rc = _coverage_gate(name, pending, state)
         if rc != 0:
+            _close_handoff(session)
             return rc
 
         # ---- 发送链路门禁 (--verify-send) ----
         if verify_send:
+            _close_handoff(session)
             return _verify_send_phase(p2, cfg, account, state, pending)
 
         # ---- 阶段2: 发送会话 ----
+        # 发现阶段的页面直接交给发送阶段第一个好友(见 _discover_with_hang_retry):
+        # 省掉一次 chromium 冷启动 + 一次整页 goto/等列表, 板端实测这两笔 ≈ 30-50s/账号。
         ok_count, fail_count, failed_names, skipped_names, login_halted = _send_phase(
-            p2, cfg, account, state, pending, dry_run
+            p2, cfg, account, state, pending, dry_run, first_session=session
         )
 
         # ---- 阶段3: 失败补扫(仅本地策略判定"值得重试"的) ----
@@ -1112,7 +1163,18 @@ def process_account(
                 f"(不再补扫, 不中断本账号): {', '.join(skipped_names)}"
             )
         if failed_names and not dry_run:
-            retry_ok, retry_fail = _retry_phase(p2, cfg, account, state, failed_names)
+            _left_min = _budget_left_min()
+            if _left_min is not None and _left_min < _RETRY_MIN_BUDGET_MIN:
+                log(
+                    f"[补扫] 距硬截止只剩 {_left_min:.0f} 分钟(<{_RETRY_MIN_BUDGET_MIN:.0f}), "
+                    f"放弃补扫 {len(failed_names)} 个({chr(44).join(failed_names)}); "
+                    f"硬跑会烧穿 timeout 让整晚 rc=124 且不重试, 比不补扫更糟"
+                )
+                retry_ok, retry_fail = 0, 0
+            else:
+                retry_ok, retry_fail = _retry_phase(
+                    p2, cfg, account, state, failed_names
+                )
             ok_count += retry_ok
             fail_count = fail_count - retry_ok + retry_fail
             failed_names = [n for n in failed_names if n not in state["sent"]]
@@ -1172,6 +1234,12 @@ def run() -> None:
     args = parser.parse_args()
 
     cfg = load_config()
+    # 2026-11-01: 启动即把档位打进日志。以前「这台机器在跑哪一档」只能翻 config.json
+    # 猜, 而档位同时决定浏览器资源上限与全流程等待节奏, 出问题第一个要看的就是它。
+    log(f"[perf] {perf.describe()}")
+    _mismatch = perf.profile_mismatch(cfg.get("perf_profile"))
+    if _mismatch:
+        log(f"[perf][warn] {_mismatch}")
     _check_clock_sanity()
     now = datetime.now()
     win = cfg.get("send_window") or {}
@@ -1192,7 +1260,7 @@ def run() -> None:
         log("【config.json 中未配置 accounts, 无可处理的账号】")
         return
 
-    if not _acquire_pid_lock():
+    if not runtime_lock.acquire():
         # 获锁失败必须给**非 0** 退出码: 裸 return 会让 cron 与自愈验证都看到 rc=0,
         # 于是"锁被挂死实例长期持有"这种真实故障在监控面完全静默(天天"成功")。
         # rc=4 = 本次跳过(已有实例持锁); run_cron.sh 对其单独分支, 不重试、不计成功。
@@ -1227,7 +1295,6 @@ def run() -> None:
                 or has_login_state(account)
             ):
                 rc = process_account(
-                    None,
                     account,
                     cfg,
                     now,
@@ -1268,4 +1335,4 @@ def run() -> None:
         if worst_rc:
             sys.exit(worst_rc)
     finally:
-        _release_pid_lock()
+        runtime_lock.release()
