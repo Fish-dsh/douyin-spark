@@ -46,7 +46,7 @@ class TestGateFunnel(unittest.TestCase):
         """正例: 面板真读到并确认目标 → 计入闸门裁决。"""
         counts = _parse(
             [
-                f"{_TS} [核对] 身份核对: 目标『好友J』在当前会话面板确认",
+                f"{_TS} [核对] 身份核对: 目标『测试好友』在当前会话面板确认",
             ]
         )
         self.assertEqual(counts[("2026-10-08", "核对/确认")], 1)
@@ -76,7 +76,7 @@ class TestGateFunnel(unittest.TestCase):
         counts = _parse(
             [
                 (
-                    f"{_TS} [核对] 身份核对冲突: 当前会话面板未出现『好友J』, "
+                    f"{_TS} [核对] 身份核对冲突: 当前会话面板未出现『测试好友』, "
                     "面板文本=『某人 / 23 / 00:35』, 复检后仍判冲突, 拦截发送"
                 ),
             ]
@@ -102,7 +102,7 @@ class TestGateFunnel(unittest.TestCase):
                     "{'x': 185, 'y': 361}, 再等 15s"
                 ),
                 f"{_TS} [核对] 可信点击未打开面板, 且会话行合成点击定位失败",
-                f"{_TS} [核对] 身份核对: 目标『好友J』在当前会话面板确认",
+                f"{_TS} [核对] 身份核对: 目标『测试好友』在当前会话面板确认",
             ]
         )
         self.assertEqual(counts[("2026-10-08", "核对/需合成点击抢救")], 1)
@@ -122,7 +122,7 @@ class TestCvAttribution(unittest.TestCase):
             [
                 (
                     f"{_TS} [cv_fallback] used=1 found=1 clicked=0 verified=0 "
-                    "detail=identity_conflict:身份核对冲突: 当前会话面板未出现『好友J』"
+                    "detail=identity_conflict:身份核对冲突: 当前会话面板未出现『测试好友』"
                 ),
                 f"{_TS} [cv_fallback] used=1 found=0 clicked=0 verified=0 detail=not_found",
             ]
@@ -153,12 +153,12 @@ class TestFailureKinds(unittest.TestCase):
     def test_terminal_and_handoff_lines_are_classified(self):
         counts = _parse(
             [
-                f"{_TS} [失败] 未能定位到好友『好友J』, 跳过该好友",
-                f"{_TS} [失败] 『好友J』会话面板两次等待(15s+15s)均未挂载, 快速失败不盲发",
-                f"{_TS} [失败] 『好友J』发送前身份核对未通过, 跳过(不盲发)",
-                f"{_TS} [失败] 『好友J』表情发送失败, 以文字兜底『续火花』",
-                f"{_TS} [失败] 『好友J』发送未确认成功",
-                f"{_TS} [失败] 『好友J』视觉兜底也未成功: 视觉兜底: ROI 内未找到红色↑按钮",
+                f"{_TS} [失败] 未能定位到好友『测试好友』, 跳过该好友",
+                f"{_TS} [失败] 『测试好友』会话面板两次等待(15s+15s)均未挂载, 快速失败不盲发",
+                f"{_TS} [失败] 『测试好友』发送前身份核对未通过, 跳过(不盲发)",
+                f"{_TS} [失败] 『测试好友』表情发送失败, 以文字兜底『续火花』",
+                f"{_TS} [失败] 『测试好友』发送未确认成功",
+                f"{_TS} [失败] 『测试好友』视觉兜底也未成功: 视觉兜底: ROI 内未找到红色↑按钮",
             ]
         )
         for name in (
@@ -173,7 +173,7 @@ class TestFailureKinds(unittest.TestCase):
 
     def test_unknown_fail_line_is_not_forced_into_a_bucket(self):
         """反例: 判不出类别就不计数, 宁可漏报也不把未知写进已知桶(假绿)。"""
-        counts = _parse([f"{_TS} [失败] 『好友J』某种全新失败形态"])
+        counts = _parse([f"{_TS} [失败] 『测试好友』某种全新失败形态"])
         self.assertFalse(any(k.startswith("失败/") for _, k in counts))
 
 
@@ -182,9 +182,9 @@ class TestExistingBehaviour(unittest.TestCase):
         """回归: 新解析分支不能抢走既有 [定位]/[发送] 行的归类(它们在链路里排更前)。"""
         counts = _parse(
             [
-                "[2026-10-07 00:10:00] [定位] 策略『get_by_text(exact)』命中并点击了『好友J』(第1轮)",
+                "[2026-10-07 00:10:00] [定位] 策略『get_by_text(exact)』命中并点击了『测试好友』(第1轮)",
                 "[2026-10-07 00:10:05] [发送] 生效策略: 表情已发送并确认",
-                f"{_TS} [核对] 身份核对: 目标『好友J』在当前会话面板确认",
+                f"{_TS} [核对] 身份核对: 目标『测试好友』在当前会话面板确认",
             ]
         )
         self.assertEqual(counts[("2026-10-07", "定位/get_by_text(exact)✓")], 1)
@@ -231,10 +231,10 @@ class TestRender(unittest.TestCase):
     def test_failure_line_has_no_repeated_categories(self):
         rc, text = self._run(
             [
-                "[2026-10-06 00:05:00] [失败] 『好友J』发送未确认成功",
-                "[2026-10-07 00:05:00] [失败] 『好友J』发送未确认成功",
-                "[2026-10-07 00:06:00] [失败] 未能定位到好友『好友J』, 跳过该好友",
-                "[2026-10-08 00:05:00] [失败] 『好友J』视觉兜底也未成功: x",
+                "[2026-10-06 00:05:00] [失败] 『测试好友』发送未确认成功",
+                "[2026-10-07 00:05:00] [失败] 『测试好友』发送未确认成功",
+                "[2026-10-07 00:06:00] [失败] 未能定位到好友『测试好友』, 跳过该好友",
+                "[2026-10-08 00:05:00] [失败] 『测试好友』视觉兜底也未成功: x",
             ]
         )
         self.assertEqual(rc, 0)
@@ -244,8 +244,8 @@ class TestRender(unittest.TestCase):
     def test_gate_table_lists_each_verdict_once(self):
         rc, text = self._run(
             [
-                "[2026-10-06 00:05:00] [核对] 身份核对: 目标『好友J』在当前会话面板确认",
-                "[2026-10-07 00:05:00] [核对] 身份核对: 目标『好友J』在当前会话面板确认",
+                "[2026-10-06 00:05:00] [核对] 身份核对: 目标『测试好友』在当前会话面板确认",
+                "[2026-10-07 00:05:00] [核对] 身份核对: 目标『测试好友』在当前会话面板确认",
                 "[2026-10-07 00:05:01] [核对] 身份核对: 面板未渲染或读不到文本, 无法判定, 放行",
             ]
         )
@@ -393,7 +393,7 @@ class TestLogStringContract(unittest.TestCase):
 class TestHistoryFiles(unittest.TestCase):
     """轮转出的历史文件必须读得到: 留 40 天却不认 .gz, 等于没留。"""
 
-    _LINE = "[核对] 身份核对: 目标『好友J』在当前会话面板确认"
+    _LINE = "[核对] 身份核对: 目标『测试好友』在当前会话面板确认"
 
     def setUp(self):
         self.root = Path(tempfile.mkdtemp())
