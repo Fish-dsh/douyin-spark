@@ -42,20 +42,17 @@ from pathlib import Path
 
 from logutil import log
 
-try:
-    from .config import BASE_DIR
-except ImportError:  # 以顶层模块方式加载时(src/ 在 sys.path 上)
-    from config import BASE_DIR  # type: ignore[no-redef]
+from . import perf
+from .config import CONFIG_FILE, RUNTIME_DIR
 
-# 视觉截图与原始页面截图分开放: 前者已脱敏, 便于事后复盘
-_SHOT_DIR = BASE_DIR / "runtime" / "vision_shots"
+# 视觉截图与原始页面截图分开放: 前者已脱敏, 便于事后复盘(路径跟着 SPARK_RUNTIME_DIR)
+_SHOT_DIR = RUNTIME_DIR / "vision_shots"
 _SHOT_KEEP = 20
 _MAX_IMAGE_BYTES = 6 * 1024 * 1024
 
-# 单次视觉兜底的总预算(秒): 视觉只在选择器已全失效时才触发, 但绝不能像旧 AI 自愈那样
-# 烧穿发送窗口(2026-10-04 事故)。两次 HTTP(AGNES 1.5s + GLM 备用)远在此内。
-_BUDGET_SEC = 45
-_HTTP_TIMEOUT_SEC = 20
+# 单次视觉兜底的总预算与单次 HTTP 超时都跟性能档位走(perf.vision_budget_ms /
+# vision_http_ms): 视觉只在选择器已全失效时才触发, 但绝不能像旧 AI 自愈那样烧穿
+# 发送窗口(2026-10-04 事故)。板端 45s/20s, 桌面档 20s/10s。
 
 _PROVIDERS: dict[str, dict] = {
     "agnes": {
@@ -199,7 +196,7 @@ _JS_ROWS_AT = """
 def _config() -> dict:
     """读 config.json(含机器私有配置, 不入 git); 读取/解析失败返回空 dict。"""
     try:
-        return json.loads((BASE_DIR / "config.json").read_text(encoding="utf-8"))
+        return json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
     except Exception:
         return {}
 
@@ -278,7 +275,12 @@ def _redacted_screenshot(page) -> str:
     try:
         _SHOT_DIR.mkdir(parents=True, exist_ok=True)
         # scale="css": 图像像素 == CSS 像素, 模型给的坐标才能直接喂给 elementFromPoint
-        page.screenshot(path=str(path), full_page=False, timeout=15000, scale="css")
+        page.screenshot(
+            path=str(path),
+            full_page=False,
+            timeout=perf.ms("screenshot_ms"),
+            scale="css",
+        )
         ok = path.is_file()
     except Exception as exc:
         log(f"[vision] 脱敏截图失败: {exc}")
@@ -379,13 +381,13 @@ def _call(provider: str, img_b64: str, timeout: int) -> list[dict]:
 
 def _ask_points(img_b64: str) -> list[dict]:
     """AGNES 主 / GLM 备, 依次尝试; 全部失败返回空表。"""
-    deadline = time.monotonic() + _BUDGET_SEC
+    deadline = time.monotonic() + perf.sec("vision_budget_ms")
     for provider in _provider_chain():
         remaining = int(deadline - time.monotonic())
         if remaining <= 1:
             log("[vision] 视觉兜底预算耗尽, 停止尝试")
             break
-        pts = _call(provider, img_b64, min(_HTTP_TIMEOUT_SEC, remaining))
+        pts = _call(provider, img_b64, min(perf.sec("vision_http_ms"), remaining))
         if pts:
             return pts
     return []

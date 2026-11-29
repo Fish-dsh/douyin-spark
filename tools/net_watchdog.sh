@@ -16,7 +16,7 @@
 #
 set -u
 
-GW=${GW:-192.168.1.1}
+GW=${GW:-192.0.2.1}
 EXT=${EXT:-223.5.5.5}
 WIRED=${WIRED:-end0}
 WIRED_CON=${WIRED_CON:-wired-main}

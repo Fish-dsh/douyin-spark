@@ -9,6 +9,7 @@ from src.session import (
     LAUNCH_ARGS,
     LoginRequiredError,
     _ensure_login,
+    _read_meminfo,
     available_mb,
     block_resources,
     close_session,
@@ -102,6 +103,11 @@ class TestBlockResources(unittest.TestCase):
 
 
 class TestMemoryReport(unittest.TestCase):
+    """内存读数按平台分流: 这里显式钉住 linux 分支(走 /proc), 否则在 Windows 上
+    跑测试会绕过 builtins.open 的 patch, 直接读真实内存(2026-11-20 首次跨平台跑
+    全量时就是这么红的)。Windows 分支见 TestReadMeminfoDispatch。"""
+
+    @patch("src.session.sys.platform", "linux")
     @patch("builtins.open")
     def test_reports_memory(self, mock_open):
         mock_open.return_value.__enter__.return_value = iter(
@@ -120,6 +126,7 @@ class TestMemoryReport(unittest.TestCase):
             self.assertIn("13192", call_args)  # 13509000 / 1024 ≈ 13192
             self.assertIn("15378", call_args)  # 15747000 / 1024 ≈ 15378
 
+    @patch("src.session.sys.platform", "linux")
     @patch("builtins.open", side_effect=OSError("no /proc/meminfo"))
     def test_handles_missing_meminfo(self, mock_open):
         with patch("src.session.log") as mock_log:
@@ -130,7 +137,30 @@ class TestMemoryReport(unittest.TestCase):
             self.assertIn("读取内存信息失败", call_args)
 
 
+class TestReadMeminfoDispatch(unittest.TestCase):
+    """_read_meminfo 的平台分流: Windows 走 Win32 API, 其余走 /proc。"""
+
+    def test_windows_uses_win32_api(self):
+        fake = {"MemTotal": 1000, "MemAvailable": 500}
+        with (
+            patch("src.session.sys.platform", "win32"),
+            patch("src.session._read_win_meminfo", return_value=fake) as win,
+        ):
+            self.assertEqual(_read_meminfo(), fake)
+        win.assert_called_once()
+
+    def test_linux_uses_proc(self):
+        fake = {"MemTotal": 1000, "MemAvailable": 500}
+        with (
+            patch("src.session.sys.platform", "linux"),
+            patch("src.session._read_proc_meminfo", return_value=fake) as proc,
+        ):
+            self.assertEqual(_read_meminfo(), fake)
+        proc.assert_called_once()
+
+
 class TestAvailableMb(unittest.TestCase):
+    @patch("src.session.sys.platform", "linux")
     @patch("builtins.open")
     def test_returns_memavailable_in_mb(self, mock_open):
         mock_open.return_value.__enter__.return_value = iter(
@@ -141,9 +171,18 @@ class TestAvailableMb(unittest.TestCase):
         )
         self.assertAlmostEqual(available_mb(), 13509000 / 1024)
 
+    @patch("src.session.sys.platform", "linux")
     @patch("builtins.open", side_effect=OSError("no /proc/meminfo"))
     def test_returns_none_when_unreadable(self, mock_open):
         self.assertIsNone(available_mb())
+
+    def test_returns_none_when_platform_api_fails(self):
+        """Win32 调用失败也必须是 None(而不是抛异常打断整晚)。"""
+        with (
+            patch("src.session.sys.platform", "win32"),
+            patch("src.session._read_win_meminfo", side_effect=OSError("boom")),
+        ):
+            self.assertIsNone(available_mb())
 
 
 class TestFreePageMemory(unittest.TestCase):
@@ -215,13 +254,13 @@ class TestEnsureLogin(unittest.TestCase):
         browser = MagicMock()
         page = MagicMock()
         cfg = {"auto_login": True}
-        account = {"name": "main", "account": "13800138000", "password": "secret"}
+        account = {"name": "main", "account": "13800000002", "password": "secret"}
         mock_auto_login.return_value = True
 
         _ensure_login(browser, page, cfg, account)
 
         mock_auto_login.assert_called_once_with(
-            browser, page, "13800138000", "secret", unittest.mock.ANY
+            browser, page, "13800000002", "secret", unittest.mock.ANY
         )
 
     @patch("src.session.auto_login")
@@ -230,21 +269,21 @@ class TestEnsureLogin(unittest.TestCase):
         page = MagicMock()
         cfg = {"auto_login": True}
         account = {
-            "name": "13800138000",
-            "account": "13800138000",
+            "name": "13800000002",
+            "account": "13800000002",
             "password": "test_password",
-            "storage_file": "storage_13800138000.json",
-            "state_file": "state_13800138000.json",
+            "storage_file": "storage_13800000002.json",
+            "state_file": "state_13800000002.json",
         }
         mock_auto_login.return_value = True
 
         _ensure_login(browser, page, cfg, account)
 
         mock_auto_login.assert_called_once_with(
-            browser, page, "13800138000", "test_password", unittest.mock.ANY
+            browser, page, "13800000002", "test_password", unittest.mock.ANY
         )
         call_arg = str(mock_auto_login.call_args[0][4])
-        self.assertIn("storage_13800138000", call_arg)
+        self.assertIn("storage_13800000002", call_arg)
 
     @patch("src.session.auto_login")
     @patch("src.session.dump_page")
@@ -252,7 +291,7 @@ class TestEnsureLogin(unittest.TestCase):
         browser = MagicMock()
         page = MagicMock()
         cfg = {"auto_login": True}
-        account = {"name": "main", "account": "13800138000", "password": "secret"}
+        account = {"name": "main", "account": "13800000002", "password": "secret"}
         mock_auto_login.return_value = False
         mock_dump.return_value = ""
 
@@ -334,6 +373,45 @@ class TestOpenSessionLoginIsolation(unittest.TestCase):
         self.assertTrue(issubclass(LoginRequiredError, Exception))
 
 
+class TestOpenSessionTiming(unittest.TestCase):
+    """固定开销(板端约 86.5s/账号)到底是冷启动、导航还是页面初始化在吃。
+
+    docs/notes/board-perf.md 里 45% 这个占比是两点边际法推出来的工程估算, 不是实测;
+    这行三阶段计时就是为了用一条日志把它一次问清, 所以它必须真的存在且带齐三段。
+    """
+
+    def _run(self, browser_in=None):
+        page = MagicMock()
+        context = MagicMock()
+        context.new_page.return_value = page
+        p = MagicMock()
+        p.chromium.launch.return_value = MagicMock()
+        with (
+            patch("src.session.restore_state", return_value=context),
+            patch("src.session.is_logged_in", return_value=True),
+            patch("src.session.memory_report"),
+            patch("src.session.log") as mlog,
+        ):
+            open_session(p, {"net_sniff": False}, {"name": "main"}, browser=browser_in)
+        return p, mlog
+
+    def test_emits_one_line_with_three_phases(self):
+        _, mlog = self._run()
+        lines = [c.args[0] for c in mlog.call_args_list]
+        timing = [x for x in lines if "[timing] 会话建立" in x]
+        self.assertEqual(len(timing), 1, f"三阶段计时行应当恰好 1 条: {lines}")
+        for phase in ("启动", "建页导航", "落地就绪"):
+            self.assertIn(phase, timing[0])
+
+    def test_reused_browser_reports_zero_launch(self):
+        """复用浏览器时冷启动那一段必须是 0.0s, 否则日志会误导优化方向。"""
+        _, mlog = self._run(browser_in=MagicMock())
+        timing = [
+            c.args[0] for c in mlog.call_args_list if "[timing] 会话建立" in c.args[0]
+        ]
+        self.assertIn("启动 0.0s", timing[0])
+
+
 class TestLaunchArgs(unittest.TestCase):
     def test_launch_args_contains_key_flags(self):
         self.assertIn("--disable-blink-features=AutomationControlled", LAUNCH_ARGS)
@@ -346,13 +424,17 @@ class TestLaunchArgs(unittest.TestCase):
 class TestLaunchBrowser(unittest.TestCase):
     """headless/display 走 cfg 驱动(板子 Xvfb headed 模式, 2026-09-24)。"""
 
-    def test_default_headless_true(self):
+    def test_default_headless_false(self):
+        """配置漏写 headless 时必须落到**有头**, 不能静默无头(2026-11-19 审计)。
+
+        原默认 True: 漏写键 = 抖音登录拦截页, 而唯一能发现它的地方是第二天的巡检
+        (check_headed_config) —— 无人值守链路里最贵的一种失败。
+        """
         p = MagicMock()
         with patch("src.session.memory_report"):
             launch_browser(p, {})
         _, kwargs = p.chromium.launch.call_args
-        self.assertTrue(kwargs["headless"])
-        self.assertIs(kwargs["args"], LAUNCH_ARGS)
+        self.assertFalse(kwargs["headless"])
 
     def test_cfg_headed_with_display(self):
         import os
@@ -402,6 +484,60 @@ class TestLaunchBrowser(unittest.TestCase):
         ):
             launch_browser(p, {"headless": False})
             self.assertEqual(os.environ["DISPLAY"], ":0")
+
+    def test_launch_failure_prints_chinese_guidance(self):
+        """浏览器没装时不能只抛一段英文栈(2026-11-20 Windows 演练实测)。
+
+        playwright 的原始报错是 "Executable doesn't exist at ..." —— 第一次上手的人
+        看不出该装什么。异常必须原样抛出(上层靠它判 rc=1), 但日志要先给三条线索:
+        期望路径、install 命令、PLAYWRIGHT_CHROMIUM_PATH 兜底。
+        """
+        p = MagicMock()
+        p.chromium.executable_path = (
+            r"C:\Users\x\ms-playwright\chromium-1255\chrome.exe"
+        )
+        p.chromium.launch.side_effect = RuntimeError("Executable doesn't exist at ...")
+
+        with patch("src.session.log") as fake_log, self.assertRaises(RuntimeError):
+            launch_browser(p, {})
+
+        lines = [c.args[0] for c in fake_log.call_args_list]
+        joined = "\n".join(lines)
+        self.assertIn("chromium 启动失败", joined)
+        self.assertIn("chromium-1255", joined)  # 期望路径要打出来
+        self.assertIn("playwright install chromium", joined)
+        self.assertIn("PLAYWRIGHT_CHROMIUM_PATH", joined)
+
+    def test_launch_failure_skips_memory_report(self):
+        """启动失败后不该再报内存 —— 那行会让人误以为浏览器起来了。"""
+        p = MagicMock()
+        p.chromium.launch.side_effect = RuntimeError("boom")
+
+        with (
+            patch("src.session.log"),
+            patch("src.session.memory_report") as fake_mem,
+            self.assertRaises(RuntimeError),
+        ):
+            launch_browser(p, {})
+        fake_mem.assert_not_called()
+
+
+class TestManualLoginCmd(unittest.TestCase):
+    """未登录提示里的解释器路径按平台给(2026-11-20 Windows 演练实测)。"""
+
+    def test_posix_uses_bin(self):
+        from src.session import _manual_login_cmd
+
+        with patch("src.session.sys.platform", "linux"):
+            self.assertEqual(_manual_login_cmd(), ".venv/bin/python login.py --manual")
+
+    def test_windows_uses_scripts(self):
+        from src.session import _manual_login_cmd
+
+        with patch("src.session.sys.platform", "win32"):
+            self.assertEqual(
+                _manual_login_cmd(), ".venv\\Scripts\\python login.py --manual"
+            )
 
 
 class TestBuildLaunchArgs(unittest.TestCase):
@@ -494,3 +630,58 @@ class TestLaunchArgsProfilesHeaded(unittest.TestCase):
         self.assertNotIn("--disable-gpu-compositing", args)
         self.assertIn("--use-angle=swiftshader", args)
         self.assertNotIn("--disable-gpu", args)
+
+
+class TestBuildLaunchArgsMid(unittest.TestCase):
+    """mid 档(2026-11-01): 普通笔记本 / 无独显。"""
+
+    def test_mid_profile_drops_single_renderer_and_small_heap(self):
+        from src.session import build_launch_args
+
+        args = build_launch_args({"perf_profile": "mid"}, True)
+        self.assertNotIn("--renderer-process-limit=1", args)
+        self.assertNotIn(
+            "--js-flags=--max-old-space-size=256 --max-semi-space-size=32", args
+        )
+        self.assertIn("--renderer-process-limit=2", args)
+        self.assertIn(
+            "--js-flags=--max-old-space-size=1024 --max-semi-space-size=64", args
+        )
+
+    def test_mid_profile_keeps_gpu_caps_for_software_rendering(self):
+        """无独显时软件合成反而更稳, 所以 mid 不放开 GPU 相关开关。"""
+        from src.session import build_launch_args
+
+        args = build_launch_args({"perf_profile": "mid"}, True)
+        self.assertIn("--disable-gpu", args)
+        self.assertIn("--disable-software-rasterizer", args)
+        self.assertNotIn("--enable-unsafe-swiftshader", args)
+
+    def test_mid_profile_keeps_detection_flags(self):
+        from src.session import build_launch_args
+
+        args = build_launch_args({"perf_profile": "mid"}, True)
+        self.assertIn("--disable-blink-features=AutomationControlled", args)
+        self.assertIn("--no-sandbox", args)
+        self.assertIn("--disable-dev-shm-usage", args)
+
+    def test_mid_is_its_own_object_not_shared_constant(self):
+        """mid 必须返回新列表, 否则调用方 append 会污染全局 LAUNCH_ARGS。"""
+        from src.session import LAUNCH_ARGS, build_launch_args
+
+        args = build_launch_args({"perf_profile": "mid"}, True)
+        self.assertIsNot(args, LAUNCH_ARGS)
+        args.append("--probe")
+        self.assertNotIn("--probe", LAUNCH_ARGS)
+
+    def test_mid_with_virtual_display_adds_swiftshader_like_low(self):
+        from src.session import build_launch_args
+
+        args = build_launch_args(
+            {"perf_profile": "mid", "display": ":99", "headless": False}, False
+        )
+        self.assertIn("--enable-unsafe-swiftshader", args)
+
+
+if __name__ == "__main__":
+    unittest.main()

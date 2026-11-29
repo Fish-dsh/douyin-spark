@@ -251,7 +251,7 @@ class TestDiscoverFriendsWithSpark(unittest.TestCase):
             [_item("A", num=3)],
             [],
             [],
-            [_item("丑人", icon="flame_gray.png", num=4)],
+            [_item("好友E", icon="flame_gray.png", num=4)],
         ]
         scrolls = [True, True, True, False]
         self.page.evaluate.side_effect = lambda js: (
@@ -259,7 +259,7 @@ class TestDiscoverFriendsWithSpark(unittest.TestCase):
         )
         result = discover_friends_with_spark(self.page)
         names = {r["name"] for r in result}
-        self.assertEqual(names, {"A", "丑人"})
+        self.assertEqual(names, {"A", "好友E"})
 
 
 class TestScrollContract(unittest.TestCase):
@@ -270,7 +270,7 @@ class TestScrollContract(unittest.TestCase):
         self.assertNotIn(
             "el.scrollTop = el.scrollHeight;",
             _JS_SCROLL_LIST,
-            "跳到底会漏掉虚拟列表中段(2026-10-07 一个丑人漏检), 禁止回退",
+            "跳到底会漏掉虚拟列表中段(2026-10-07 好友E漏检), 禁止回退",
         )
 
 

@@ -21,10 +21,7 @@ import time
 
 from logutil import log
 
-try:
-    from . import vision
-except ImportError:  # 以顶层模块方式加载时(src/ 在 sys.path 上)
-    import vision  # type: ignore[no-redef]
+from . import perf, vision
 
 
 class SparkDiscoveryError(Exception):
@@ -284,12 +281,17 @@ _JS_STREAK_COUNT = (
 )
 
 
-def _wait_for_streaks(page, max_wait_ms: int = 20000) -> bool:
+def _wait_for_streaks(page, max_wait_ms: int | None = None) -> bool:
     """等待火花图标渲染完成（名单先渲染, 火花图标懒加载, 需轮询等待）。
 
     返回是否检测到至少一个火花容器；超时返回 False（不阻塞, 交由后续策略兜底）。
+
+    max_wait_ms 缺省取性能档位的 streak_wait_ms —— 不要写成函数默认值, 否则
+    默认参数在 import 时求值、档位切换对它无效(2026-11-01 审计发现的老写法)。
     """
-    deadline = time.monotonic() + max_wait_ms / 1000
+    if max_wait_ms is None:
+        max_wait_ms = perf.ms("streak_wait_ms")
+    deadline = time.monotonic() + max_wait_ms / 1000.0
     while time.monotonic() < deadline:
         try:
             n = int(page.evaluate(_JS_STREAK_COUNT) or 0)
@@ -298,7 +300,7 @@ def _wait_for_streaks(page, max_wait_ms: int = 20000) -> bool:
         if n > 0:
             log(f"[spark] 火花图标已渲染 ({n} 个容器)")
             return True
-        page.wait_for_timeout(1000)
+        page.wait_for_timeout(perf.ms("streak_poll_ms"))
     return False
 
 
@@ -402,13 +404,13 @@ def discover_friends_with_spark(page) -> list[dict]:
 
     # 视觉只覆盖当前视口(且已无类名可复用), 故走视觉时不再滚动补扫
     # 停止条件是「滚到底」而非「本轮无新增火花好友」: 列表中段连续若干排无火花
-    # 是常态, 按无新增即停会漏掉更下面待续的好友(2026-10-07 『一个丑人』漏检)。
+    # 是常态, 按无新增即停会漏掉更下面待续的好友(2026-10-07 『好友E』漏检)。
     for scroll_pass in range(0 if used_vision else max_scrolls):
         try:
             scrolled = page.evaluate(_JS_SCROLL_LIST)
             if not scrolled:
                 break
-            page.wait_for_timeout(600)
+            page.wait_for_timeout(perf.ms("scroll_settle_ms"))
             new_items = _run_discover(page)
             for item in new_items:
                 if (item.get("hasStreak") or item.get("isPinned")) and item[

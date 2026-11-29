@@ -2,27 +2,16 @@
 
 from __future__ import annotations
 
+import re
+from collections import namedtuple
+
 from playwright.sync_api import Page
 
 from logutil import log
 
+from . import events, net_sniff, perf, vision, vision_cv
 from .debug import dump_page
 from .finder import find
-
-try:
-    from . import events
-except ImportError:  # 以顶层模块方式加载时(src/ 在 sys.path 上)
-    import events  # type: ignore[no-redef]
-
-try:
-    from . import vision
-except ImportError:  # 以顶层模块方式加载时(src/ 在 sys.path 上)
-    import vision  # type: ignore[no-redef]
-
-try:
-    from . import vision_cv
-except ImportError:
-    import vision_cv  # type: ignore[no-redef]
 
 INPUT_SELECTORS = [
     "[contenteditable='true']",
@@ -97,6 +86,125 @@ _JS_BOX_EMPTY = """
   return cleaned === '';
 }
 """
+
+_INJECT_ATTEMPTS = 2
+
+# 规范化口径(与 _JS_INJECT_AND_SEND / _JS_CLEAR_BOX / _JS_READ_BOX_TEXT 里的 norm() 逐条一致)。
+# 只归一「同一段文本的不同写法」, 不改动内容本身:
+#   ① 去零宽字符(U+200B..U+200F / U+FEFF): 编辑器和输入法自己塞的不可见字符;
+#   ② 等宽空白(NBSP/全角空格/各种 thin space)统一成普通空格。
+# **内部空白不折叠**: 「你好 世界」和「你好  世界」必须判不等价 —— 多打一个空格是真实
+# 输入缺陷, 折叠掉就等于把它当等价文本放行(这正是本次要堵的洞)。首尾空白允许裁掉,
+# 因为注入时编辑器会加前导换行。
+_BOX_NOISE_RE = re.compile("[\u200b\u200c\u200d\ufeff\u200e\u200f]")
+_BOX_WIDE_RE = re.compile(r"[\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]")
+
+
+def normalize_box_text(s) -> str:
+    """归一化到可比较形态: 去零宽字符 → 等宽空白统一成空格 → 去首尾空白。
+
+    刻意不折叠内部连续空白(见上方注释): 折叠会让多空格通过校验。
+    """
+    if s is None:
+        return ""
+    if not isinstance(s, str):
+        s = str(s)
+    return _BOX_WIDE_RE.sub(" ", _BOX_NOISE_RE.sub("", s)).strip()
+
+
+# 2026-11-19 输入机制加固: 策略B 打字前必须先把框清干净。
+# 旧实现只在策略A 抛异常时才走到策略B, 而那一刻框里可能已经躺着策略A 注入的文本
+# (注入成功、点按钮时异常), 直接 keyboard.type 会追加成「续火花续火花」。
+_JS_CLEAR_BOX = r"""
+() => {
+  const box = document.querySelector('[contenteditable="true"]')
+    || document.querySelector('textarea')
+    || [...document.querySelectorAll('div')].find(e => e.isContentEditable);
+  if (!box) return {ok: false, reason: 'no_box'};
+  const norm = (s) => String(s == null ? '' : s)
+    .replace(/[\u200b\u200c\u200d\ufeff\u200e\u200f]/g, '')
+    .replace(/[\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]/g, ' ')
+    .trim();
+  const read = () => norm(box.value !== undefined ? box.value : (box.innerText || box.textContent || ''));
+  try { box.focus(); box.click(); } catch (e) {}
+  // 1) 走编辑器自己的删除命令: 富文本(Draft/Slate 类)只有这条能同步内部 state
+  try {
+    const sel = window.getSelection();
+    const range = document.createRange();
+    range.selectNodeContents(box);
+    sel.removeAllRanges();
+    sel.addRange(range);
+    document.execCommand('delete', false);
+  } catch (e) {}
+  const afterSelect = read();
+  if (!afterSelect) return {ok: true, cleared: true, mode: 'select_delete'};
+  // 2) 兜底: 清 DOM 再补事件(随后的 keyboard.type 是真实按键, 编辑器会自己接管)
+  box.textContent = '';
+  box.dispatchEvent(new Event('input', {bubbles: true}));
+  box.dispatchEvent(new Event('change', {bubbles: true}));
+  const left = read();
+  return {ok: !left, cleared: !left, mode: 'textcontent_reset', left: left.slice(0, 40)};
+}
+"""
+
+# 读回输入框当前文本(规范化后); 定位不到返回 null, 由调用方按「读不到」降级处理。
+_JS_READ_BOX_TEXT = r"""
+() => {
+  const box = document.querySelector('[contenteditable="true"]')
+    || document.querySelector('textarea')
+    || [...document.querySelectorAll('div')].find(e => e.isContentEditable);
+  if (!box) return null;
+  const raw = box.value !== undefined ? (box.value || '') : (box.innerText || box.textContent || '');
+  return String(raw).replace(/[\u200b\u200c\u200d\ufeff\u200e\u200f]/g, '').replace(/[\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]/g, ' ').trim();
+}
+"""
+
+
+def _read_box_text(page) -> str | None:
+    """读回输入框文本(已规范化); 读不到返回 None(不把「读不到」当成「空的」)。"""
+    try:
+        v = page.evaluate(_JS_READ_BOX_TEXT)
+    except Exception:
+        return None
+    return v if isinstance(v, str) else None
+
+
+def _inject_verified(page, text: str) -> tuple:
+    """注入并按「规范化后严格等价」校验; 返回 (状态, 最后一次结果, 注入次数)。
+
+    状态:
+      ok        = 文本已就位且与目标等价(可以发送)
+      mismatch  = 限次重注入后仍不等价 → **禁止发送**
+      exception = JS 抛异常, 注入可能已部分生效 → 调用方须先读回, 不许盲目重注入
+      failed    = 注入动作没做成(定位不到输入框/编辑器拒绝等), 等价性未知
+
+    为什么不等价时先重注入而不是直接放弃: 重注入是「全选 + insertText」, 天然覆盖
+    旧文本, 因此不会叠字; 但次数必须有上限, 免得在坏掉的编辑器上空转整晚。
+    """
+    want = normalize_box_text(text)
+    last: dict = {}
+    for i in range(_INJECT_ATTEMPTS):
+        try:
+            result = page.evaluate(_JS_INJECT_AND_SEND, {"text": text})
+        except Exception as exc:
+            return "exception", {"reason": type(exc).__name__}, i + 1
+        if not hasattr(result, "get"):
+            result = {}
+        if result.get("ok"):
+            got = result.get("got")
+            # JS 已自校过一次; 这里用 Python 侧同一规则复核, 两处规则漂移时以严格者为准。
+            if isinstance(got, str) and normalize_box_text(got) != want:
+                result = {"ok": False, "reason": "content_mismatch", "got": got}
+            else:
+                return "ok", result, i + 1
+        last = result
+        if result.get("reason") != "content_mismatch":
+            return "failed", result, i + 1
+        log(
+            f"[发送] 输入内容与目标不等价(第 {i + 1} 次注入): 期望 {want!r}, 实际 {result.get('got')!r}"
+        )
+    return "mismatch", last, _INJECT_ATTEMPTS
+
 
 # 2026-10-07 审计修正: 原 _JS_LAST_MSG 只回「最后一条文本」, 于是 confirm_send 无法
 # 区分「刚发出去的那条」与「昨晚残留的同一条」(固定文案 续火花 天天相同, 必然残留)。
@@ -208,15 +316,27 @@ def read_tail(page: Page) -> tuple:
         return None, "", ""
 
 
-_JS_INJECT_AND_SEND = """
+_JS_INJECT_AND_SEND = r"""
 ({text}) => {
   const box = document.querySelector('[contenteditable="true"]')
     || document.querySelector('textarea')
     || [...document.querySelectorAll('div')].find(e => e.isContentEditable);
-  if (!box) return {ok: false, reason: 'no_box'};
+  if (!box) return {ok: false, reason: 'no_box', want: '', got: ''};
+  // 2026-11-19 输入机制加固: 判据从 includes 改成「规范化后严格等价」。
+  // includes 的洞: 框里若已有旧文本(上一晚的「续火花」/上一策略的残留),
+  // 「旧文本 + 新文本」同样 includes(text) → 校验通过 → 把重复内容发出去。
+  // 规范化规则必须与 Python 侧 normalize_box_text() 逐条一致:
+  // 去零宽字符(u200b/u200c/u200d/ufeff/u200e/u200f) + 等宽空白(NBSP/全角/tinyspace)
+  // 统一成普通空格 + 去首尾空白。**内部空白不折叠**: 「你好 世界」≠「你好  世界」。
+  const norm = (s) => String(s == null ? '' : s)
+    .replace(/[\u200b\u200c\u200d\ufeff\u200e\u200f]/g, '')
+    .replace(/[\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]/g, ' ')
+    .trim();
+  const want = norm(text);
+  const read = () => norm(box.value !== undefined ? box.value : (box.innerText || box.textContent || ''));
   box.focus();
   try { box.click(); } catch (e) {}
-  // 全选清空
+  // 全选清空(限次重注入时, 这一步天然覆盖旧文本, 所以重注入不会叠字)
   const sel = window.getSelection();
   const range = document.createRange();
   range.selectNodeContents(box);
@@ -225,7 +345,7 @@ _JS_INJECT_AND_SEND = """
   // 插入文字
   let inserted = false;
   try { inserted = document.execCommand('insertText', false, text); } catch (e) { inserted = false; }
-  if (!inserted || !(box.textContent || '').includes(text)) {
+  if (!inserted || read() !== want) {
     box.textContent = text;
   }
   // 2026-11-01 板端实测: 注入后输入框里会多出一个前导换行, 发出去气泡开头空一行
@@ -259,13 +379,19 @@ _JS_INJECT_AND_SEND = """
   trimEdge();
   // 清空首尾空行后必须复核: 正文还在才继续, 否则退回直接写 textContent
   // (宁可气泡难看, 也不能把要发的字弄丢)。
-  if (!(box.innerText || '').replace(/\u200b/g, '').includes(text)) {
+  if (read() !== want) {
     box.textContent = text;
   }
   // 触发 input 事件(抖音依赖此事件更新内部状态)
   box.dispatchEvent(new Event('input', { bubbles: true }));
   box.dispatchEvent(new Event('change', { bubbles: true }));
   box.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
+  // 发送前的最后一道闸: 内容不等价 → 一个字节都不许发, 直接上报 mismatch,
+  // 由 Python 侧决定「限次重注入」还是「整体禁止发送」。
+  const got = read();
+  if (got !== want) {
+    return {ok: false, reason: 'content_mismatch', want: want, got: got.slice(0, 40)};
+  }
   // 查找并点击发送按钮(比 keyboard.press('Enter') 更可靠)
   const sendBtn = Array.from(document.querySelectorAll('button, span, div, svg'))
     .find(e => {
@@ -277,7 +403,7 @@ _JS_INJECT_AND_SEND = """
     try { sendBtn.click(); btnClicked = true; }
     catch(e) {}
   }
-  return { ok: true, btnClicked };
+  return { ok: true, btnClicked: btnClicked, want: want, got: got };
 }
 """
 
@@ -315,7 +441,7 @@ def _click_geometry_send_button(page: Page) -> str:
             page.mouse.click(cand["x"], cand["y"])
         except Exception:
             continue
-        page.wait_for_timeout(700)
+        page.wait_for_timeout(perf.ms("ui_quiet_ms"))
         try:
             if page.evaluate(_JS_BOX_EMPTY):
                 return f"({cand['x']},{cand['y']} {cand.get('tag', '')})"
@@ -325,7 +451,7 @@ def _click_geometry_send_button(page: Page) -> str:
             page.keyboard.press("Escape")
         except Exception:
             pass
-        page.wait_for_timeout(300)
+        page.wait_for_timeout(perf.ms("escape_settle_ms"))
     return ""
 
 
@@ -354,12 +480,12 @@ def try_send_button_or_enter(
     for sel in SEND_BUTTON_SELECTORS:
         try:
             b = page.locator(sel).first
-            b.wait_for(state="visible", timeout=1500)
-            b.click(timeout=2000)
+            b.wait_for(state="visible", timeout=perf.ms("btn_visible_ms"))
+            b.click(timeout=perf.ms("click_small_ms"))
             # 2026-11-01: 具名选择器点下去不一定真发出去(板端探针实测: 点完输入框
             # 还留着文字, 消息列表也不变)。用「输入框是否被清空」复核, 没清空就关掉
             # 可能被误打开的弹层, 交给下一个候选/Enter —— 宁可多试一步, 不谎报已发送。
-            page.wait_for_timeout(700)
+            page.wait_for_timeout(perf.ms("ui_quiet_ms"))
             try:
                 cleared = page.evaluate(_JS_BOX_EMPTY)
             except Exception:
@@ -370,7 +496,7 @@ def try_send_button_or_enter(
                     page.keyboard.press("Escape")
                 except Exception:
                     pass
-                page.wait_for_timeout(300)
+                page.wait_for_timeout(perf.ms("escape_settle_ms"))
                 continue
             log(f"[发送] 已点击发送按钮(选择器: {sel})")
             events.emit(
@@ -431,52 +557,107 @@ def send_message(
         )
         return False, "未定位到输入框"
 
+    want = normalize_box_text(text)
+
     # 策略A: JS 注入 + 发送按钮点击 (最可靠)
-    try:
-        result = page.evaluate(_JS_INJECT_AND_SEND, {"text": text})
-        events.emit(
-            "input",
-            "inject",
-            "ok" if result.get("ok") else "failed",
-            friend=friend,
-            account=account,
-            attempt=aid,
-            verified=None,
-            extra={
-                "btn_clicked": bool(result.get("btnClicked")),
-                "reason": result.get("reason"),
-            },
-        )
-        if result.get("ok"):
-            if result.get("btnClicked"):
-                log("[发送] 策略A 生效: JS注入+发送按钮点击")
-                return True, "策略A 生效: JS注入+发送按钮点击"
-            log("[发送] 策略A 生效: JS注入+文本(input事件已触发)")
-            # JS 找不到含「发送」文案的按钮是常态(纯图标), 走命中校验的几何点击
+    # 2026-11-19 输入机制加固: 注入后按「规范化 + 严格等价」校验(JS 内自校 + Python 复核),
+    # 不等价只允许**限次重注入**(重注入是全选后重插, 天然覆盖旧文本, 不会叠字),
+    # 用尽仍不等价就交给策略B(它先清空再打); 两路都没通过校验 = 一律不许发送。
+    state, result, tries = _inject_verified(page, text)
+    events.emit(
+        "input",
+        "inject",
+        "ok" if state == "ok" else "failed",
+        friend=friend,
+        account=account,
+        attempt=aid,
+        verified=None,
+        error_class=(
+            None
+            if state == "ok"
+            else (
+                "content_mismatch"
+                if state == "mismatch"
+                else str(result.get("reason") or state)
+            )
+        ),
+        extra={
+            "btn_clicked": bool(result.get("btnClicked")),
+            "reason": result.get("reason"),
+            "attempts": tries,
+            "want": want[:40],
+            "got": str(result.get("got") or "")[:40],
+        },
+    )
+    if state == "ok":
+        if result.get("btnClicked"):
+            log("[发送] 策略A 生效: JS注入+发送按钮点击")
+            return True, "策略A 生效: JS注入+发送按钮点击"
+        log("[发送] 策略A 生效: JS注入+文本(input事件已触发)")
+        # JS 找不到含「发送」文案的按钮是常态(纯图标), 走命中校验的几何点击
+        try:
             act = try_send_button_or_enter(page, attempt=aid, friend=friend)
+        except Exception as exc:
+            # 文本已就位但点发送那步炸了: 不许落回策略B(那会再打一条), 报未确认即可,
+            # 由上层确认/重试链路决定, 保持 send_message 不向上抛异常的既有约定。
+            log(f"[发送] 策略A 文本已就位但发送点击异常: {exc}")
+            return False, f"策略A 输入已就位但发送点击异常({type(exc).__name__})"
+        return True, f"策略A 生效: JS注入+{act}"
+    if state == "exception":
+        # 部分成功: 注入可能真的写进去了, 只是点按钮那步抛了异常。此时盲目重注入
+        # 会打出第二条消息 → 先读回, 内容已等价就直接走一次发送点击。
+        got = _read_box_text(page)
+        if got is not None and normalize_box_text(got) == want:
+            log("[发送] 策略A 异常但输入已就位, 不重注入, 直接走发送点击")
+            try:
+                act = try_send_button_or_enter(page, attempt=aid, friend=friend)
+            except Exception as exc2:
+                log(f"[发送] 策略A 输入已就位但发送点击异常: {exc2}")
+                return False, f"策略A 输入已就位但发送点击异常({type(exc2).__name__})"
             return True, f"策略A 生效: JS注入+{act}"
-        else:
-            log(f"[发送] 策略A JS注入失败: {result.get('reason', 'unknown')}")
-    except Exception as exc:
-        log(f"[发送] 策略A JS注入异常: {exc}")
+        log(f"[发送] 策略A JS注入异常: {result.get('reason')}")
+    else:
+        log(f"[发送] 策略A 未通过输入校验: {result.get('reason', 'unknown')}")
+
+    # 策略B: 点击输入框 + 可靠清空 + keyboard.type (兜底)
+    # 2026-11-19 加固: 打字前先清空(A 失败时框里可能已有残留), 打完按同一规则校验;
+    # 不等价则清空重打, 用尽仍不等价 → 清掉脏草稿并**禁止发送**(草稿留着会被下次点发送)。
+    try:
+        page.wait_for_timeout(perf.ms("type_settle_ms"))
+        for i in range(_INJECT_ATTEMPTS):
+            box.click(timeout=perf.ms("input_click_ms"))
+            page.evaluate(_JS_CLEAR_BOX)
+            page.wait_for_timeout(perf.ms("type_settle_ms"))
+            if i == 0:
+                log("[发送] 策略B: 已点击输入框并清空, 开始键盘输入")
+            page.keyboard.type(text, delay=30)
+            got = _read_box_text(page)
+            if got is None:
+                # 读不到输入框内容 → 沿用旧口径(不因读不到而禁发), 交给发送点击
+                act = try_send_button_or_enter(page, attempt=aid, friend=friend)
+                return True, f"策略B 生效: click + keyboard.type + {act}"
+            if normalize_box_text(got) == want:
+                act = try_send_button_or_enter(page, attempt=aid, friend=friend)
+                return True, f"策略B 生效: click + keyboard.type + {act}"
+            log(
+                f"[发送] 策略B 输入不等价(第 {i + 1} 次): 期望 {want!r}, 实际 {got[:40]!r}, 清空重打"
+            )
+        try:
+            page.evaluate(_JS_CLEAR_BOX)
+        except Exception:
+            pass
         events.emit(
             "input",
-            "inject",
+            "type",
             "failed",
             friend=friend,
             account=account,
             attempt=aid,
-            error_class=type(exc).__name__,
+            verified=None,
+            error_class="content_mismatch",
+            extra={"attempts": _INJECT_ATTEMPTS, "want": want[:40]},
         )
-
-    # 策略B: 点击输入框 + keyboard.type (兜底)
-    try:
-        box.click(timeout=3000)
-        page.wait_for_timeout(200)
-        log("[发送] 策略B: 已点击输入框, 开始键盘输入")
-        page.keyboard.type(text, delay=30)
-        act = try_send_button_or_enter(page, attempt=aid, friend=friend)
-        return True, f"策略B 生效: click + keyboard.type + {act}"
+        return False, "策略B 输入内容与目标不等价(已禁止发送)"
     except Exception as exc:
         log(f"[发送] 策略B 失败: {exc}")
         events.emit(
@@ -526,11 +707,6 @@ def _evidence(base: tuple, n1, last1: str, prev1: str) -> tuple:
     return False, f"无任何新增(数量仍 {n0}, 尾部仍 {last1[:24]!r})"
 
 
-def tail_evidence(before: tuple, page: Page) -> tuple:
-    """读一次当前尾部并与基线比较; 供表情层这类「自带成功判据」的路径复核用。"""
-    return _evidence(before, *read_tail(page))
-
-
 def confirm_send(
     page: Page,
     text: str,
@@ -543,7 +719,8 @@ def confirm_send(
 ):
     """发送后确认; 返回 (是否确认成功, 描述)。
 
-    重试多次以提高准确率: 有时消息刚发出, DOM 尚未更新。首次检查前等待 1.5s。
+    重试多次以提高准确率: 有时消息刚发出, DOM 尚未更新。首拍等待与轮询间隔跟性能
+    档位走(perf.confirm_first_ms / confirm_poll_ms), 板端档 300ms + 每轮 1s。
 
     **baseline 是这道确认有没有用的分水岭**(2026-10-07 审计): 文案固定为「续火花」,
     所以昨晚那条永远还挂在列表尾部。不带基线时只能判「尾部含文案/输入框已清空」,
@@ -558,10 +735,10 @@ def confirm_send(
     # 性能(2026-11-01): 原实现无条件先睡 1.5s 再查, 而判据本身是硬信号(气泡新增/
     # 尾部窗口移动), 早查一次不会引入误判。改为 300ms 首拍 + 之后每轮 1s,
     # 总窗口仍覆盖原 5 轮, 只是不再白等。
-    page.wait_for_timeout(300)
+    page.wait_for_timeout(perf.ms("confirm_first_ms"))
     for i in range(retries):
         if i > 0:
-            page.wait_for_timeout(1000)
+            page.wait_for_timeout(perf.ms("confirm_poll_ms"))
         try:
             empty = bool(page.evaluate(_JS_BOX_EMPTY))
             n1, last, prev = _norm_tail(page.evaluate(_JS_MSG_TAIL))
@@ -740,7 +917,12 @@ def _vision_click_friend(page: Page, name: str):
     return row
 
 
-def click_friend(page: Page, name: str, rounds: int = 4, round_wait_ms: int = 2500):
+def click_friend(
+    page: Page,
+    name: str,
+    rounds: int | None = None,
+    round_wait_ms: int | None = None,
+):
     """按昵称定位并点击好友; 返回点击到的 locator, 失败返回 None。
 
     三策略: locator("text=") 精确文本 / xpath contains(text()) 模糊文本 /
@@ -748,6 +930,11 @@ def click_friend(page: Page, name: str, rounds: int = 4, round_wait_ms: int = 25
     可能晚于首条数秒甚至数十秒才挂载, 故整组策略轮询多轮, 轮间滚动列表。
     三策略全失败后再走一次视觉兜底(取版式变化时的最后活路)。
     """
+    # 轮次与轮间等待跟性能档位走(板端 4 轮 × 2500ms, 桌面档 3 轮 × 1200ms)。
+    if rounds is None:
+        rounds = int(perf.get("click_friend_rounds"))
+    if round_wait_ms is None:
+        round_wait_ms = perf.ms("click_friend_round_ms")
     strategies = [
         ("get_by_text(exact)", page.get_by_text(name, exact=True).first),
         (
@@ -762,9 +949,9 @@ def click_friend(page: Page, name: str, rounds: int = 4, round_wait_ms: int = 25
     for rnd in range(1, rounds + 1):
         for label, loc in strategies:
             try:
-                loc.wait_for(state="attached", timeout=3000)
-                loc.scroll_into_view_if_needed(timeout=3000)
-                loc.click(timeout=4000)
+                loc.wait_for(state="attached", timeout=perf.ms("friend_attach_ms"))
+                loc.scroll_into_view_if_needed(timeout=perf.ms("friend_attach_ms"))
+                loc.click(timeout=perf.ms("friend_click_ms"))
                 log(f"[定位] 策略『{label}』命中并点击了『{name}』(第{rnd}轮)")
                 return loc
             except Exception as exc:
@@ -853,7 +1040,7 @@ def verify_chat_opened(page: Page, name: str) -> tuple:
     """单次身份核对。返回 (是否放行, 说明)。
 
     「读不到就放行」是有意设计(读不懂 ≠ 读错人), 但它不该被用在**发送主链路**上:
-    2026-10-07 好友B/好友C 正是核对在骨架期放行 → 表情面板未打开 → 文字回车没生效
+    2026-10-07 两位好友正是核对在骨架期放行 → 表情面板未打开 → 文字回车没生效
     → cv 兜底复检才判出冲突, 白烧 25s 加一次浏览器重启。主链路请用
     verify_chat_opened_ready; 本函数保留给「已经等过、只差一次裁决」的场合(cv 层)。
     """
@@ -866,7 +1053,11 @@ def verify_chat_opened(page: Page, name: str) -> tuple:
 
 
 def verify_chat_opened_ready(
-    page: Page, name: str, retries: int = 2, wait_ms: int = 4000, strict: bool = False
+    page: Page,
+    name: str,
+    retries: int = 2,
+    wait_ms: int | None = None,
+    strict: bool = False,
 ) -> tuple:
     """发送主链路的身份核对: 结论不稳定就先复检, 尽量拿到可判定的结论。
 
@@ -879,6 +1070,8 @@ def verify_chat_opened_ready(
     可能还挂着上一位的会话, 「读不到」正是半渲染瞬间, 放行等于把消息发给不确定的人。
     全新页面的路径保持放行(昨夜 9/9 已验证), 由调用方决定是否 strict。
     """
+    if wait_ms is None:
+        wait_ms = perf.ms("identity_retry_ms")
     state, detail = _identity_state(page, name)
     waited = 0
     while state != "confirmed" and waited < retries:
@@ -934,6 +1127,266 @@ def synthetic_click_row(page: Page, name: str):
         return None
 
 
+# 表情层一次尝试的溯源四元组: 12 个事件出口都要带同一组字段, 打包免得逐个抄。
+# parent 是账号级根 attempt(调度器传下来的 a0), 它把整晚的尝试串成一棵树。
+_StickerTrace = namedtuple("_StickerTrace", "friend account attempt parent")
+
+
+_JS_FIND_EMOJI_BTN = """() => {
+    const editable = document.querySelector('[contenteditable="true"]');
+    if (!editable) return null;
+    const ir = editable.getBoundingClientRect();
+    // 语义锚点优先: title/aria-label/data-e2e 比混淆类名与像素位置更抗改版
+    for (const el of document.querySelectorAll('[title], [aria-label], [data-e2e]')) {
+        const m = ((el.getAttribute('title') || '') + '|' +
+                   (el.getAttribute('aria-label') || '') + '|' +
+                   (el.getAttribute('data-e2e') || '')).toLowerCase();
+        if (!/表情|emoji/.test(m)) continue;
+        const r = el.getBoundingClientRect();
+        if (r.width > 0 && r.height > 0 && r.y > ir.y - 200) {
+            return {x: Math.round(r.x + r.width / 2),
+                    y: Math.round(r.y + r.height / 2)};
+        }
+    }
+    // 2026-11-01 板端 DOM 实测: 表情键是 <svg class="messageMsgInputiconAction">,
+    // 既无 title/aria-label/data-e2e, 只能靠类名 —— 像素启发会先扫到它左边的
+    // 上传键, 坐标偏一格就点空(面板不开), 所以类名优先于像素。
+    for (const el of document.querySelectorAll('[class*="iconAction"]')) {
+        const r = el.getBoundingClientRect();
+        if (r.width >= 12 && r.width <= 48 && r.height >= 12 && r.height <= 48
+            && r.y > ir.y - 200
+            && !/upload|file|publish/i.test((el.className || '').toString())) {
+            return {x: Math.round(r.x + r.width / 2),
+                    y: Math.round(r.y + r.height / 2)};
+        }
+    }
+    // 像素启发兜底: 先 svg 后 img, 容忍度放宽
+    for (const sel of ['svg', 'img']) {
+        for (const el of document.querySelectorAll(sel)) {
+            const r = el.getBoundingClientRect();
+            if (Math.abs(r.y - ir.y) < 60 && r.x > ir.right - 5
+                && r.width >= 12 && r.width <= 48) {
+                const p = el.parentElement;
+                const cls = p ? (p.className || '').toString() : '';
+                if (/upload|file/i.test(cls)) continue;
+                return {x: Math.round(r.x + r.width / 2),
+                        y: Math.round(r.y + r.height / 2)};
+            }
+        }
+    }
+    return null;
+}"""
+
+_JS_FIND_STICKER = """(name) => {
+    const panel = document.querySelector(
+        '[class*="emojiPanel"], [class*="stickerPanel"], [data-e2e*="emoji"]');
+    let items = [];
+    if (panel) {
+        items = panel.querySelectorAll('[class*="emojiItem"]:not([class*="Desc"])');
+    }
+    if (!items.length) {
+        // 面板类名失效: 全页搜索表情项(仅面板打开时才有可见尺寸)
+        items = document.querySelectorAll(
+            '[class*="emojiItem"]:not([class*="Desc"]), [class*="stickerItem"]');
+    }
+    let occluded = null;
+    for (const item of items) {
+        if (!(item.innerText || '').trim().includes(name)) continue;
+        let r = item.getBoundingClientRect();
+        if (!(r.width > 0 && r.height > 0)) continue;
+        // 面板是滚动容器: 目标可能在可视区外但矩形仍有尺寸, 直接点会点到面板外
+        try { item.scrollIntoView({block: 'nearest', inline: 'nearest'}); } catch (e) {}
+        r = item.getBoundingClientRect();
+        const x = Math.round(r.x + r.width / 2);
+        const y = Math.round(r.y + r.height / 2);
+        if (x <= 0 || y <= 0 || x >= window.innerWidth || y >= window.innerHeight) continue;
+        const hit = document.elementFromPoint(x, y);
+        if (!hit) continue;
+        if (hit !== item && !item.contains(hit) && !hit.contains(item)) {
+            if (!occluded) occluded = {x: x, y: y, tag: hit.tagName,
+                cls: (hit.className || '').toString().slice(0, 40)};
+            continue;
+        }
+        return {x: x, y: y};
+    }
+    if (occluded) return {error: 'sticker_occluded', at: occluded};
+    return {error: 'sticker_not_found'};
+}"""
+
+_JS_PANEL_VISIBLE = """() => {
+    for (const p of document.querySelectorAll(
+        '[class*="emojiPanel"], [class*="stickerPanel"], [data-e2e*="emoji"]')) {
+        const r = p.getBoundingClientRect();
+        if (r.width > 100 && r.height > 100) return true;
+    }
+    let n = 0;
+    for (const it of document.querySelectorAll('[class*="emojiItem"], [class*="stickerItem"]')) {
+        const r = it.getBoundingClientRect();
+        if (r.width > 0 && r.height > 0 && ++n >= 8) return true;
+    }
+    return false;
+}"""
+
+_JS_PANEL_CLOSED = """() => {
+    for (const p of document.querySelectorAll(
+        '[class*="emojiPanel"], [class*="stickerPanel"], [data-e2e*="emoji"]')) {
+        const r = p.getBoundingClientRect();
+        if (r.width >= 100 && r.height >= 100) return false;
+    }
+    let n = 0;
+    for (const it of document.querySelectorAll('[class*="emojiItem"], [class*="stickerItem"]')) {
+        const r = it.getBoundingClientRect();
+        if (r.width > 0 && r.height > 0 && ++n >= 8) return false;
+    }
+    return true;
+}"""
+
+
+def _emit_sticker(trace: _StickerTrace, step: str, result: str, **fields) -> None:
+    """表情层的一个结构化事件出口: 溯源四件套固定, 只由调用方决定判据字段。"""
+    events.emit(
+        "sticker",
+        step,
+        result,
+        friend=trace.friend,
+        account=trace.account,
+        attempt=trace.attempt,
+        parent=trace.parent,
+        **fields,
+    )
+
+
+def _open_sticker_panel(page: Page, trace: _StickerTrace) -> str:
+    """点开表情面板并等内容就绪; 返回空串表示可用, 否则是给调用方的失败说明。"""
+    btn = page.evaluate(_JS_FIND_EMOJI_BTN)
+    if not btn:
+        _emit_sticker(trace, "find_button", "failed", error_class="no_emoji_btn")
+        return "未找到表情按钮"
+    log(f"[表情] 表情按钮: ({btn['x']},{btn['y']})")
+    _emit_sticker(trace, "find_button", "ok", extra={"x": btn["x"], "y": btn["y"]})
+    page.mouse.click(btn["x"], btn["y"])
+
+    # 面板打开等待: 循环内一检测到即 break, 故加大上限只影响「本会失败」的场景,
+    # 对正常好友(<3s 打开)零延迟。2026-10-06 好友A实测: 经 synthetic_click_row
+    # 抢救刚挂载的面板, 其工具栏初始化更慢, 表情面板在点击后 >3s 才渲染出
+    # (截图证实最终打开且 续火花 表情可见), 旧 6×500ms 窗口过早判失败退到文字兜底,
+    # 而兜底又因面板此时刚弹出发起 Enter 被拦截 → 假发送。放宽到 12×500ms=6s。
+    rounds = max(1, perf.ms("panel_open_ms") // max(1, perf.ms("panel_poll_ms")))
+    for _ in range(rounds):
+        page.wait_for_timeout(perf.ms("panel_poll_ms"))
+        if page.evaluate(_JS_PANEL_VISIBLE):
+            break
+    else:
+        _emit_sticker(trace, "open_panel", "failed", error_class="panel_not_open")
+        return "表情面板未打开"
+
+    try:
+        page.wait_for_selector(
+            '[class*="emojiItem"]:not([class*="Desc"]), [class*="stickerItem"]',
+            state="visible",
+            timeout=perf.ms("panel_items_ms"),
+        )
+    except Exception:
+        _emit_sticker(
+            trace, "load_panel", "failed", error_class="panel_content_timeout"
+        )
+        return "表情面板内容未加载"
+    return ""
+
+
+def _pick_sticker(page: Page, name: str, trace: _StickerTrace) -> tuple:
+    """在已打开的面板里定位目标表情; 返回 (坐标, 失败说明), 二者必有其一。"""
+    target = page.evaluate(_JS_FIND_STICKER, name)
+    if "error" in target:
+        _emit_sticker(trace, "find_item", "failed", error_class=target.get("error"))
+        if target.get("error") == "sticker_occluded":
+            at = target.get("at") or {}
+            return None, (
+                f"表情项被遮挡, 点不到: ({at.get('x')},{at.get('y')}) 处是 "
+                f"{at.get('tag', '')}.{at.get('cls', '')}"
+            )
+        return None, f"表情面板中未找到『{name}』"
+    log(f"[表情] 目标表情: ({target['x']},{target['y']})")
+    _emit_sticker(trace, "find_item", "ok", extra={"x": target["x"], "y": target["y"]})
+    return target, ""
+
+
+def _await_sticker_result(
+    page: Page, name: str, base: tuple, trace: _StickerTrace
+) -> tuple:
+    """点击表情后判定是否真的发出去了; 返回 (是否成功, 说明)。
+
+    点击后抖音会自动发送并关闭面板, 三档证据(2026-10-07 审计后重排):
+    1) 有「新增气泡/尾部窗口移动」的硬证据 -> 明确成功(最强)
+    2) 面板关闭但证据读不到(列表容器定位失败) -> 沿用旧口径判成功, 标注「降级」
+       让 strat_stats 能统计这一层的失证比例, 不把它当成验证过
+    3) 面板关闭但证据可读且**毫无新增** -> 判未发送(表情点了个空)
+    注意: 表情发送成功后不要再走文字兜底, 避免重复发送。
+    """
+    closed_no_ev = None
+    for i in range(6):
+        # 性能(2026-11-01): 首拍 250ms(气泡通常立刻出现), 之后维持 500ms。
+        page.wait_for_timeout(
+            perf.ms("tail_first_ms") if i == 0 else perf.ms("tail_poll_ms")
+        )
+        n1, last, prev = read_tail(page)
+        ev, ev_msg = _evidence(base, n1, last, prev)
+        if ev is True:
+            if name in last or page.evaluate(_JS_PANEL_CLOSED):
+                _emit_sticker(
+                    trace,
+                    "verify",
+                    "ok",
+                    verified=True,
+                    extra={
+                        "ev": ev_msg,
+                        "bubble": n1,
+                        "text_match": name in last,
+                        "last_is_self": last_bubble_is_self(page),
+                    },
+                )
+                return True, f"表情已发送: {name} ({ev_msg})"
+            continue
+        if ev is None:
+            if name in last:
+                _emit_sticker(
+                    trace,
+                    "verify",
+                    "ok",
+                    verified=None,
+                    extra={
+                        "degraded": ev_msg,
+                        "text_match": True,
+                        "last_is_self": last_bubble_is_self(page),
+                    },
+                )
+                return (
+                    True,
+                    f"表情已发送(降级 {ev_msg}): {name} (最新消息匹配 {last[:30]!r})",
+                )
+            if page.evaluate(_JS_PANEL_CLOSED):
+                _emit_sticker(
+                    trace, "verify", "ok", verified=None, extra={"degraded": ev_msg}
+                )
+                return (
+                    True,
+                    f"表情已发送(降级 {ev_msg}): {name} (面板已关闭, 抖音自动发送)",
+                )
+            continue
+        if page.evaluate(_JS_PANEL_CLOSED):
+            # 不立即返回: 新气泡可能渲染滞后, 用满本轮窗口再下结论。
+            closed_no_ev = ev_msg
+    if closed_no_ev is not None:
+        # 证据可读且零新增 = 确证没发出去(表情点了个空)
+        _emit_sticker(
+            trace, "verify", "failed", verified=False, extra={"ev": closed_no_ev}
+        )
+        return False, f"表情面板已关闭但{closed_no_ev}, 判未发送"
+    # 面板没关、窗口用尽: 分不清「没发出」与「发出但面板没关」→ unknown 更诚实
+    _emit_sticker(trace, "verify", "unknown", verified=None)
+    return False, f"表情面板未关闭, 发送可能失败 (最新消息 {read_tail(page)[1][:30]!r})"
+
+
 def send_sticker(
     page: Page,
     sticker_name: str,
@@ -950,331 +1403,33 @@ def send_sticker(
     attempt/parent 用于结构化事件(2026-11-01 会话50): 同一好友的同一轮尝试共用
     一个 attempt id, 上一层失败的 id 作为下一层的 parent, 才能算出「独立救回」。
     """
-    aid = attempt or events.attempt_id()
-    JS_FIND_EMOJI_BTN = """() => {
-        const editable = document.querySelector('[contenteditable="true"]');
-        if (!editable) return null;
-        const ir = editable.getBoundingClientRect();
-        // 语义锚点优先: title/aria-label/data-e2e 比混淆类名与像素位置更抗改版
-        for (const el of document.querySelectorAll('[title], [aria-label], [data-e2e]')) {
-            const m = ((el.getAttribute('title') || '') + '|' +
-                       (el.getAttribute('aria-label') || '') + '|' +
-                       (el.getAttribute('data-e2e') || '')).toLowerCase();
-            if (!/表情|emoji/.test(m)) continue;
-            const r = el.getBoundingClientRect();
-            if (r.width > 0 && r.height > 0 && r.y > ir.y - 200) {
-                return {x: Math.round(r.x + r.width / 2),
-                        y: Math.round(r.y + r.height / 2)};
-            }
-        }
-        // 2026-11-01 板端 DOM 实测: 表情键是 <svg class="messageMsgInputiconAction">,
-        // 既无 title/aria-label/data-e2e, 只能靠类名 —— 像素启发会先扫到它左边的
-        // 上传键, 坐标偏一格就点空(面板不开), 所以类名优先于像素。
-        for (const el of document.querySelectorAll('[class*="iconAction"]')) {
-            const r = el.getBoundingClientRect();
-            if (r.width >= 12 && r.width <= 48 && r.height >= 12 && r.height <= 48
-                && r.y > ir.y - 200
-                && !/upload|file|publish/i.test((el.className || '').toString())) {
-                return {x: Math.round(r.x + r.width / 2),
-                        y: Math.round(r.y + r.height / 2)};
-            }
-        }
-        // 像素启发兜底: 先 svg 后 img, 容忍度放宽
-        for (const sel of ['svg', 'img']) {
-            for (const el of document.querySelectorAll(sel)) {
-                const r = el.getBoundingClientRect();
-                if (Math.abs(r.y - ir.y) < 60 && r.x > ir.right - 5
-                    && r.width >= 12 && r.width <= 48) {
-                    const p = el.parentElement;
-                    const cls = p ? (p.className || '').toString() : '';
-                    if (/upload|file/i.test(cls)) continue;
-                    return {x: Math.round(r.x + r.width / 2),
-                            y: Math.round(r.y + r.height / 2)};
-                }
-            }
-        }
-        return null;
-    }"""
-    JS_FIND_STICKER = """(name) => {
-        const panel = document.querySelector(
-            '[class*="emojiPanel"], [class*="stickerPanel"], [data-e2e*="emoji"]');
-        let items = [];
-        if (panel) {
-            items = panel.querySelectorAll('[class*="emojiItem"]:not([class*="Desc"])');
-        }
-        if (!items.length) {
-            // 面板类名失效: 全页搜索表情项(仅面板打开时才有可见尺寸)
-            items = document.querySelectorAll(
-                '[class*="emojiItem"]:not([class*="Desc"]), [class*="stickerItem"]');
-        }
-        let occluded = null;
-        for (const item of items) {
-            if (!(item.innerText || '').trim().includes(name)) continue;
-            let r = item.getBoundingClientRect();
-            if (!(r.width > 0 && r.height > 0)) continue;
-            // 面板是滚动容器: 目标可能在可视区外但矩形仍有尺寸, 直接点会点到面板外
-            try { item.scrollIntoView({block: 'nearest', inline: 'nearest'}); } catch (e) {}
-            r = item.getBoundingClientRect();
-            const x = Math.round(r.x + r.width / 2);
-            const y = Math.round(r.y + r.height / 2);
-            if (x <= 0 || y <= 0 || x >= window.innerWidth || y >= window.innerHeight) continue;
-            const hit = document.elementFromPoint(x, y);
-            if (!hit) continue;
-            if (hit !== item && !item.contains(hit) && !hit.contains(item)) {
-                if (!occluded) occluded = {x: x, y: y, tag: hit.tagName,
-                    cls: (hit.className || '').toString().slice(0, 40)};
-                continue;
-            }
-            return {x: x, y: y};
-        }
-        if (occluded) return {error: 'sticker_occluded', at: occluded};
-        return {error: 'sticker_not_found'};
-    }"""
-    JS_PANEL_VISIBLE = """() => {
-        for (const p of document.querySelectorAll(
-            '[class*="emojiPanel"], [class*="stickerPanel"], [data-e2e*="emoji"]')) {
-            const r = p.getBoundingClientRect();
-            if (r.width > 100 && r.height > 100) return true;
-        }
-        let n = 0;
-        for (const it of document.querySelectorAll('[class*="emojiItem"], [class*="stickerItem"]')) {
-            const r = it.getBoundingClientRect();
-            if (r.width > 0 && r.height > 0 && ++n >= 8) return true;
-        }
-        return false;
-    }"""
-    JS_PANEL_CLOSED = """() => {
-        for (const p of document.querySelectorAll(
-            '[class*="emojiPanel"], [class*="stickerPanel"], [data-e2e*="emoji"]')) {
-            const r = p.getBoundingClientRect();
-            if (r.width >= 100 && r.height >= 100) return false;
-        }
-        let n = 0;
-        for (const it of document.querySelectorAll('[class*="emojiItem"], [class*="stickerItem"]')) {
-            const r = it.getBoundingClientRect();
-            if (r.width > 0 && r.height > 0 && ++n >= 8) return false;
-        }
-        return true;
-    }"""
-
+    trace = _StickerTrace(friend, account, attempt or events.attempt_id(), parent)
     try:
-        btn = page.evaluate(JS_FIND_EMOJI_BTN)
-        if not btn:
-            events.emit(
-                "sticker",
-                "find_button",
-                "failed",
-                friend=friend,
-                account=account,
-                attempt=aid,
-                error_class="no_emoji_btn",
-            )
-            return False, "未找到表情按钮"
-        log(f"[表情] 表情按钮: ({btn['x']},{btn['y']})")
-        events.emit(
-            "sticker",
-            "find_button",
-            "ok",
-            friend=friend,
-            account=account,
-            attempt=aid,
-            extra={"x": btn["x"], "y": btn["y"]},
-        )
-        page.mouse.click(btn["x"], btn["y"])
-
-        # 面板打开等待: 循环内一检测到即 break, 故加大上限只影响「本会失败」的场景,
-        # 对正常好友(<3s 打开)零延迟。2026-10-06 好友A实测: 经 synthetic_click_row
-        # 抢救刚挂载的面板, 其工具栏初始化更慢, 表情面板在点击后 >3s 才渲染出
-        # (截图证实最终打开且 续火花 表情可见), 旧 6×500ms 窗口过早判失败退到文字兜底,
-        # 而兜底又因面板此时刚弹出发起 Enter 被拦截 → 假发送。放宽到 12×500ms=6s。
-        opened = False
-        for _ in range(12):
-            page.wait_for_timeout(500)
-            if page.evaluate(JS_PANEL_VISIBLE):
-                opened = True
-                break
-        if not opened:
-            events.emit(
-                "sticker",
-                "open_panel",
-                "failed",
-                friend=friend,
-                account=account,
-                attempt=aid,
-                error_class="panel_not_open",
-            )
-            return False, "表情面板未打开"
-
-        try:
-            page.wait_for_selector(
-                '[class*="emojiItem"]:not([class*="Desc"]), [class*="stickerItem"]',
-                state="visible",
-                timeout=5000,
-            )
-        except Exception:
-            events.emit(
-                "sticker",
-                "load_panel",
-                "failed",
-                friend=friend,
-                account=account,
-                attempt=aid,
-                error_class="panel_content_timeout",
-            )
-            return False, "表情面板内容未加载"
-
-        target = page.evaluate(JS_FIND_STICKER, sticker_name)
-        if "error" in target:
-            events.emit(
-                "sticker",
-                "find_item",
-                "failed",
-                friend=friend,
-                account=account,
-                attempt=aid,
-                error_class=target.get("error"),
-            )
-            if target.get("error") == "sticker_occluded":
-                at = target.get("at") or {}
-                return False, (
-                    f"表情项被遮挡, 点不到: ({at.get('x')},{at.get('y')}) 处是 "
-                    f"{at.get('tag', '')}.{at.get('cls', '')}"
-                )
-            return False, f"表情面板中未找到『{sticker_name}』"
-        log(f"[表情] 目标表情: ({target['x']},{target['y']})")
-        events.emit(
-            "sticker",
-            "find_item",
-            "ok",
-            friend=friend,
-            account=account,
-            attempt=aid,
-            extra={"x": target["x"], "y": target["y"]},
-        )
-
+        why = _open_sticker_panel(page, trace)
+        if why:
+            return False, why
+        target, why = _pick_sticker(page, sticker_name, trace)
+        if why:
+            return False, why
         # 基线必须在**点击表情之前**取: 文案固定为「续火花」, 昨晚那条表情还挂在列表
         # 尾部, 只比文本会把残留读成本次发送。
         base = read_tail(page)
+        tally0 = net_sniff.counts(page)
         page.mouse.click(target["x"], target["y"])
         # 点击本身不是证据(没抛异常≠发出去了), verified 只能是 None
-        events.emit(
-            "sticker",
+        _emit_sticker(
+            trace,
             "click_item",
             "ok",
-            friend=friend,
-            account=account,
-            attempt=aid,
             verified=None,
             extra={"x": target["x"], "y": target["y"], "n0": base[0]},
         )
-
-        # 点击表情后抖音自动发送并关闭面板。确认信号(2026-10-07 审计后重排):
-        # 1) 有「新增气泡/尾部窗口移动」的硬证据 -> 明确成功(最强)
-        # 2) 面板关闭但证据读不到(列表容器定位失败) -> 沿用旧口径判成功, 标注「降级」
-        #    让 strat_stats 能统计这一层的失证比例, 不把它当成验证过
-        # 3) 面板关闭但证据可读且**毫无新增** -> 判未发送(表情点了个空)
-        # 注意: 表情发送成功后不要再走文字兜底, 避免重复发送。
-        closed_no_ev = None
-        for _ in range(6):
-            # 性能(2026-11-01): 首拍 250ms(气泡通常立刻出现), 之后维持 500ms。
-            page.wait_for_timeout(250 if _ == 0 else 500)
-            n1, last, prev = read_tail(page)
-            ev, ev_msg = _evidence(base, n1, last, prev)
-            if ev is True:
-                if sticker_name in last or page.evaluate(JS_PANEL_CLOSED):
-                    events.emit(
-                        "sticker",
-                        "verify",
-                        "ok",
-                        friend=friend,
-                        account=account,
-                        attempt=aid,
-                        verified=True,
-                        extra={
-                            "ev": ev_msg,
-                            "bubble": n1,
-                            "text_match": sticker_name in last,
-                            "last_is_self": last_bubble_is_self(page),
-                        },
-                    )
-                    return True, f"表情已发送: {sticker_name} ({ev_msg})"
-                continue
-            if ev is None:
-                if sticker_name in last:
-                    events.emit(
-                        "sticker",
-                        "verify",
-                        "ok",
-                        friend=friend,
-                        account=account,
-                        attempt=aid,
-                        verified=None,
-                        extra={
-                            "degraded": ev_msg,
-                            "text_match": True,
-                            "last_is_self": last_bubble_is_self(page),
-                        },
-                    )
-                    return (
-                        True,
-                        f"表情已发送(降级 {ev_msg}): {sticker_name} (最新消息匹配 {last[:30]!r})",
-                    )
-                if page.evaluate(JS_PANEL_CLOSED):
-                    events.emit(
-                        "sticker",
-                        "verify",
-                        "ok",
-                        friend=friend,
-                        account=account,
-                        attempt=aid,
-                        verified=None,
-                        extra={"degraded": ev_msg},
-                    )
-                    return (
-                        True,
-                        f"表情已发送(降级 {ev_msg}): {sticker_name} (面板已关闭, 抖音自动发送)",
-                    )
-                continue
-            if page.evaluate(JS_PANEL_CLOSED):
-                # 不立即返回: 新气泡可能渲染滞后, 用满本轮窗口再下结论。
-                closed_no_ev = ev_msg
-        if closed_no_ev is not None:
-            # 证据可读且零新增 = 确证没发出去(表情点了个空)
-            events.emit(
-                "sticker",
-                "verify",
-                "failed",
-                friend=friend,
-                account=account,
-                attempt=aid,
-                verified=False,
-                extra={"ev": closed_no_ev},
-            )
-            return False, f"表情面板已关闭但{closed_no_ev}, 判未发送"
-        # 面板没关、窗口用尽: 分不清「没发出」与「发出但面板没关」→ unknown 更诚实
-        events.emit(
-            "sticker",
-            "verify",
-            "unknown",
-            friend=friend,
-            account=account,
-            attempt=aid,
-            verified=None,
-        )
-        return (
-            False,
-            f"表情面板未关闭, 发送可能失败 (最新消息 {read_tail(page)[1][:30]!r})",
-        )
+        result = _await_sticker_result(page, sticker_name, base, trace)
+        # 网络旁证: 只写日志, 不改 result —— 界面证据仍是唯一结论来源
+        net_sniff.note_send_window(page, tally0, friend)
+        return result
     except Exception as exc:
-        events.emit(
-            "sticker",
-            "verify",
-            "failed",
-            friend=friend,
-            account=account,
-            attempt=aid,
-            error_class=type(exc).__name__,
-        )
+        _emit_sticker(trace, "verify", "failed", error_class=type(exc).__name__)
         return False, f"表情发送异常: {exc}"
 
 
@@ -1356,7 +1511,7 @@ def cv_send_fallback(
         # 表情面板可能遮挡发送区: Escape 收起(未打开时无副作用), 再注入文本
         try:
             page.keyboard.press("Escape")
-            page.wait_for_timeout(300)
+            page.wait_for_timeout(perf.ms("escape_settle_ms"))
         except Exception:
             pass
         if not page.evaluate(_JS_SET_BOX_TEXT, text):
@@ -1365,7 +1520,7 @@ def cv_send_fallback(
         # 基线取在注入之后、点击发送之前: confirm_send 需要「这条消息确实新出现」的证据,
         # 而固定文案「续火花」昨晚那条一直挂在列表尾部。
         base = read_tail(page)
-        page.wait_for_timeout(600)  # 等按钮由灰变红
+        page.wait_for_timeout(perf.ms("btn_ready_ms"))  # 等按钮由灰变红
         roi_x = int(er["x"] + er["w"] * 0.5)
         roi = (
             roi_x,

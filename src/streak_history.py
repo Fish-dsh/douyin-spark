@@ -20,9 +20,11 @@ from typing import Any
 
 from logutil import log
 
-HISTORY_FILE = (
-    Path(__file__).resolve().parent.parent / "runtime" / "streak_history.json"
-)
+from .config import RUNTIME_DIR
+
+# 路径只能从 config 取(AGENTS.md 第 9 条): 自己拼 BASE_DIR / "runtime" 会绕过
+# SPARK_RUNTIME_DIR, 于是 run_dev.sh 的开发记录写进生产 runtime/。
+HISTORY_FILE = RUNTIME_DIR / "streak_history.json"
 
 
 def _local_now() -> datetime:
@@ -87,8 +89,8 @@ def recent_renewed_friends(account: str | None, days: int = 3) -> list[str]:
 def _is_same_person(old: str, candidates: set[str]) -> bool:
     """改名漂移判别: 历史名与今日任一名字是否为同一人。
 
-    抖音昵称会被对方自己改(2026-10-04『我是个英语天才』→ 10-05『叶文婧是个英语
-    天才』), 而本页会话名是唯一的, 改名前后互为前/后缀或子串。精确比对会把改名
+    抖音昵称会被对方自己改(今天叫『我是个英语天才』, 明天改成『英语天才本人』),
+    而本页会话名是唯一的, 改名前后互为前/后缀或子串。精确比对会把改名
     当成「列表漏检」→ 触发覆盖门禁把整账号发送熔断(2026-10-07 事故)。
     最短 4 字门槛: 短名(如 2~3 字)共用前后缀的概率高, 宁可不合并也不误合并。
     """
@@ -245,8 +247,8 @@ def check_streak_history(account: str | None = None) -> tuple[list[str], str]:
     # 判据是**昨天自己有没有发漏**, 不是"今天新出现的火花昨天发过没"。
     # 老写法 `today_discovered - prev_sent` 会把「今天新形成的火花」(昨天压根不在
     # 待续名单里, 自然也不在昨天的 sent 里)一律判成漏发 → 每天必然误报一次,
-    # 每次都白烧一整轮旧 AI 自愈(2026-10-04: 丹/依旧/再過一個世紀 三个新火花触发
-    # streak_gap, 叠加引擎 429 共烧掉 16 分钟, 把账号 13800000002 挤出发送窗口)。
+    # 每次都白烧一整轮旧 AI 自愈(2026-10-04: FRIEND_M/FRIEND_L/FRIEND_E 三个新火花触发
+    # streak_gap, 叠加引擎 429 共烧掉 16 分钟, 把账号 13800000001 挤出发送窗口)。
     # 昨天的 discovered(待续名单) − 昨天的 sent(实际发出) 才是真漏发。
     missing = list(prev_discovered - prev_sent)
     detail_parts = [

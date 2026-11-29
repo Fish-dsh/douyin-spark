@@ -17,6 +17,23 @@ os.environ.setdefault(
 
 
 @pytest.fixture(autouse=True)
+def _reset_perf_profile():
+    """每个用例前把性能档位复位成生产档 low。
+
+    perf 的档位是进程级全局状态, 而 load_config() 会写它(test_config 里有 high 的
+    用例)。不复位就会串味: 后跑的用例拿到 high 的等待值, 断言 4000 实际 2500。
+    这也是生产的真实语义 —— 每次启动由 load_config 一次性落档。
+    """
+    from src import perf
+
+    for key in [k for k in os.environ if k.startswith("SPARK_PERF_")]:
+        del os.environ[key]
+    perf.set_profile(perf.DEFAULT_PROFILE)
+    yield
+    perf.set_profile(perf.DEFAULT_PROFILE)
+
+
+@pytest.fixture(autouse=True)
 def _redirect_heartbeat(tmp_path_factory):
     from src import scheduler
 

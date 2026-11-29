@@ -119,9 +119,9 @@ class TestCoverage(unittest.TestCase):
         from datetime import datetime, timedelta
 
         d1 = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
-        self._write_history({d1: {"discovered": ["一个丑人"], "sent": ["一个丑人"]}})
+        self._write_history({d1: {"discovered": ["好友E"], "sent": ["好友E"]}})
         self.assertEqual(
-            streak_history.check_recent_coverage("main", ["两个美人"]), ["一个丑人"]
+            streak_history.check_recent_coverage("main", ["两个美人"]), ["好友E"]
         )
 
     def test_coverage_cooldown_lifecycle(self):
@@ -135,7 +135,7 @@ class TestCoverage(unittest.TestCase):
 
     def test_cooldown_is_per_account(self):
         streak_history.record_coverage_heal("main")
-        self.assertFalse(streak_history.coverage_heal_on_cooldown("qyf"))
+        self.assertFalse(streak_history.coverage_heal_on_cooldown("好友F"))
 
 
 class TestCheckStreakHistory(unittest.TestCase):
@@ -175,7 +175,11 @@ class TestCheckStreakHistory(unittest.TestCase):
         self._write_history(
             {
                 prev: {"discovered": ["甲"], "sent": ["甲"], "failed": []},
-                today: {"discovered": ["甲", "丹", "依旧"], "sent": [], "failed": []},
+                today: {
+                    "discovered": ["甲", "FRIEND_M", "FRIEND_L"],
+                    "sent": [],
+                    "failed": [],
+                },
             }
         )
         missing, detail = streak_history.check_streak_history("main")
@@ -218,7 +222,7 @@ class TestCheckStreakHistory(unittest.TestCase):
         self._write_history(
             {
                 prev: {"discovered": ["甲"], "sent": ["甲"], "failed": []},
-                today: {"discovered": ["甲", "丹"], "sent": [], "failed": []},
+                today: {"discovered": ["甲", "FRIEND_M"], "sent": [], "failed": []},
             }
         )
         fn = Mock(return_value=True)
@@ -233,6 +237,27 @@ class TestCheckStreakHistory(unittest.TestCase):
         )
         self.assertTrue(streak_history.trigger_if_gap_detected("main", fn))
         fn.assert_called_once()
+
+
+class TestHistoryFileFollowsRuntimeDir(unittest.TestCase):
+    """HISTORY_FILE 必须从 src/config.py 的 RUNTIME_DIR 派生(AGENTS.md 第 9 条)。
+
+    2026-11-20 审查发现: 这里曾自己拼 `Path(__file__).parent.parent / "runtime"`,
+    绕过 SPARK_RUNTIME_DIR —— run_dev.sh 声称的「不碰生产 runtime/」因此是假话,
+    开发时的火花历史写进生产目录, 还会污染 P5 覆盖对照的冷却判定。
+    """
+
+    def test_history_file_lives_under_config_runtime_dir(self):
+        from src.config import RUNTIME_DIR
+
+        self.assertEqual(
+            streak_history.HISTORY_FILE, RUNTIME_DIR / "streak_history.json"
+        )
+
+    def test_no_module_relative_runtime_path(self):
+        # 回潮守卫: 源码里不许再出现自己拼 runtime 的写法。
+        src = Path(streak_history.__file__).read_text(encoding="utf-8")
+        self.assertNotIn('"runtime" / "streak_history.json"', src)
 
 
 if __name__ == "__main__":

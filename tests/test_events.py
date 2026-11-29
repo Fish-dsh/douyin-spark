@@ -36,7 +36,7 @@ class TestEvents(unittest.TestCase):
             "sticker",
             "send",
             "failed",
-            friend="好友C",
+            friend="好友A",
             account="main",
             verified=False,
             error_class="panel_not_opened",

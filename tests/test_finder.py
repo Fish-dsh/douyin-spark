@@ -187,12 +187,28 @@ class TestPageRenderState(unittest.TestCase):
         self.assertEqual(page_render_state(self.page), "blank")
 
     def test_wait_chat_list_defaults_cover_soft_render(self):
-        """默认 30×5s=150s, 须覆盖板子软渲染最慢 ~75s(2026-09-30 事故)。"""
+        """默认预算须覆盖板子软渲染最慢 ~75s(2026-09-30 事故)。
+
+        2026-11-01: 默认值从写死的 30×5s 改为性能档位(list_budget_ms),
+        断言随之改为「各档位预算都 >= 90s 安全垫 / low 档仍是 150s」。
+        """
         import inspect
 
+        from src import perf
+
         sig = inspect.signature(wait_chat_list)
-        self.assertEqual(sig.parameters["tries"].default, 30)
-        self.assertEqual(sig.parameters["interval_ms"].default, 5000)
+        self.assertIsNone(sig.parameters["tries"].default)
+        self.assertIsNone(sig.parameters["interval_ms"].default)
+        old = perf.active_profile()
+        try:
+            for name, floor in (("low", 150_000), ("mid", 90_000), ("high", 60_000)):
+                perf.set_profile(name)
+                self.assertGreaterEqual(perf.ms("list_budget_ms"), floor, name)
+            perf.set_profile("low")
+            # 单轮粒度不改变总预算语义: 预算 / 粒度的乘积仍需 >= 原 150s
+            self.assertGreaterEqual(perf.ms("list_budget_ms"), 75_000)
+        finally:
+            perf.set_profile(old)
 
 
 class TestFindFastPath(unittest.TestCase):

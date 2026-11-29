@@ -6,6 +6,7 @@ from playwright.sync_api import Page
 
 from logutil import log
 
+from . import perf
 from .debug import dump_page
 
 # 性能(2026-11-01): 判断「已经在聊天页且列表有内容」, 用于跳过一次整页重载。
@@ -41,11 +42,13 @@ CHAT_UI_SELECTORS = [
 ]
 
 
-def find(page: Page, selectors, wait_ms: int = 1500):
+def find(page: Page, selectors, wait_ms: int | None = None):
     """依次 wait_for_selector 每个候选; 命中打印日志并返回 locator, 全败返回 None。
 
-    wait_ms 缩短后失败时等待更短, 避免在不存在的选择器上空等满 5s。
+    wait_ms 来自 perf 档位(板端 1500ms, 桌面档 800ms), 显式传参时以传参为准。
     """
+    if wait_ms is None:
+        wait_ms = perf.ms("selector_wait_ms")
     if isinstance(selectors, str):
         selectors = [selectors]
     # 性能(2026-11-01): 旧实现逐个 wait_for_selector, 全不命中时 6 个候选 × 1.5s
@@ -77,7 +80,7 @@ def wait_chat_ui(page: Page) -> bool:
         log("主聊天区域已就绪")
         return True
     try:
-        page.wait_for_url(lambda u: "/chat" in u, timeout=2500)
+        page.wait_for_url(lambda u: "/chat" in u, timeout=perf.ms("url_stable_ms"))
         log("URL 已稳定在 /chat")
         return True
     except Exception:
@@ -101,14 +104,17 @@ def page_render_state(page: Page) -> str:
     return "content" if n >= 50 else "blank"
 
 
-def wait_chat_list(page: Page, tries: int = 30, interval_ms: int = 5000) -> bool:
+def wait_chat_list(
+    page: Page, tries: int | None = None, interval_ms: int | None = None
+) -> bool:
     """轮询等待左侧会话列表「真正渲染出内容」。
 
     旧判定 querySelectorAll('[class*=conversation]').length>0 会命中空骨架容器,
     板子 Xvfb 软渲染下列表 ~75s 才填充, 44s 即误判就绪导致发现阶段空跑
     (2026-09-24 实测)。新判定要求至少一个 conversation 元素 innerText 非空。
-    默认 30×5s=150s 上限: 覆盖板子软渲染最慢 ~75s 的实测, 并留一倍余量
-    (2026-09-30 事故: 旧默认 36s 不够, 导致 0 火花)。
+    默认上限取 perf.list_budget_ms(三档统一 150s): 覆盖板子软渲染最慢 ~75s 的实测,
+    并留一倍余量(2026-09-30 事故: 旧默认 36s 不够, 导致 0 火花)。粒度取
+    perf.list_step_ms(板端 250ms)。
 
     列表中无会话(新账号)时也会超时返回 False, 不抛错。
     """
@@ -118,8 +124,12 @@ def wait_chat_list(page: Page, tries: int = 30, interval_ms: int = 5000) -> bool
     )
     # 性能(2026-11-01): 原实现固定 5s 一档, 每好友至少白等一个 5s 台阶(板端实测)。
     # 判定条件与**总预算**完全不变, 只把粒度改成 250ms、首拍立刻查。
-    budget_ms = tries * interval_ms
-    step_ms = 250
+    # 预算与轮询粒度都跟档位走: 板端 150s/250ms(实测最慢 75s), 桌面档 60s/100ms。
+    if tries is not None and interval_ms is not None:
+        budget_ms = tries * interval_ms
+    else:
+        budget_ms = perf.ms("list_budget_ms")
+    step_ms = perf.ms("list_step_ms")
     waited = 0
     i = 0
     while waited < budget_ms:
@@ -134,7 +144,7 @@ def wait_chat_list(page: Page, tries: int = 30, interval_ms: int = 5000) -> bool
         page.wait_for_timeout(step_ms)
         waited += step_ms
     log(
-        f"[ERROR] 等待会话列表内容超时({tries * interval_ms // 1000}s): "
+        f"[ERROR] 等待会话列表内容超时({budget_ms // 1000}s): "
         "会话列表始终未渲染出内容。可能原因: ①页面渲染挂死(body 空, 应重开会话) "
         "②选择器失效(页面有内容但结构变了) ③确无任何会话。"
         "请结合 page_render_state 判别, 勿直接触发恢复策略"

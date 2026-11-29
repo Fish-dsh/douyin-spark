@@ -6,6 +6,7 @@ from playwright.sync_api import Page
 
 from logutil import log
 
+from . import perf
 from .config import CHAT_URL
 from .debug import dump_page
 from .finder import page_render_state
@@ -64,14 +65,19 @@ def discover_pending_friends(
                 try:
                     if attempt == 0:
                         log("[heal] 修复成功, reload 重试发现")
-                        page.reload(wait_until="domcontentloaded", timeout=30000)
+                        page.reload(
+                            wait_until="domcontentloaded",
+                            timeout=perf.ms("page_dom_ms"),
+                        )
                     else:
                         log("[heal] reload 重试仍失败, 冷重开页面再试")
                         page.goto(
-                            CHAT_URL, wait_until="domcontentloaded", timeout=30000
+                            CHAT_URL,
+                            wait_until="domcontentloaded",
+                            timeout=perf.ms("page_dom_ms"),
                         )
-                    page.wait_for_timeout(2000)
-                    wait_for_streaks(page, 60000)
+                    page.wait_for_timeout(perf.ms("heal_settle_ms"))
+                    wait_for_streaks(page, perf.ms("streak_scan_ms"))
                     discovered = discover_friends_with_spark(page)
                     break
                 except Exception:

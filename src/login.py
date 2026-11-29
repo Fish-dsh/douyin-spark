@@ -23,11 +23,31 @@ from playwright.sync_api import Browser, BrowserContext, Page, sync_playwright
 
 from logutil import log
 
+from . import perf
 from .config import CHAT_URL, RUNTIME_DIR, load_env
 from .stealth import apply_stealth
 
 # playwright 在 aarch64（OrangePi 板子）可能无法自动下载 chromium, 需探测已装浏览器。
 _CHROMIUM_PATH = None
+
+
+def _chromium_search_roots() -> list[str]:
+    """playwright 可能把 chromium 装到哪几个目录(按平台)。"""
+    home = Path.home()
+    if sys.platform == "win32":
+        local = os.environ.get("LOCALAPPDATA") or str(home / "AppData" / "Local")
+        return [
+            str(Path(local) / "ms-playwright"),
+            str(home / "AppData" / "Local" / "ms-playwright"),
+        ]
+    return [str(home / ".cache" / "ms-playwright"), "/home/BOARD/.cache/ms-playwright"]
+
+
+def _chromium_patterns() -> tuple[str, ...]:
+    """各平台 chromium 可执行文件在 ms-playwright 下的相对通配。"""
+    if sys.platform == "win32":
+        return ("chromium*/chrome-win/chrome.exe", "chromium*/chrome-win64/chrome.exe")
+    return ("chromium*/chrome-linux*/chrome", "chromium*/chrome-linux/chrome")
 
 
 def _resolve_chromium() -> str | None:
@@ -42,9 +62,10 @@ def _resolve_chromium() -> str | None:
     ):
         _CHROMIUM_PATH = env
         return env
-    for user in (str(Path.home()), "/home/orangepi"):
-        for pat in ("chromium*/chrome-linux*/chrome", "chromium*/chrome-linux/chrome"):
-            for hit in glob.glob(f"{user}/.cache/ms-playwright/{pat}"):
+    patterns = _chromium_patterns()
+    for root in _chromium_search_roots():
+        for pat in patterns:
+            for hit in glob.glob(f"{root}/{pat}"):
                 if os.path.isfile(hit) and os.access(hit, os.X_OK):
                     _CHROMIUM_PATH = hit
                     return hit
@@ -122,19 +143,20 @@ def _body_text(page: Page, limit: int = 400) -> str:
 
 # 页面出现实质内容的文本量阈值(骨架阶段仅十几字符)
 _CONTENT_MIN_CHARS = 80
-_CONTENT_WAIT_ROUNDS = 24  # 24 * 500ms = 12s 上限
 
 
 def _wait_for_content(page: Page) -> None:
     """等待页面渲染出实质内容; 超时即返回(不阻塞, 交由后续判定兜底)。"""
-    for _ in range(_CONTENT_WAIT_ROUNDS):
+    # 上限与轮询间隔跟性能档位走(板端 12s/500ms, 桌面档 6s/250ms)。
+    _poll = max(1, perf.ms("login_poll_ms"))
+    for _ in range(max(1, perf.ms("login_content_ms") // _poll)):
         try:
             if len(_body_text(page, 4000)) >= _CONTENT_MIN_CHARS:
                 return
         except Exception:
             return
         try:
-            page.wait_for_timeout(500)
+            page.wait_for_timeout(_poll)
         except Exception:
             return
 
@@ -270,7 +292,7 @@ def _show_login_panel(page: Page, timeout: float = 60.0) -> None:
         if not clicked:
             for sel in ("a:has-text('登录')", "button:has-text('登录')"):
                 try:
-                    page.locator(sel).first.click(timeout=2000)
+                    page.locator(sel).first.click(timeout=perf.ms("click_small_ms"))
                     clicked = True
                     break
                 except Exception:
@@ -281,10 +303,12 @@ def _show_login_panel(page: Page, timeout: float = 60.0) -> None:
             if clicked
             else "[action] 未找到可点击的『登录』入口"
         )
-        # 每轮尝试后等 2s 检测弹层是否浮现, 未出现则重试
-        page.wait_for_timeout(2000)
+        # 每轮尝试后等一拍检测弹层是否浮现, 未出现则重试
+        page.wait_for_timeout(perf.ms("login_step_wait_ms"))
     try:
-        page.wait_for_selector("#login-panel", state="visible", timeout=8000)
+        page.wait_for_selector(
+            "#login-panel", state="visible", timeout=perf.ms("login_panel_ms")
+        )
         _log("[action] 登录弹层已出现")
     except Exception:
         _log("[action] 等待登录弹层超时, 继续轮询检测")
@@ -338,7 +362,9 @@ def restore_state(
 
 def _open_home(page: Page) -> None:
     try:
-        page.goto(BASE_URL, wait_until="domcontentloaded", timeout=30000)
+        page.goto(
+            BASE_URL, wait_until="domcontentloaded", timeout=perf.ms("page_dom_ms")
+        )
         _log("[page] 已打开 https://www.douyin.com/")
     except Exception as exc:
         _log(f"[page] 打开首页失败: {exc}")
@@ -352,7 +378,7 @@ def _open_chat(page: Page) -> None:
     wait_until=commit 不阻塞等首页海量视频资源, 兼容弱设备/X 转发(2026-09-24)。
     """
     try:
-        page.goto(CHAT_URL, wait_until="commit", timeout=120000)
+        page.goto(CHAT_URL, wait_until="commit", timeout=perf.ms("goto_commit_ms"))
         _log("[page] 已打开 https://www.douyin.com/chat")
     except Exception as exc:
         _log(f"[page] 打开聊天页失败: {exc}")
@@ -457,7 +483,7 @@ def password_login(page: Page, account: str, password: str) -> bool:
     # 板子(弱设备)弹层渲染慢, tab 文案可能晚于弹层出现; 轮询重试而非只试一次
     # (2026-10-05: 一次性点击在慢设备上必失败, 会误判为"没有密码登录入口")。
     tab_ok = False
-    deadline = time.monotonic() + 60
+    deadline = time.monotonic() + perf.sec("login_tab_deadline_ms")
     while time.monotonic() < deadline:
         for text in PASSWORD_TAB_TEXTS:
             if _click_text(page, text):
@@ -466,15 +492,17 @@ def password_login(page: Page, account: str, password: str) -> bool:
                 break
         if tab_ok:
             break
-        page.wait_for_timeout(2000)
+        page.wait_for_timeout(perf.ms("login_step_wait_ms"))
     if not tab_ok:
         _log("[pwd] 未找到『密码登录』入口, 尝试直接填写(部分版本默认即为账号密码)")
 
     # 等密码框真正渲染出来再填(弱设备渲染慢, 过早 fill 会落空)
-    for _ in range(15):
+    _pwd_poll = max(1, perf.ms("pwd_field_poll_ms"))
+    _pwd_budget = perf.ms("pwd_field_budget_ms")
+    for _ in range(max(1, _pwd_budget // _pwd_poll)):
         if _element_visible(page, "input[type='password']"):
             break
-        page.wait_for_timeout(1000)
+        page.wait_for_timeout(_pwd_poll)
 
     if not _fill_input(page, ACCOUNT_INPUT_SELECTORS, account):
         _log("[pwd] 未找到账号输入框, 登录失败")
@@ -488,7 +516,7 @@ def password_login(page: Page, account: str, password: str) -> bool:
         try:
             btn = page.locator(sel).first
             if btn.is_visible():
-                btn.click(timeout=3000)
+                btn.click(timeout=perf.ms("input_click_ms"))
                 _log(f"[pwd] 已点击登录按钮({sel})")
                 submitted = True
                 break
@@ -517,7 +545,7 @@ def password_login(page: Page, account: str, password: str) -> bool:
             page.keyboard.press("Enter")
             submitted = True
 
-    deadline = time.monotonic() + 45
+    deadline = time.monotonic() + perf.sec("login_state_deadline_ms")
     while time.monotonic() < deadline:
         if _captcha_visible(page):
             _log("[pwd] 检测到滑块/行为验证, 自动登录失败")
@@ -526,7 +554,7 @@ def password_login(page: Page, account: str, password: str) -> bool:
             _dismiss_save_login_prompt(page)
             _log("[pwd] 密码登录成功")
             return True
-        page.wait_for_timeout(1500)
+        page.wait_for_timeout(perf.ms("login_state_poll_ms"))
 
     _log("[pwd] 登录超时, 自动登录失败")
     return False
@@ -642,7 +670,7 @@ def manual_login(
     超时返回 False。
     """
     _open_chat(page)
-    page.wait_for_timeout(2000)
+    page.wait_for_timeout(perf.ms("login_step_wait_ms"))
     if is_logged_in(page):
         _log("[manual] 已有有效登录态, 无需登录")
         save_state(page.context, storage_path)
@@ -658,7 +686,7 @@ def manual_login(
             save_state(page.context, storage_path)
             _log("[manual] 登录成功, 登录态已保存")
             return True
-        page.wait_for_timeout(3000)
+        page.wait_for_timeout(perf.ms("manual_poll_ms"))
     _log("[manual] 等待登录超时")
     return False
 
@@ -721,7 +749,7 @@ def main() -> None:
             page = context.new_page()
             try:
                 _open_chat(page)
-                page.wait_for_timeout(2000)
+                page.wait_for_timeout(perf.ms("login_step_wait_ms"))
                 if is_logged_in(page):
                     _log("[pwd] 已有有效登录态, 无需登录")
                 elif password_login(page, account, password):

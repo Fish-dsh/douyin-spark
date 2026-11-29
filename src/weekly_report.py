@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """每周续火花账单(周报): 把过去 7 晚的结果压成一条手机上扫一眼就懂的消息。
 
-为什么不做"实时告警": 使用者住校, 只有周日下午有半天手机, 深夜推送等于没推 ——
+为什么不做"实时告警": 使用者每周只有半天可看手机, 只有周日下午有半天手机, 深夜推送等于没推 ——
 等看到时已经堆了六条, 反而不会再读。而抖音的火花熄灭后仍有一段补救窗口(补签 /
 SVIP 恢复, 约 7 天), 所以真正要回答的问题不是"今晚成没成功", 而是
 "这一周有没有人断了、现在还来不来得及救"。
@@ -49,12 +49,12 @@ GRACE_DAYS = 7
 SUCCESS_LOOKBACK_DAYS = 30
 JUDGE_AFTER_HOUR = 2  # 凌晨 2 点前不判"今天这轮漏跑"(硬截止 01:35)
 
-# 保守口径(2026-11-01 会话50, 外部评审建议后定): 7 天只是二手来源(补签 7 天 /
+# 保守口径(2026-11-01, 外部评审建议后定): 7 天只是二手来源(补签 7 天 /
 # SVIP 每月 1 次), 起算点与截止时刻都没有一手证据, 所以工程上按 6 天设计、
 # 预留 1 天余量 —— 但报告必须把这句假设标出来, 不能把假设当规则。
 ASSUMED_GRACE_DAYS = 6
 OFFICIAL_RULE_LABEL = "RESCUE_WINDOW_ASSUMED_6D / OFFICIAL_RULE_UNVERIFIED"
-# 使用者的可动手时间: 每周日下午(住校连读, 只有这半天有手机)。
+# 使用者的可动手时间: 每周日下午(每周这半天有手机)。
 # 所以"还剩几天"不是有效指标, 有效的是"距下次能动手还剩几小时"。
 HUMAN_WEEKDAY = 6  # Sunday
 HUMAN_HOUR = 14
@@ -470,8 +470,10 @@ def build_report(
     return "\n".join(lines)
 
 
-def run(days_back: int = 7) -> int:
-    now = datetime.now()  # noqa: DTZ005 — 全项目时间口径=机器本地时(见 config.py 头注释)
+def run(days_back: int = 7, *, now: datetime | None = None) -> int:
+    # now 可注入: 窗口会按"已结束的夜晚"收缩(JUDGE_AFTER_HOUR 前后翻转),
+    # 测试若依赖真实时钟, 跨过午夜就必然红 -- 那是用例缺陷, 不是周报缺陷。
+    now = now or datetime.now()  # noqa: DTZ005 — 全项目时间口径=机器本地时(见 config.py 头注释)
     today = now.date()
     # 昨晚那一轮的日志日期是"今天"(00:00 起跑), 截到昨天就会把最近一晚整个漏掉;
     # 而凌晨 2 点前今天这轮可能还在跑, 交给 build_report 的"今天不判漏跑"兜住。
@@ -491,13 +493,31 @@ def run(days_back: int = 7) -> int:
     health = collect_health(now)
     report = build_report(today, eff_start, end, days, note, health=health, now=now)
 
-    print(report)
+    _emit(report)
     try:
         REPORT_FILE.parent.mkdir(parents=True, exist_ok=True)
         REPORT_FILE.write_text(report + "\n", encoding="utf-8")
     except OSError as exc:
         print(f"[weekly] 周报落盘失败(忽略): {exc}", file=sys.stderr)
     return 0
+
+
+def _emit(text: str) -> None:
+    """把周报写到 stdout, 遇到终端编码装不下的字符降级为 ? 而不是崩掉。
+
+    Linux 生产是 UTF-8, 从来不会走到 except。开发机 Windows 控制台默认 GBK,
+    ✅/⚠️ 这类符号会抛 UnicodeEncodeError 直接打断整条周报命令(实测开发机上
+    直接 `python -m src.weekly_report` 会在打印环节崩, 与被测逻辑无关)。
+    周报是只读的巡检产物, 少几个符号也比整条命令失败好。
+    """
+    enc = (sys.stdout.encoding or "utf-8").lower()
+    try:
+        # 先编码探一次, 别让 print 半路抛: TextIOWrapper 出错前可能已写出前半段,
+        # 那样终端上会出现半截周报。
+        text.encode(enc)
+    except (UnicodeEncodeError, LookupError):
+        text = text.encode(enc, errors="replace").decode(enc, "replace")
+    print(text)
 
 
 def main() -> int:

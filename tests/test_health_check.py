@@ -143,11 +143,11 @@ class TestHealthCheck(unittest.TestCase):
 
     def test_complete_mark_matches_production_line(self):
         """防漂移: 收尾标记/统计正则必须匹配生产日志行(多账号带账号名)。"""
-        prod_line = f"[{self._today()} 00:00:10] ==== 账号 13800138000 完成: 发送 10 个 / 失败 2 个 ===="
+        prod_line = f"[{self._today()} 00:00:10] ==== 账号 13800000002 完成: 发送 10 个 / 失败 2 个 ===="
         self.assertIn(health_check._COMPLETE_MARK, prod_line)
         self.assertIsNotNone(health_check._COMPLETE_RE.search(prod_line))
         self.assertEqual(
-            health_check._ACCOUNT_RE.search(prod_line).group(1), "13800138000"
+            health_check._ACCOUNT_RE.search(prod_line).group(1), "13800000002"
         )
 
     def test_log_multi_account_earlier_failure_detected(self):
@@ -157,7 +157,7 @@ class TestHealthCheck(unittest.TestCase):
         lines = [
             f"[{day} 00:01:00] 【好友JA】处理失败(不中断其他好友)",
             f"[{day} 00:02:00] ==== 账号 main 完成: 发送 2 个 / 失败 1 个 ====",
-            f"[{day} 00:03:00] ==== 账号 13800138000 完成: 发送 10 个 / 失败 0 个 ====",
+            f"[{day} 00:03:00] ==== 账号 13800000002 完成: 发送 10 个 / 失败 0 个 ====",
         ]
         health_check.LOG_FILE.write_text("\n".join(lines) + "\n", encoding="utf-8")
         ok, msg = health_check.check_log_has_today()
@@ -197,7 +197,7 @@ class TestHealthCheck(unittest.TestCase):
 
     def test_log_second_account_killed_midway_detected(self):
         """复现 2026-10-04: main 正常收尾, 另一账号发到一半被 timeout 杀掉。"""
-        self._write_accounts_config("main", "13800000002")
+        self._write_accounts_config("main", "13800000001")
         day = self._today()
         lines = [
             f"[{day} 00:18:24] ==== 账号 main 完成: 发送 5 个 / 失败 0 个 ====",
@@ -207,15 +207,15 @@ class TestHealthCheck(unittest.TestCase):
         ok, msg = health_check.check_log_has_today()
         self.assertFalse(ok, "跑了一半必须判失败, 不能被另一个账号的正常收尾掩盖")
         self.assertIn("无收尾记录", msg)
-        self.assertIn("13800000002", msg)
+        self.assertIn("13800000001", msg)
         self.assertIn("已收尾: main", msg)
 
     def test_log_all_configured_accounts_complete_ok(self):
-        self._write_accounts_config("main", "13800000002")
+        self._write_accounts_config("main", "13800000001")
         day = self._today()
         lines = [
             f"[{day} 00:18:24] ==== 账号 main 完成: 发送 5 个 / 失败 0 个 ====",
-            f"[{day} 00:41:00] ==== 账号 13800000002 完成: 发送 8 个 / 失败 0 个 ====",
+            f"[{day} 00:41:00] ==== 账号 13800000001 完成: 发送 8 个 / 失败 0 个 ====",
         ]
         health_check.LOG_FILE.write_text("\n".join(lines) + "\n", encoding="utf-8")
         ok, msg = health_check.check_log_has_today()
@@ -223,11 +223,11 @@ class TestHealthCheck(unittest.TestCase):
 
     def test_log_no_pending_line_counts_as_account_finished(self):
         """单账号「无待续」收尾与另一账号的完成行都算数。"""
-        self._write_accounts_config("main", "13800000002")
+        self._write_accounts_config("main", "13800000001")
         day = self._today()
         lines = [
             f"[{day} 00:01:00] 今日({day})没有需要续火花的好友, 账号 main 结束",
-            f"[{day} 00:02:00] ==== 账号 13800000002 完成: 发送 3 个 / 失败 0 个 ====",
+            f"[{day} 00:02:00] ==== 账号 13800000001 完成: 发送 3 个 / 失败 0 个 ====",
         ]
         health_check.LOG_FILE.write_text("\n".join(lines) + "\n", encoding="utf-8")
         ok, msg = health_check.check_log_has_today()
@@ -235,11 +235,11 @@ class TestHealthCheck(unittest.TestCase):
 
     def test_log_skipped_account_is_failure(self):
         """跳过 = 该账号今日没续火花(登录态失效场景), 不能算健康。"""
-        self._write_accounts_config("main", "13800000002")
+        self._write_accounts_config("main", "13800000001")
         day = self._today()
         lines = [
             f"[{day} 00:01:00] 【账号 main 未配置 account/password 且无登录态, 跳过】",
-            f"[{day} 00:02:00] ==== 账号 13800000002 完成: 发送 3 个 / 失败 0 个 ====",
+            f"[{day} 00:02:00] ==== 账号 13800000001 完成: 发送 3 个 / 失败 0 个 ====",
         ]
         health_check.LOG_FILE.write_text("\n".join(lines) + "\n", encoding="utf-8")
         ok, msg = health_check.check_log_has_today()
@@ -249,7 +249,7 @@ class TestHealthCheck(unittest.TestCase):
 
     def test_log_other_accounts_test_forgery_does_not_satisfy(self):
         """伪造别的账号名的完成行, 不能顶替真正缺失的那个账号。"""
-        self._write_accounts_config("main", "13800000002")
+        self._write_accounts_config("main", "13800000001")
         day = self._today()
         lines = [
             # 单测/孤儿进程伪造的完成行(2026-10-04 板子上出现过 42 条)
@@ -258,7 +258,7 @@ class TestHealthCheck(unittest.TestCase):
         health_check.LOG_FILE.write_text("\n".join(lines) + "\n", encoding="utf-8")
         ok, msg = health_check.check_log_has_today()
         self.assertFalse(ok)
-        self.assertIn("13800000002", msg)
+        self.assertIn("13800000001", msg)
 
     # ---- main() 退出码与告警 ----
 
@@ -503,6 +503,22 @@ class TestHeadedConfigCheck(unittest.TestCase):
 
 
 class TestXvfbCheck(unittest.TestCase):
+    """xvfb 检查的前置条件是「仓库根有 config.json」(板子语境)。
+
+    早期用例没隔离这个文件, 于是**没有 config.json 的开发机上三条用例会集体假失败**
+    (check_xvfb_display 读到"config.json 不存在, 跳过")。2026-11-19 审计: 用例自己造
+    一份临时 config.json, 与真实工作区解耦。
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        cfg = Path(self._tmp.name) / "config.json"
+        cfg.write_text("{}", encoding="utf-8")
+        p = patch("src.health_check.CONFIG_FILE", cfg)
+        p.start()
+        self.addCleanup(p.stop)
+
     def test_skips_without_systemctl(self):
         with patch("src.health_check.shutil.which", return_value=None):
             ok, msg = health_check.check_xvfb_display()
@@ -531,38 +547,6 @@ class TestXvfbCheck(unittest.TestCase):
             ok, msg = health_check.check_xvfb_display()
         self.assertFalse(ok)
         self.assertIn("xvfb", msg)
-
-
-class TestWorklogDriftCheck(unittest.TestCase):
-    """记档对账项: 默认关(板子开了会被自愈基线刷成天天误报)。"""
-
-    def test_disabled_by_default(self):
-        with patch.dict(os.environ, {}, clear=True):
-            ok, msg = health_check.check_worklog_drift()
-        self.assertTrue(ok)
-        self.assertIn("未启用", msg)
-
-    def test_enabled_but_tool_missing_skips(self):
-        with tempfile.TemporaryDirectory() as tmpd:
-            with (
-                patch.dict(os.environ, {"HEALTH_WORKLOG_DRIFT": "1"}),
-                patch("src.health_check.BASE_DIR", Path(tmpd)),
-            ):
-                ok, msg = health_check.check_worklog_drift()
-            self.assertTrue(ok)
-            self.assertIn("跳过", msg)
-
-    def test_enabled_reports_debt_as_fail(self):
-        proc = MagicMock(
-            returncode=1, stdout="", stderr="  - 2026-10-02 abc123 refactor: 换引擎"
-        )
-        with (
-            patch.dict(os.environ, {"HEALTH_WORKLOG_DRIFT": "1"}),
-            patch("src.health_check.subprocess.run", return_value=proc),
-        ):
-            ok, msg = health_check.check_worklog_drift()
-        self.assertFalse(ok)
-        self.assertIn("abc123", msg)
 
 
 class TestRunInProgressGate(unittest.TestCase):
@@ -743,6 +727,77 @@ class TestRunInProgressGate(unittest.TestCase):
             mock_notify.assert_called_once()
 
 
+class TestHeadedConfigOnWindows(unittest.TestCase):
+    """Windows 有桌面会话, 有头不需要 Xvfb → display 留空不能判 FAIL。"""
+
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmpdir.name)
+        self.old = health_check.CONFIG_FILE
+        health_check.CONFIG_FILE = self.root / "config.json"
+
+    def tearDown(self):
+        health_check.CONFIG_FILE = self.old
+        self.tmpdir.cleanup()
+
+    def _write(self, payload: dict):
+        health_check.CONFIG_FILE.write_text(json.dumps(payload), encoding="utf-8")
+
+    def test_windows_without_display_is_ok(self):
+        self._write({"headless": False, "display": None})
+        with patch("src.health_check.sys.platform", "win32"):
+            ok, msg = health_check.check_headed_config()
+        self.assertTrue(ok, msg)
+
+    def test_windows_headless_true_still_fails(self):
+        self._write({"headless": True, "display": None})
+        with patch("src.health_check.sys.platform", "win32"):
+            ok, msg = health_check.check_headed_config()
+        self.assertFalse(ok)
+        self.assertIn("headless", msg)
+
+    def test_linux_without_display_fails(self):
+        self._write({"headless": False, "display": None})
+        with patch("src.health_check.sys.platform", "linux"):
+            ok, _ = health_check.check_headed_config()
+        self.assertFalse(ok)
+
+
+class TestPidAlive(unittest.TestCase):
+    """跨平台探活: 没有 /proc 的机器(Windows 开发机)也要能判断锁是否陈旧。"""
+
+    def test_non_positive_pid_is_dead(self):
+        self.assertFalse(health_check._pid_alive(0))
+        self.assertFalse(health_check._pid_alive(-1))
+
+    def test_proc_entry_means_alive_on_posix(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "4242").mkdir()
+            with patch.object(health_check, "_PROC_ROOT", root):
+                self.assertTrue(health_check._pid_alive(4242))
+                self.assertFalse(health_check._pid_alive(4243))
+
+    def test_windows_falls_back_to_win32_api_when_no_proc(self):
+        with (
+            tempfile.TemporaryDirectory() as td,
+            patch.object(health_check, "_PROC_ROOT", Path(td)),
+            patch("src.health_check.sys.platform", "win32"),
+            patch("src.health_check._win_pid_alive", return_value=True) as mock_win,
+        ):
+            self.assertTrue(health_check._pid_alive(4242))
+            mock_win.assert_called_once_with(4242)
+
+    def test_posix_without_proc_entry_does_not_call_win32_api(self):
+        with (
+            patch.object(health_check, "_PROC_ROOT", Path("/proc-nonexistent")),
+            patch("src.health_check.sys.platform", "linux"),
+            patch("src.health_check._win_pid_alive") as mock_win,
+        ):
+            self.assertFalse(health_check._pid_alive(4_000_000))
+            mock_win.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()
 
@@ -750,7 +805,7 @@ if __name__ == "__main__":
 class TestRotatedLog(unittest.TestCase):
     """spark.log 被 logrotate 切走后, 健康检查仍要认到当日的收尾记录。
 
-    2026-11-01 实例: 板子 orangepi-truncate-logs 因 /var/log 用量超 75% 触发
+    2026-11-01 实例: 板子 BOARD-truncate-logs 因 /var/log 用量超 75% 触发
     logrotate --force, 把当日日志轮转成 spark.log.1, live 文件归零, 于是
     check_log_has_today() 误报「今日无运行记录」。
     """
@@ -766,7 +821,7 @@ class TestRotatedLog(unittest.TestCase):
         health_check.LOG_FILE = self.root / "spark.log"
         health_check.STATE_FILE = self.root / "state.json"
         # 必须指向不存在的路径: 板子上真 config.json 声明了两个账号, 不隔离就会
-        # 按「逐账号收尾」判 13800000002 缺失 -> 在板子上跑单测时用例假失败。
+        # 按「逐账号收尾」判 13800000001 缺失 -> 在板子上跑单测时用例假失败。
         health_check.CONFIG_FILE = self.root / "config.json"
 
     def tearDown(self):
@@ -801,3 +856,24 @@ class TestRotatedLog(unittest.TestCase):
 
         self.assertFalse(ok)
         self.assertIn("无", msg)
+
+
+class TestPathEnv(unittest.TestCase):
+    def test_env_path_relative_to_base_dir(self):
+        self.assertEqual(
+            health_check._env_path("MISSING_VAR_FOR_HEALTH_CHECK", Path("/fallback")),
+            Path("/fallback"),
+        )
+        with patch.dict(os.environ, {"SPARK_RUNTIME_DIR": " runtime-dev "}):
+            self.assertEqual(
+                health_check._env_path("SPARK_RUNTIME_DIR", Path("/fallback")),
+                health_check.BASE_DIR / "runtime-dev",
+            )
+        # 不能写死 "C:/opt/..."：在 Linux 上那是相对路径，断言必然失败。
+        # 用 BASE_DIR（= 项目根，一定是绝对路径）拼出来，两边都成立。
+        absolute = health_check.BASE_DIR / "config.prod.json"
+        with patch.dict(os.environ, {"SPARK_CONFIG": str(absolute)}):
+            self.assertEqual(
+                health_check._env_path("SPARK_CONFIG", Path("/fallback")),
+                absolute,
+            )

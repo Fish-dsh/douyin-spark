@@ -1,143 +1,79 @@
-# AGENTS.md · douyin-spark
+# AGENTS.md · 给 AI / 自动化代理的仓库说明
 
-抖音自动续火花：每天 00:00（cron 调 `run_cron.sh`）用 playwright + chromium 给「有火花且需续」好友发"续火花"。**表情面板关闭=发送成功**（`src/sender.py` 的 `send_sticker` 判定，勿改）。**置顶好友不受状态检测影响、一律强制续**（防误判断火花）。
+这个文件写给**在你仓库里干活的代理**（也适合新接手的人）。人看的文档在 `README.md` 与 `docs/`。
 
-生产跑在 OrangePi Zero 3（1.5G 内存，占用须 ≤1G）；本机 WSL 是调试环境。**本仓库是 git repo**（2026-08-15 起），破坏性操作仍先备份。
+## 项目是什么
 
-## 关键文档
+抖音「聊天火花」自动续期工具：cron 每天 00:00 拉起，扫聊天列表，把「有火花但今天没互动」的人用**内置"续火花"表情**续掉，成功判据是**表情面板关闭**，失败降级发文字"续火花"。
 
-| 文件 | 用途 |
-|---|---|
-| `docs/operations.md` | config.json、登录管理、FAQ |
-| `docs/deployment.md` | 板子部署、cron、内存优化、板子操作约定 |
-| `docs/self-heal.md` | 自愈机制（运行时自愈 + 本地恢复策略表 + 告警 + 保底重跑） |
-| `WORKLOG.md` | 会话时间线、事故复盘（跨会话先读） |
-| `.pi/maintainer.md` | pi 修复 agent 硬性约束（含 `XX` 后缀铁律） |
+## 硬约束（改代码前先记住）
 
-## 命令（一律用 `.venv/bin/python`）
+1. **`headless` 必须为 `false`**，跑在 Xvfb `:99` 上。改成无头 = 抖音拦 + 弱机渲染挂死，`src/health_check.py::check_headed_config` 会断言，测试也会失败。配置里**漏写这个键也按 `false`（有头）跑**（`src/session.py` 的 `DEFAULT_HEADLESS`），因为「漏键 = 静默无头」只会在第二天巡检时才发现。
+2. **不要新增 LLM / 外部 API 依赖到发送主链路**。自愈曾经由 LLM 改源码实现，实盘从未成功过一次，已经降级成「错误分类 → 本地策略表 → 告警」。
+3. **不碰验证码**。`src/stealth.py` 只伪装自动化特征（`navigator.webdriver` 之类），撞到滑块就退避等下一晚。
+4. **不做协议逆向**。火花天数走 WebSocket 二进制 protobuf，`src/net_sniff.py` 只是诊断金丝雀，不要把它变成主策略。
+5. **时间预算是三联的**：`run_cron.sh` 的 `timeout 90m` ↔ 硬截止 `_HARD_STOP_MIN=95`（01:35）↔ 巡检 cron 01:45。改一个必须回头看另外两个，否则会出现"任务跑到巡检之后，整晚没人判定"。这三份副本都是**文本常量、没有 Python 代码引用**，由 `tests/test_budget_consistency.py` 断言 `run_cron.sh` 与两份文档的原文守着——改了数字却没改测试，测试会立刻失败。
+6. **退出码是外部契约**：0 完成/无待续/窗口外、1 一般异常、2 未登录、3 需冷启动重跑、4 未拿到 PID 锁（**不得当成功**）、124 超时被杀、130 人工中断。`run_cron.sh` 按它分流，别在 `spark.py` 里随手改。
+7. **判进程存活只能用 `src/runtime_lock.pid_alive()`**。`os.kill(pid, 0)` 在 POSIX 上只是探活，在 **Windows 上会 `TerminateProcess` 掉目标进程**（sig 参数被忽略）——2026-11-19 就是这么把 pytest 自己杀掉的，同一行代码在生产上的含义是「第二个实例杀掉第一个实例」而不是「拒绝启动」。PID 互斥、陈旧锁接管、`SPARK_SKIP_PID_LOCK` 豁免全在 `src/runtime_lock.py` 里，不要往别处复制。
+8. **平台相关的系统调用要写进模块并留单测**。仓库在 Windows 上开发、在 Linux 上运行，遇到「只有某个平台才有 / 语义相反」的 API（`/proc`、`OpenProcess`、`os.kill`），做法是抽象到一个模块里、用 `sys.platform` 分流，并在 `tests/` 里直接打那个模块——不要在业务函数里加 `if win32` 分支。
+9. **运行时路径只能从 `src/config.py` 取**（`RUNTIME_DIR` / `CONFIG_FILE`），不要自己拼 `BASE_DIR / "runtime"` 或 `BASE_DIR / "config.json"`。硬编码会绕过 `SPARK_RUNTIME_DIR` / `SPARK_CONFIG`，于是 `run_dev.sh` 声称的「不碰生产 runtime/」变成假话，调试截图轮转还会删掉生产失败现场（2026-11-20 修的三处：`src/debug.py` / `src/vision.py` / `src/self_heal.py`）。
 
-```bash
-# 测试/校验
-.venv/bin/python -m unittest discover -s tests -v   # 全量单测（数量以末行 `Ran N tests` 为准，别信文档里写死的数字）
-ruff check .                                        # lint（配置见 ruff.toml，豁免项有注释）
-.venv/bin/python -m py_compile <file>               # 编译校验
-.venv/bin/python tools/wlog.py check                # 记档对账（按天）：有状态类改动未记 WORKLOG 则退出 1
-.venv/bin/python tools/wlog.py check --strict --after 008676d  # 逐 commit 对账，只认守卫装好之后
-.venv/bin/python tools/wlog.py new --date YYYY-MM-DD --subject "会话 Nb（补记：…）" --text-file /tmp/n.txt  # 整天漏档补记
-.venv/bin/python src/health_check.py --quiet       # 健康检查：当日日志+state 校验，失败退出 1
+## 仓库地图
 
-# 运行
-.venv/bin/python spark.py --dry-run   # 演练：定位链路、不真正发送
-.venv/bin/python spark.py --force     # 强制：忽略发送窗口+今日幂等
-.venv/bin/python spark.py --no-jitter # 跳过 ±5min 抖动
-.venv/bin/python spark.py --verify-send  # 发送链路门禁：窗口内对全部待续好友逐一真实发送并确认（人工/多账号前验证用）
-.venv/bin/python login.py --password  # 用 .env 账号密码登录(自动重登入口, 可带 --storage)
+```
+douyin-spark/
+├── spark.py / login.py / logutil.py   # 入口与日志
+├── run_cron.sh / run_cron.ps1         # 定时入口（Linux cron / Windows 计划任务）
+├── run_dev.sh                         # 开发入口（runtime-dev/）
+├── config.example.json / config.dev.json / .env.example
+├── src/                               # 全部业务逻辑（见 docs/architecture.md 的模块表）
+├── tools/                             # 运维脚本，不参与发送主链路（verify.py / import_browser_cookies.py / …）
+├── tests/                             # pytest 全量测试
+├── docs/                              # architecture / configuration / deployment / operations / self-heal / development / ui-map
+└── runtime/                           # 运行时生成物（gitignored）
 ```
 
-> 运行 `spark.py` 会真实启动浏览器访问抖音。所有运行时生成物在 `runtime/`。**时间口径=机器本地时**：窗口/state 日期/健康检查均按本地时判定（板子时区 Asia/Shanghai，cron 00:00 本地命中窗口 23:30-00:30；曾误用 UTC 已改回，勿再引入）。
+模块职责、调用链、每个设计为什么这么定：`docs/architecture.md`。需要改某块逻辑前先读对应文件**开头的注释**，那里写了踩坑原因。
 
-## spark.py 退出码（勿改语义）
-
-| 码 | 含义 |
-|---|---|
-| 0 | 成功 / 无待续好友 / 窗口外 |
-| 1 | 一般异常 |
-| 2 | 未登录（提示走 `login.py --password`） |
-| 3 | 自愈成功但本进程重试仍失败 → `run_cron.sh` 冷却 180s 冷启动重跑 ≤3 次 |
-| 4 | 未获得 PID 互斥锁（另一实例持锁）→ 本次跳过；**不得当成功**（2026-10-01 新增：原先裸 return 得 rc=0，锁被挂死实例长期持有时 cron 天天"成功"、静默断火）。`run_cron.sh` 对 4 不重试；子进程被 `timeout` 杀掉是 124（2026-10-04 前是 45m——两账号串行实测需 ~60 分钟，45 分钟在**无故障的正常夜里**都不够，已放宽并据此把健康检查 cron 推迟到 01:45）。**整晚有硬截止 `_HARD_STOP_MIN=95`（01:35）**：距它不足 20 分钟就不再起新一轮，每轮 timeout 按剩余时间收窄——00:00 起的第一轮仍是完整 90m，被收窄的只是"已经烧过一轮"的晚上。没有这条的话，rc=3 的重跑会跑到 01:53，而 health_check 有一条"主任务还在跑就不判定、直接退 0"的豁免 → **那一晚谁都没判过**（2026-10-04 评审 P1） |
-
-## 核心模块
-
-- `spark.py`：精简入口，仅转调 `src/scheduler.run()`（`src/scheduler.py` 才是主流程）。两阶段（发现→发送）、窗口校验（`send_window` 23:30–00:30 跨天，只约束开始时刻）、±5min jitter、逐好友发送（默认复用同一浏览器实例省冷启动：`browser_reuse` 默认 true，每处理完一个好友按 `browser_recycle_mem_mb`(默认 300MB) 查 `MemAvailable`，低于阈值才回收实例、下个好友冷启动重建；故障时丢弃重建；设 `browser_reuse:false` 回到每好友独立实例）；**失败好友全部结束后换新会话补扫一轮**；`--verify-send` 对全部待续好友逐一真实发送，全过才门禁通过。`_HEALABLE_ERRORS` = 瞬时故障，先免费重启浏览器重试；**发送阶段渲染挂死（`wait_chat_list` 超时且 `page_render_state`=blank）抛 `RenderHangDetected` → 重开会话重试一次**（与发现阶段 `_discover_with_hang_retry` 同口径；2026-10-01 事故：好友在 150s 空页上硬撑，必然「未找到表情按钮」→静默失败）；**发送静默失败也走本地恢复判定**（`_heal_after_send_failure`）——`confirm_send` 返回 fail 而非抛异常，落在 except 白名单之外的盲区；判定为「救不回」的好友进 `skipped_names` 不补扫、继续下一个，判定可重试的才补扫。
-- `src/spark_status.py`：`discover_friends_with_spark` 三策略降级（CSS class / 文字特征 / 图标扫描）。全部未命中抛 `SparkDiscoveryError` → 触发自愈。**抖音改版需改这里的选择器**。（2026-10-01 从根迁入 `src/`）
-- `src/` 分包：`discovery.py`=发现编排（调 spark_status，置顶 `isPinned` 强制续、`active` 跳过、`need` 待发）；`sender.py`=点击/发送/确认（`click_friend` 三策略 + reload 重试）；`session.py`=会话生命周期+登录保障+内存控制（未登录 `sys.exit(2)`）；`config.py`=配置/state/窗口判定/.env；`finder.py`=选择器工具；`debug.py`=截图 dump（`runtime/heal_screenshots/`）；`login.py`=登录逻辑（根 `login.py` 仅 CLI 壳）；`self_heal.py`=本地恢复策略门面（分类 + 告警，2026-10-05 从 AI 引擎降级，从根迁入 2026-10-01）；`recovery.py`=纯函数分类/策略表（2026-10-05 新增）；`spark_status.py`=火花状态发现（从根迁入，2026-10-01）；`health_check.py`=健康检查（从根迁入，2026-10-01）。
-- `login.py`：**根文件为 CLI 薄壳**（`python login.py --password/--manual`，re-export 兼容 `import login`）；**登录逻辑实现在 `src/login.py`**（登录态存取 `runtime/storage.json`、`auto_login` 密码重登、失败退避写 `runtime/login_state.json`）。2026-09-30 下沉以消除「根 `login` ↔ `src.session`」双向交叉依赖，依赖方向改为「入口(根) → 包(src) → 根叶模块(logutil/self_heal/spark_status)」。
-- `src/self_heal.py` + `src/recovery.py`（**2026-10-05 降级**）：自愈**不再是 AI 改源码**，改为「错误分类 → 本地恢复策略表 → 告警」。理由：真实故障形态（选择器失效 / 渲染挂死 / 限流 / OOM / 登录过期）**没有一个是源码 bug**，旧 AI 链被板子审计证实**从未成功过一次**（0 条"修复完成"提交、`.heal_cache` 全 `failed`），却每次最多烧 20 分钟预算（2026-10-04 事故：烧穿 timeout → 5 人漏发）。`recovery.classify(error_type, error_msg)` → 类别 ∈ `{render_hang, login, resource, transient, selector, unknown}`；`recovery.policy()` → 动作 ∈ `{重开会话, 告警, 重开会话, 重试, reload, 告警}`；判定顺序即优先级，越"具体/危险"越先判。全部是**纯函数、零依赖**（无 playwright / 网络 / 文件系统）。门面 `self_heal(type, msg, extra, screenshot_path) -> bool`（**对外签名未变**，True=建议调用方重试）只做分类 + 告警，**零 API 调用、毫秒返回**；具体动作由调用方执行（只有它手里有页面与会话句柄）。`login`/`unknown` 两类本地无手段，经 `_alert` 复用 `health_check.notify_cmd` **确定性告警**，同签名每自然日至多一次（账本 `runtime/.heal_alerted`，防告警疲劳）。**开关**：env `SPARK_SELF_HEAL=1/0` > `config.json` 的 `self_heal` > 默认**开**。**skip-and-continue**：`_send_phase` 按 `should_retry` 给失败好友分流——判定"救不回"（unknown/login）的进 `skipped_names`、**不补扫**、继续下一个，并入当日 `failed` 记录。**`selector` 类（抖音改版）本地修不好**，靠 reload 重试扛瞬时抖动 + 告警等**人工**更新 `src/spark_status.py` 选择器（AI 猜新版结构风险高于收益，是刻意取舍）。旧 pi/opencode/GLM/AGNES 引擎、预算账本、备份回滚、验证门禁代码已删；历史设计见 `docs/decisions/2026-08-09-self-heal-pi-design.md` 与 `docs/self-heal.md`。
-- `src/health_check.py`（2026-10-01 从根迁入 `src/`）：健康检查（state 日期=今天 + spark.log 当日**逐账号**收尾）；失败执行 `config.json` 的 `notify_cmd`（摘要走环境变量 `HEALTH_FAIL_MSG`）、退出码 1。**刻意不写 spark.log**（防自证循环）。**逐账号口径（2026-10-04 事故）**：老口径只统计"出现过 `完成:` 行"的账号，账号 A 正常收尾就足以让整轮判健康 → 账号 B 被 timeout 杀在半路（5 人漏发）仍无告警；现按 `config.accounts` 逐个点名，缺收尾行／被跳过（登录态失效）都判失败。**运行中不判定**：`runtime/.spark.pid` 指向活的 `spark.py` 进程时直接退出 0 且**不改** `.health_failed`（判定过早=假告警=告警疲劳；陈旧锁/PID 复用不算运行中）。**cmdline 判据必须写 `spark.py` 而不是裸 `spark`**：项目路径本身就是 `/opt/douyin-spark`，一个残留的自愈子代理或任何带该路径的进程都会命中裸词 → "还在跑"→ 退 0 → 整晚没人判定，后果与静默断火相同（2026-10-04 评审）。**这条豁免的前提是 `run_cron.sh` 的硬截止**（见上面的 `_HARD_STOP_MIN`），否则"还在跑"会变成一条长期免判定通道。
-- `logutil.py`：`log()` 统一日志（控制台 + `runtime/spark.log` 持久句柄），勿各模块另写。**src 包一律 `from logutil import log` 绝对导入根实现**（9/27 曾出现 `src/logutil.py` 整份副本、后又收敛为转发垫片 → 日志分裂到 `src/runtime/`、health_check 成功夜恒误报；2026-09-30 统一导入风格后 `src/logutil.py`、`src/self_heal.py` 两块垫片**已删**，勿再放副本/垫片）。**单测入口日志隔离（2026-10-04 事故）**：`python -m unittest` / `python tests/test_x.py` 下 `LOG_FILE` 自动改写 `runtime/spark.test.log`（`SPARK_LOG_FILE` 可显式覆盖）——单测跑的是真实调度代码，写进生产 `spark.log` 就会注入伪造的 `==== 账号 X 完成:` 行顶掉真实告警（板子上实测一晚 42 条）。子进程（`python -c` 等探测不到的入口）须显式传 `SPARK_LOG_FILE`。
-- `run_cron.sh`：cron 入口。**stdout 重定向到 `> /dev/null`**（logutil 已写 runtime/spark.log，勿双写）。
-
-## 必知约定与坑
-
-- **多账户**：`config.json` 的 `accounts` 字段为账号列表，每个账号含 `name`/`account`/`password`/`storage_file`/`state_file`。`storage_file` 和 `state_file` 可自定义，否则按 `{name}` 派生。账号凭据从 config.json 的 account dict 读取；**`auto_login` 不回退 `.env`**（多账号下回退即跨账号误登，2026-09-24 事故，2026-10 移除；仅人工 `--password` 登录命令在无参时才读 `.env`）。`auto_login` 将登录态保存到对应 `storage_file`。**调度放行判据 `has_login_state`**：配置了凭据或 storage 含未过期 douyin.com cookie 之一即处理，两者皆无则跳过该账号。**新账号需先获取有效登录态**（`python login.py --password --storage runtime/storage_{name}.json`）。
-- **配置**：`config.json` 的 `friends` 字段已废弃，好友固定自动发现（`engine` 固定 `chromium`）；不写死好友昵称/手机号等隐私，凭据只放 `.env`（须 `chmod 600`）。
-- **`.pi/maintainer.md` 铁律**：含字面量 `XX` 后缀的选择器（如 `conversationConversationItemwrapperXX`）一律无条件删除 `XX` 恢复原类名，是唯一正确的最小修复，禁止借机新增策略/JS/兜底逻辑。pi 只 py_compile 自证，权威验证由外层跑。
-- **状态文件**（`runtime/`，gitignored，勿改勿复述）：`storage.json`=登录态、`state.json`=幂等（date+sent 昵称）、`state.json` 日期不匹配则重置当天空列表；`login_state.json`=自动重登退避；`.health_failed`=健康检查失败标记；`.heal_alerted`=本地恢复告警去重账本（只留今日条目，同错误签名每自然日至多告警一次，防告警疲劳）。
-- **时间口径**：全部按**机器本地时**判定（板子 Asia/Shanghai，cron 00:00 = 北京 00:00 命中窗口 23:30-00:30）；2026-08-15 曾误用 UTC（cron 北京 00:00=UTC 16:00 永远不在 UTC 窗口→静默不发送）已改回本地时，勿再引入时区；改时机配置过「四方一致」。
-- **cron 陷阱**：`run_cron.sh` 的 shell 逻辑承载了 cron 对 `%` 的解析规避；部署后必须 `chmod +x` 且属主 `orangepi:orangepi`（scp/覆盖会丢 x 位→cron 静默 Permission denied，无日志）。
-- **启动时机**：`send_window` 必须包住 cron 00:00 时刻；改运行时机配置要过「四方一致」（配置×代码×cron×文档）。
-- **板子操作**：`ssh orangepi "<命令>"` + `scp`——本机（Ubuntu WSL）`~/.ssh/config` 已配免密直连（Host orangepi，user@192.168.1.100，ControlPersist 复用）。需以 orangepi 身份写文件用 `runuser` 或事后 `chown`（root 无需 sudo）。板子 Python 3.11 vs 本机 3.14，版本相关改动需板子真机复验。**同步（本机 = 唯一正源，板子单向镜像；2026-10-06 更正流程）**：本机 commit 后 `git bundle create /tmp/spark-mirror.bundle main && scp` 到板子 → 板子 `git -C /opt/douyin-spark fetch -q /tmp/spark-mirror.bundle "refs/heads/main:refs/remotes/localsrc/main" && git checkout refs/remotes/localsrc/main -- . && python3 -m py_compile src/*.py && git add -A && git commit -m "chore(board): 部署快照 …(与本机 <sha> md5 一致)"` → `chown -R orangepi:orangepi /opt/douyin-spark`（cron 以 orangepi 跑，root 属主会挡住自愈改文件）。**注意 `merge --ff-only` 已不可用**：板子有自己的部署快照提交链，与 main 必然分叉（会话 37 起惯例）；同步语义=「工作树对齐正源+板端提交快照」, 校验靠逐文件 md5, 部署完把「进行到一半」的状态写进 WORKLOG 挂起事项（曾有半部署事故: 文件拷了一半收工, 下个会话只能挨个 md5 考古）。小改单文件也可直接 `scp <file> orangepi:/opt/douyin-spark/` 后同样 chown。板子离线时（ssh 超时）等板子上线后再同步。
-- **记档纪律（会话 32 立，机制而非自觉）**：动了**状态类文件**（`src/*.py`、根级 `.py`、`requirements.txt`、`config*.json`、`run_cron.sh`、`logrotate.conf`、`ruff.toml`）就必须在**同一轮**记 WORKLOG——`git commit` 后立刻 `.venv/bin/python tools/wlog.py add --session N --text "…"`。该工具做锚点唯一性校验 + 原子写，**禁止手搓 `text.replace()` 追加**（曾把相邻历史条目的尾句整段覆盖）。整天漏档（`check` 报某天零条目）用 `tools/wlog.py new --date 该天 --subject "会话 Nb（补记：…）" --text-file …` 补一条、自动落到该日位置，条目里写清「按 diff 补记」并把当天 sha 列进去——补记走工具，正源永不手改。收尾前 `tools/wlog.py check` 须退出 0（1=有欠账，2=被拒/未配置）；`--strict` 逐 commit 判，须配 `--after <守卫装好那笔提交>` 用（基线之前的旧账不是它的 claim），且同提交自带 WORKLOG 改动不算欠账（理想姿势）。动机查不真就 `tools/wlog.py stub` 留一行待补欠债，**不许编动机**。归因前先查 `%an/%cn` 与会话记录，别把改动推到别的 harness 头上。跨项目版本已做成 user-scoped skill `ai-project-memory-audit`（自带通用 `scripts/wlog.py`）——换项目用它审计+加固；**不用 git 钩子**（`.git/hooks` 不进仓库、跟着人走不了，且钩子会挡住无人值守的自愈提交）。
-- **挂起事项（跨 Harness 存档点，2026-10-06 立）**：WORKLOG 顶部「## 挂起事项」小节只放进行中/待观察的一两行短句（`- [ ] YYYY-MM-DD · 事项 → 判据/动作 (owner)`）。**开工先读**（避免重复考古别人做了一半的事），**收工前更新**（新挂起加一行、完成删行并把成果沉淀进时间线）。时间线只追加不改写，挂起事项允许增删——这是两者分工：存档点 vs 历史。
-
-## 维护环境（pi）
-
-项目现由 **pi** 单环境维护；WORKLOG 历史条目里的 deepseek harness / ssh-mcp 均已弃用（见 WORKLOG「已弃用」）。
-
-| 操作 | 做法 |
-|---|---|
-| 板子执行命令 / 传文件 | `ssh orangepi "<命令>"`、`scp`（`~/.ssh/config` 免密直连；同步方式见上「板子操作」） |
-| 代码审查（完成前五问④） | 派 subagent 审查代理（给完整自包含 prompt），如会话 11b |
-| 测试 / lint / 运行 | `.venv/bin/python ...`、`.venv/bin/ruff check .`（ruff 版本见 `requirements.txt`，已锁） |
-| 日志记录 | **同轮**追加时间线条目：`.venv/bin/python tools/wlog.py add --session N --text "…"`（整天漏档 `new --date/--subject`，对账 `check`，补欠债 `stub`）；勿手搓字符串替换 |
-| 自愈 | `src/self_heal.py` + `src/recovery.py` 本地策略表：错误分类 → 确定性恢复动作 → 告警（**零 API 调用、不改源码**）。`SPARK_SELF_HEAL`/`self_heal` 可覆盖开关。自动链已不再调用 pi/LLM（2026-10-05 降级） |
-
-原则：**约定单一定义（板子免密直连、审查过门禁、时间口径北京时等），落地按环境选择工具**；WORKLOG 历史条目记录的是当时环境，操作提示以本表为准。
-
-## 破坏性操作前必备份
+## 常用命令
 
 ```bash
-cp -r ~/projects/douyin-spark /tmp/spark-config-backup-$(date +%s)
-ls -dt /tmp/spark-config-backup-* | tail -n +6 | xargs rm -rf
+python tools/verify.py            # 自检四步：语法 -> JS 语法 -> lint -> 单测（跨平台）
+python tools/verify.py --fast     # 同上但跳过单测（pre-push 用的就是这个）
+python -m pytest tests -q         # 只跑单测
+python -m ruff check .            # 只跑静态检查
+python spark.py --status          # 昨晚怎么样（只读日志与心跳）
+python spark.py --doctor          # 今晚能不能跑（只读七项前提，有 fail 退 1）
+python spark.py --dry-run         # 演练：只走定位链路，不真发
+./run_dev.sh --dry-run            # 本地开发（runtime-dev/，不碰正式账本）
+powershell -File run_cron.ps1     # Windows 侧手动跑一次定时入口
+python -m src.health_check        # 巡检：今晚成没成
+python -m src.weekly_report       # 周报（只读日志）
 ```
 
-## 完成前五问（声称完成/请求部署前必过）
+## 改动约定
 
-1. **配置/时机**：四方一致（配置×代码×cron×文档）？时机命中？
-2. **逆场景**：什么场景会绕过验证或门禁（如网络 TimeoutError 不进重试链 / 验证子进程触发同签名递归自愈 / 先重改后重试顺序错）？
-3. **文档**：需同步？是否与实现矛盾？
-4. **审查门槛**：>30 行 / 配置联动 / 关键路径 → 派 subagent 审查代理（给完整自包含 prompt），重点查「配置-代码联动」「逆场景绕过」盲区。
-5. **记档**：本轮动过状态类文件吗？已在同一轮落 WORKLOG 动机+结论？`tools/wlog.py check` 退出 0？（漏记的根因永远是「留到以后再写」）
+- 改完跑 `python tools/verify.py`（退出码 0 才算过；2 = 缺工具没验证到，不是通过）；涉及 DOM 选择的改动，说明清楚用哪条策略兜底。
+- **改任何页面选择器 / 文案锚点 / 几何阈值，同一轮更新 `docs/ui-map.md`**（行号与锚点原文）。那张表是「没有 UI 的 Agent」唯一能看见抖音页面长什么样的地方；表落后于代码，下一次改版就会按错的表去改。
+- 改 `src/recovery.py` 之外的报错措辞时回头看 `src/recovery.py`：它按日志里的词分类（未找到/超时/未登录/内存）。新措辞它认不得就归 `UNKNOWN` → 只告警不重试，当晚直接放弃。
+- 新增等待/超时不要写字面量，加到 `src/perf.py` 的 `_SPECS`，由 `perf_profile` 统管（可用 `SPARK_PERF_<KNOB>` 临时覆盖）。
+- 新增配置字段要同时改：`config.example.json`、`src/config.py`、`docs/configuration.md`；改运行时机还要改 `docs/operations.md` 的四方一致那节。
+- 日志用中文、面向"明天早上看日志的人"；机器读的内容一律进 `src/events.py` 的 JSONL，不要混进日志。
+- 不要把 `config.json`、`.env`、`runtime/`、截图、dump 提交进仓库。
+- 提交信息用一句话说清"改了什么、为什么"；一次提交只做一件事。
 
-## 本机（WSL）不做生产监控
+## 文档该放哪
 
-板子才是生产：本机无 cron，`runtime/state.json` 日期不会自动跟当天 → 在本机手动跑 `src/health_check.py` 会判 FAIL 并**真实执行 notify_cmd 推送告警**。健康检查只在板子跑；本机调试用 `--dry-run`/单测，勿在本机跑 `src/health_check.py`。
+| 想写的内容 | 放哪 |
+| ---------- | ---- |
+| 链路、模块职责、设计理由 | `docs/architecture.md` |
+| 配置字段、环境变量、凭据来源 | `docs/configuration.md` |
+| 部署、cron、低配机调优 | `docs/deployment.md` |
+| 退出码、巡检、登录管理、FAQ | `docs/operations.md` |
+| 页面锚点：哪个字/类名/像素变了该改哪一行 | `docs/ui-map.md` |
+| 自愈策略与告警 | `docs/self-heal.md` |
+| 测试、lint、提交前自检 | `docs/development.md` |
+| 会话时间线、挂起事项、每个决定为什么这么定 | `docs/notes/worklog.md` |
+| 给代理的约定（本文） | `AGENTS.md` |
 
-**小改动（≤30 行、行为零变化）可逐项声明「不涉及①/②/③/④」替代；但⑤记档不适用此豁免——动了状态类文件就必须同轮记档。涉及五项任一必须显式给结论。**
-
-## 本机开发 / 板端生产分离（2026-11-01）
-
-生产只有一条入口：cron → `run_cron.sh` → `config.json`。本机开发/调试走 `./run_dev.sh`，它导出两个**只改指针**的环境变量后再跑 `spark.py`（不设这两个变量时，CONFIG_FILE/RUNTIME_DIR/STATE_FILE/LOG_FILE 与旧版逐字节相同；浏览器参数另有 low/high 两档，见下）：
-
-| 变量 | 生产（不设） | 本机开发（`run_dev.sh` 设） |
-|---|---|---|
-| `SPARK_CONFIG` | `config.json` | `config.dev.json`（`extends: config.json` + `perf_profile: high` + `headless: false`） |
-| `SPARK_RUNTIME_DIR` | `runtime/` | `runtime-dev/`（state/storage/日志/截图全隔离，不污染生产监控面） |
-
-- `perf_profile`：`low` = 板端 1.5G 档（`--disable-gpu` / `--renderer-process-limit=1` / 256MB JS 堆）；`high` = 桌面档（放开 GPU、`--renderer-process-limit=4`、2GB JS 堆）。缺省即 `low`，所以生产配置不用改。
-- 两档都带**防后台节流三连**（注意：这是相对 10 月版的**唯一**参数变化，low 档板端同样生效，上板前应视为「行为有变」而非零改动；`--disable-renderer-backgrounding` 理论上会抬高 RSS，板端 1.5G 需实测）：`--disable-background-timer-throttling` / `--disable-renderer-backgrounding` / `--disable-backgrounding-occluded-windows`。板端 headed 跑在 Xvfb 上，窗口极易被判「被遮挡」，chromium 随即降频 —— 与「表情面板打开慢 → 按旧布局取坐标 → 点到空白处」的现象吻合。
-- `extends` 只支持一层，只为「开发配置继承生产配置」而存在，不要扩散成配置框架。
-- `runtime-dev/` 下没有 `storage*.json` → 首次跑需扫码登录一次；`state*.json` 也独立，不与生产幂等记录互相污染。
-- 本机 18 核 / 板子 4 核 1.5G：**不要**用板子的低配参数或耗时标准衡量本机（2026-11-01 实测：同页面 60s 级等待主要来自抖音侧慢路径，不是 CPU 不够）。
-
-## 常见故障速查
-
-| 现象 | 排查方向 |
-|---|---|
-| 找不到好友 | `click_friend`（src/sender.py）三策略 + reload 重试仍失败 → 入 failure 列表，末尾补扫仍败则跳过 |
-| 火花状态误判 | `spark_status.py` 三策略选择器失效 → 触发自愈或手动改选择器 |
-| 滑块验证 | 密码自动登录触发 → 记录 `last_fail` 退避 1 小时，次日再试 |
-| 内存不足 | 检查 swap/zram；确认 chromium headless + 禁 GPU；缩小 viewport |
-| 登录失效当天 | `auto_login` 失败记录 `login_state.json`，当日不再重试 |
-| cron 无日志 | `test -x run_cron.sh` 校验可执行；`chown -R orangepi:orangepi` |
-| 板子断网 | YT8531 PHY 缺陷 → 固定 100M (`nmcli 802-3-ethernet.speed 100`)；无线强制 5G |
-
-## 环境差异
-
-| 项 | 本机 (WSL) | 板子 |
-|---|---|---|
-| Python | 3.14 | 3.11 |
-| 内存 | 充足 | 1.5G（≤1G 占用） |
-| 操作方式 | 直接运行 | ssh 插件/`ssh orangepi` 免密 / scp 回退 sshpass |
-| 真机验证 | .venv/bin/python | 需板子真机复验版本相关改动 |
-| chromium 档位 | `perf_profile: high`（`./run_dev.sh`） | `perf_profile: low`（缺省，1.5G 档） |
+README 只放主干和导航，别把细节堆回去。
