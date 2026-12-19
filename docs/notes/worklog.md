@@ -17,6 +17,11 @@
 
 ## 会话时间线
 
+- **2026-12-19 · 会话 74（公开线对齐：把 12-18 改动重放到 origin/main 之上并推送，未 force-push）**：
+① 起点=用户「先push」。本地 main 42019a8（68 提交）与 origin/main 9a55aff（153 提交）`git merge-base` 为空：11-29 板端 150 提交经 git-filter-repo 脱敏后 force-push 覆盖过 main，两条线无关且本地旧对象还带未脱敏内容，不能直接推/强推。
+② 做法：从 origin/main 建临时 worktree + 分支 merge-1218 → 用脚本把 `git diff bd46854 42019a8` 的 39 个改动文件（除 `docs/notes/worklog.md`）按 42019a8 的 blob 写入（统一 LF；删除 src/vision.py、src/net_sniff.py、tests/test_vision.py、tests/test_net_sniff.py、tools/observe_net.py）→ worklog 手工合并：挂起事项取本地版 5 条，时间线头部插本地会话 69–73，会话 68 及以前整段用 origin/main 的脱敏版（防把未脱敏旧段带回公开仓）→ 扫描敏感词 0 命中 → 保留远端可执行位（100644→100755 的 3 个脚本）。
+③ 验证：merge worktree 里 `python tools/verify.py` exit 0（691 passed, 1 skipped，ruff 全绿）。提交 8c2d5f3，经 Clash 代理（127.0.0.1:7897，需先起 clash-verge.exe）push 9a55aff..8c2d5f3 HEAD:main 成功。
+④ 收尾：本地 main 旧线存成分支 `backup/local-before-push-20261219`（42019a8），main 重置到 origin/main = 8c2d5f3，工作树干净，临时 worktree 已删。
 - **2026-12-18 · 会话 73（大胆重构：删视觉模型兜底与网络嗅探、剪周报/事件/登录冗余，行数 −21%）**：
 ⑨ 同轮补 `tools/deploy.sh`：解包后用 `comm -23 PREV_LIST NEW_LIST` 清掉「上一版有、这一版没有」的 `.py/.sh` 源码（板端因不删旧文件才会残留 vision/net_sniff 导致测试红）。注意 `set -euo pipefail` 下 `grep` 无匹配会返 1，必须写成 `{ grep ... || true; }`，否则整段变成回滚（本机复现了一次，deploy 报「校验失败, 回滚」）。上板快照 `20261218-222610`。
 ① 起点=用户「大胆一点重构，比如砍掉一半代码但不影响功能」+「性能优化」+「表情已发又发文字」收尾；用户 22:16 去睡觉，授权我自己收尾上板。
