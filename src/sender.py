@@ -9,7 +9,7 @@ from playwright.sync_api import Page
 
 from logutil import log
 
-from . import events, net_sniff, perf, vision, vision_cv
+from . import events, perf, vision_cv
 from .debug import dump_page
 from .finder import find
 
@@ -233,9 +233,18 @@ _JS_MSG_TAIL = """
   if (!list) return out;
   const textOf = (n) => {
     const parts = [];
-    for (const el of n.querySelectorAll('img[alt], img[title]')) {
+    for (const el of n.querySelectorAll('img')) {
       const alt = el.getAttribute('alt') || el.getAttribute('title');
-      if (alt) parts.push(alt);
+      if (alt) { parts.push(alt); continue; }
+      // 2026-12-18 板端实测: 表情气泡是 img.MessageItemEmojiimage, alt/title 都是空,
+      // 只有 src 里的 im-resource/<资源id> 能认出它(续火花固定 1687263281313)。
+      // 不带上它, 纯表情行的文本恒为 '', 尾部证据就永远看不见表情。
+      const cls = String(el.className || '');
+      const src = String(el.getAttribute('src') || '');
+      if (cls.indexOf('MessageItemEmoji') >= 0 || src.indexOf('im-resource') >= 0) {
+        const m = src.match(/im-resource[/]([0-9A-Za-z_-]+)/);
+        if (m) parts.push('表情:' + m[1]);
+      }
     }
     const txtEl = n.querySelector(
       '[class*="TextMessageTexttextInnerContent"], [class*="MessageItemTextbubbleTextContent"], [class*="bubbleText"], [data-e2e*="message"]');
@@ -244,14 +253,26 @@ _JS_MSG_TAIL = """
     if (raw && !parts.length) parts.push(raw);
     return parts.join(' ');
   };
-  let boxes = [...list.querySelectorAll(
-    '[class*="messageMessageBoxmessageBox"], [class*="messageMessageBox"], [class*="MessageBox"], [class*="bubble"]')];
+  // 2026-12-18 板端实测: 真实消息行是 div[data-message-server-id] (每行唯一 server id),
+  // 旧选择器 messageMessageBox/MessageBox/bubble 会把一条消息的 12 个嵌套元素都数进去
+  // (日志里文字消息一律 +12、计数漂移); 且旧代码取 boxes[len-1] —— 板端 DOM 是
+  // 「新消息在 index 0」(scrollTop 0, index0 的 bottom 最大), 取 len-1 拿到的是最老那条,
+  // 于是 out.last 恒为 ''。这里改用真实行, 并按垂直位置取最靠下(最新)的一条。
+  const rows = [...list.querySelectorAll('[data-message-server-id]')];
+  let boxes = rows;
   if (!boxes.length) {
-    boxes = [...list.children].filter(e => (e.innerText || '').trim() || e.querySelector('img[alt], img[title]'));
+    boxes = [...list.querySelectorAll(
+      '[class*="messageMessageBoxmessageBox"], [class*="messageMessageBox"], [class*="MessageBox"], [class*="bubble"]')];
+    boxes = boxes.filter(b => !boxes.some(o => o !== b && b.contains(o)));
+    if (!boxes.length) {
+      boxes = [...list.children].filter(e => (e.innerText || '').trim() || e.querySelector('img[alt], img[title]'));
+    }
   }
+  const bottomOf = (el) => { const r = el.getBoundingClientRect(); return r.top + r.height; };
+  const sorted = boxes.slice().sort((a, b) => bottomOf(b) - bottomOf(a));
   out.n = boxes.length;
-  if (boxes.length) out.last = textOf(boxes[boxes.length - 1]);
-  if (boxes.length > 1) out.prev = textOf(boxes[boxes.length - 2]);
+  if (sorted.length) out.last = textOf(sorted[0]);
+  if (sorted.length > 1) out.prev = textOf(sorted[1]);
   return out;
 }
 """
@@ -279,13 +300,21 @@ _JS_LAST_BUBBLE_SELF = """
   let list = document.querySelector(
     '[class*="messageMessageListlist"], [class*="messageMessageList"], [class*="MessageList"], [data-e2e*="message-list"]');
   if (!list) return null;
-  let boxes = [...list.querySelectorAll(
-    '[class*="messageMessageBoxmessageBox"], [class*="messageMessageBox"], [class*="MessageBox"], [class*="bubble"]')];
+  // 与 _JS_MSG_TAIL 同一口径(2026-12-18): 真实行是 div[data-message-server-id], 没有才退回
+  // 去嵌套的旧选择器; 最新一条 = 垂直位置最靠下(底边最大)的那行。
+  let boxes = [...list.querySelectorAll('[data-message-server-id]')];
+  if (!boxes.length) {
+    boxes = [...list.querySelectorAll(
+      '[class*="messageMessageBoxmessageBox"], [class*="messageMessageBox"], [class*="MessageBox"], [class*="bubble"]')];
+    boxes = boxes.filter(b => !boxes.some(o => o !== b && b.contains(o)));
+  }
   if (!boxes.length) {
     boxes = [...list.children].filter(e => (e.innerText || '').trim() || e.querySelector('img[alt], img[title]'));
   }
   if (!boxes.length) return null;
-  const box = boxes[boxes.length - 1];
+  const bottomOf = (el) => { const r = el.getBoundingClientRect(); return r.top + r.height; };
+  let box = boxes[0];
+  for (const b of boxes) { if (bottomOf(b) > bottomOf(box)) box = b; }
   const br = box.getBoundingClientRect();
   const lr = list.getBoundingClientRect();
   if (!br.width || !lr.width) return null;
@@ -683,6 +712,27 @@ def send_message(
     return False, "策略A/B均失败"
 
 
+class SendResult(tuple):
+    """`(ok, detail)` 二元组 + 机器可读的 `status`（review 2026-12-18）。
+
+    `status` 三值，调用方据此决定下一步，不再对中文 detail 做 `in` 匹配：
+      - `"sent"`      有硬证据（新增气泡/尾部窗口移动）或明确的降级放行；
+      - `"uncertain"` 可能已经发出（面板关了但没读到新增 / 输入框已空但没证实 /
+                     点击之后才抛异常），上层必须停手：再兜底一次就是双发；
+      - `"not_sent"`  确证没发（按钮没找到 / 面板没打开 / 表情项没找到 /
+                     无任何新增且输入框没空），上层可以放心兜底。
+    行为仍是二元组，`sent, method = send_sticker(...)` 照旧解包。
+    """
+
+    # 不能写 __slots__(tuple 子类不支持非空 __slots__: "nonempty __slots__ not
+    # supported for subtype of 'tuple'"); 不加 __slots__ 时实例自带 __dict__, 可挂 status。
+
+    def __new__(cls, ok: bool, detail: str, status: str):
+        self = super().__new__(cls, (ok, detail))
+        self.status = status
+        return self
+
+
 def _evidence(base: tuple, n1, last1: str, prev1: str) -> tuple:
     """把「发送前基线」与「当前尾部」比成一句结论 → (结论, 说明)。
 
@@ -736,11 +786,13 @@ def confirm_send(
     # 尾部窗口移动), 早查一次不会引入误判。改为 300ms 首拍 + 之后每轮 1s,
     # 总窗口仍覆盖原 5 轮, 只是不再白等。
     page.wait_for_timeout(perf.ms("confirm_first_ms"))
+    last_empty = False  # 末轮观察到的输入框状态(写进失败说明, 供上层判「可能已发」)
     for i in range(retries):
         if i > 0:
             page.wait_for_timeout(perf.ms("confirm_poll_ms"))
         try:
             empty = bool(page.evaluate(_JS_BOX_EMPTY))
+            last_empty = empty
             n1, last, prev = _norm_tail(page.evaluate(_JS_MSG_TAIL))
             if baseline is None:
                 ev, ev_msg = None, "无发送前基线"
@@ -760,28 +812,17 @@ def confirm_send(
                         verified=None,
                         extra={"degraded": ev_msg, "text_match": True},
                     )
-                    return (
+                    return SendResult(
                         True,
                         (
                             f"确认成功(降级 {ev_msg}): 输入框清空且最新消息匹配"
                             f" (最新消息: {last[:30]!r})"
                         ),
+                        "sent",
                     )
-                if empty:
-                    events.emit(
-                        "text",
-                        "verify",
-                        "ok",
-                        friend=friend,
-                        account=account,
-                        attempt=aid,
-                        verified=None,
-                        extra={"degraded": ev_msg, "text_match": False},
-                    )
-                    return (
-                        True,
-                        f"确认成功(降级 {ev_msg}): 输入框已清空 (最新消息: {last[:30]!r})",
-                    )
+                # 2026-12-18 review: 「证据不可读 + 输入框已空」不再单凭空框放行 ——
+                # 输入框被抖音清空只说明很可能发出去了, 证不出「新增」就不能算发好了;
+                # 继续轮询, 末轮仍无证据就落 uncertain(见下方 last_empty 分支), 上层停手。
                 if last and text in last:
                     events.emit(
                         "text",
@@ -793,12 +834,13 @@ def confirm_send(
                         verified=None,
                         extra={"degraded": ev_msg, "text_match": True},
                     )
-                    return (
+                    return SendResult(
                         True,
                         (
                             f"确认成功(降级 {ev_msg}): 最新消息包含文案"
                             f" (最新消息: {last[:30]!r})"
                         ),
+                        "sent",
                     )
             elif ev is True:
                 if text in last:
@@ -812,7 +854,7 @@ def confirm_send(
                         verified=True,
                         extra={"ev": ev_msg, "text_match": True},
                     )
-                    return True, f"确认成功: {ev_msg}, 文案相符"
+                    return SendResult(True, f"确认成功: {ev_msg}, 文案相符", "sent")
                 if empty:
                     events.emit(
                         "text",
@@ -824,7 +866,7 @@ def confirm_send(
                         verified=True,
                         extra={"ev": ev_msg, "text_match": False},
                     )
-                    return True, f"确认成功: {ev_msg}, 输入框已清空"
+                    return SendResult(True, f"确认成功: {ev_msg}, 输入框已清空", "sent")
                 log(f"[确认] 已有新增消息但文案/输入框对不上: {ev_msg}")
             elif empty:
                 # 读得到、证明毫无新增、输入框却又不是还留着字 —— 字是被抖音清的还是
@@ -850,7 +892,14 @@ def confirm_send(
                     verified=False,
                     extra={"ev": ev_msg},
                 )
-                return False, f"未能确认发送 ({ev_msg}, 最新消息: {preview!r})"
+                # 2026-12-18: 失败说明要带上「输入框已空」这一根线索 —— 输入框被抖音清空
+                # 说明消息很可能真发出去了(只是列表证据还没到), 上层据此禁止再点一次发送。
+                box_note = ", 输入框已空" if last_empty else ""
+                return SendResult(
+                    False,
+                    f"未能确认发送 ({ev_msg}, 最新消息: {preview!r}{box_note})",
+                    "uncertain" if last_empty else "not_sent",
+                )
         except Exception as exc:
             if i < retries - 1:
                 log(f"[确认] 第{i + 1}次检查异常: {exc}, 重试")
@@ -864,7 +913,7 @@ def confirm_send(
                     attempt=aid,
                     error_class=type(exc).__name__,
                 )
-                return False, f"确认发送时出错: {exc}"
+                return SendResult(False, f"确认发送时出错: {exc}", "uncertain")
     events.emit(
         "text",
         "verify",
@@ -874,7 +923,7 @@ def confirm_send(
         attempt=aid,
         error_class="timeout",
     )
-    return False, "确认发送超时"
+    return SendResult(False, "确认发送超时", "uncertain")
 
 
 def xpath_text_literal(text: str) -> str:
@@ -897,26 +946,6 @@ def _scroll_conversation_list(page: Page) -> None:
         pass
 
 
-def _vision_click_friend(page: Page, name: str):
-    """文本策略全失败时的视觉兜底: 视觉粗定位 + DOM 昵称核对, 一致才点击。
-
-    只点「DOM 现场读出的真实昵称 == name」的那一行, 故坐标偏一行也只会落到相邻的
-    真实好友上并被昵称核对挡下 —— **不会点错好友**。未启用/未命中返回 None。
-    """
-    if not vision.vision_enabled():
-        return None
-    row = vision.find_row(page, name)
-    if not row:
-        return None
-    try:
-        page.mouse.click(row["x"], row["y"])
-    except Exception as exc:
-        log(f"[定位] 视觉兜底点击『{name}』失败: {exc}")
-        return None
-    log(f"[定位] 视觉兜底: DOM 校验昵称『{name}』一致, 点击 ({row['x']},{row['y']})")
-    return row
-
-
 def click_friend(
     page: Page,
     name: str,
@@ -928,7 +957,6 @@ def click_friend(
     三策略: locator("text=") 精确文本 / xpath contains(text()) 模糊文本 /
     title·data 属性兜底。会话列表为渐进渲染, 目标条目(尤其排在深处时)
     可能晚于首条数秒甚至数十秒才挂载, 故整组策略轮询多轮, 轮间滚动列表。
-    三策略全失败后再走一次视觉兜底(取版式变化时的最后活路)。
     """
     # 轮次与轮间等待跟性能档位走(板端 4 轮 × 2500ms, 桌面档 3 轮 × 1200ms)。
     if rounds is None:
@@ -959,9 +987,6 @@ def click_friend(
         if rnd < rounds:
             _scroll_conversation_list(page)
             page.wait_for_timeout(round_wait_ms)
-    clicked = _vision_click_friend(page, name)
-    if clicked is not None:
-        return clicked
     dump_page(page)
     return None
 
@@ -1136,6 +1161,21 @@ _JS_FIND_EMOJI_BTN = """() => {
     const editable = document.querySelector('[contenteditable="true"]');
     if (!editable) return null;
     const ir = editable.getBoundingClientRect();
+    // 2026-12-18 review: 候选必须**没被遮挡**才算数 —— 面板/浮层挡在按钮上时
+    // page.mouse.click 点的是遮挡物(面板会被点关), 旧代码照样 emit find_button ok。
+    const unblocked = (el, x, y) => {
+        const hit = document.elementFromPoint(x, y);
+        if (!hit) return false;
+        return hit === el || el.contains(hit) || hit.contains(el);
+    };
+    const ok = (el, r) => {
+        if (!(r.width > 0 && r.height > 0)) return null;
+        const x = Math.round(r.x + r.width / 2);
+        const y = Math.round(r.y + r.height / 2);
+        if (x <= 0 || y <= 0 || x >= window.innerWidth || y >= window.innerHeight) return null;
+        if (!unblocked(el, x, y)) return null;
+        return {x: x, y: y};
+    };
     // 语义锚点优先: title/aria-label/data-e2e 比混淆类名与像素位置更抗改版
     for (const el of document.querySelectorAll('[title], [aria-label], [data-e2e]')) {
         const m = ((el.getAttribute('title') || '') + '|' +
@@ -1144,8 +1184,8 @@ _JS_FIND_EMOJI_BTN = """() => {
         if (!/表情|emoji/.test(m)) continue;
         const r = el.getBoundingClientRect();
         if (r.width > 0 && r.height > 0 && r.y > ir.y - 200) {
-            return {x: Math.round(r.x + r.width / 2),
-                    y: Math.round(r.y + r.height / 2)};
+            const p = ok(el, r);
+            if (p) return p;
         }
     }
     // 2026-11-01 板端 DOM 实测: 表情键是 <svg class="messageMsgInputiconAction">,
@@ -1156,8 +1196,8 @@ _JS_FIND_EMOJI_BTN = """() => {
         if (r.width >= 12 && r.width <= 48 && r.height >= 12 && r.height <= 48
             && r.y > ir.y - 200
             && !/upload|file|publish/i.test((el.className || '').toString())) {
-            return {x: Math.round(r.x + r.width / 2),
-                    y: Math.round(r.y + r.height / 2)};
+            const p = ok(el, r);
+            if (p) return p;
         }
     }
     // 像素启发兜底: 先 svg 后 img, 容忍度放宽
@@ -1169,8 +1209,8 @@ _JS_FIND_EMOJI_BTN = """() => {
                 const p = el.parentElement;
                 const cls = p ? (p.className || '').toString() : '';
                 if (/upload|file/i.test(cls)) continue;
-                return {x: Math.round(r.x + r.width / 2),
-                        y: Math.round(r.y + r.height / 2)};
+                const q = ok(el, r);
+                if (q) return q;
             }
         }
     }
@@ -1257,27 +1297,63 @@ def _emit_sticker(trace: _StickerTrace, step: str, result: str, **fields) -> Non
 
 
 def _open_sticker_panel(page: Page, trace: _StickerTrace) -> str:
-    """点开表情面板并等内容就绪; 返回空串表示可用, 否则是给调用方的失败说明。"""
-    btn = page.evaluate(_JS_FIND_EMOJI_BTN)
-    if not btn:
-        _emit_sticker(trace, "find_button", "failed", error_class="no_emoji_btn")
-        return "未找到表情按钮"
-    log(f"[表情] 表情按钮: ({btn['x']},{btn['y']})")
-    _emit_sticker(trace, "find_button", "ok", extra={"x": btn["x"], "y": btn["y"]})
-    page.mouse.click(btn["x"], btn["y"])
+    """点开表情面板并等内容就绪; 返回空串表示可用, 否则是给调用方的失败说明。
 
-    # 面板打开等待: 循环内一检测到即 break, 故加大上限只影响「本会失败」的场景,
-    # 对正常好友(<3s 打开)零延迟。2026-10-06 好友A实测: 经 synthetic_click_row
-    # 抢救刚挂载的面板, 其工具栏初始化更慢, 表情面板在点击后 >3s 才渲染出
-    # (截图证实最终打开且 续火花 表情可见), 旧 6×500ms 窗口过早判失败退到文字兜底,
-    # 而兜底又因面板此时刚弹出发起 Enter 被拦截 → 假发送。放宽到 12×500ms=6s。
+    面板没弹出来时**再点一次**(2026-12-18): 板端实测会话第一趟聊天常有「点了按钮,
+    6s 内面板没出现」——工具栏刚挂载, 点击落在监听器挂上之前。此时一条都没发出去,
+    重试安全; 旧逻辑直接退文字兜底, 而文字 Enter 又可能被刚弹出来的面板拦下 → 假失败,
+    整晚白跑(00:30 那次 好友A / 作者 都是重开会话第二轮才发成功的)。
+    只对「面板没出现」重试: 「未找到按钮」重试也找不到, 「内容未加载」面板已经开了,
+    离开会丢掉已打开的面板。
+
+    预算说明(2026-12-18 review 改正): 每趟各跑一份 panel_open_ms 轮询预算, 两趟
+    最坏 2×panel_open_ms(low 档 12s) —— 不是「两趟共用一份」; 不新增 perf knob
+    (low 列被 tests/test_perf.py 逐项锁死)。
+
+    第二趟点击前先回查一次面板是否已经出现(2026-12-18 review): 面板若恰好在这
+    之间弹出来, 再点一次按钮就是把它点关 —— 那是纯误伤, 而面板开着本可以继续。
+    """
     rounds = max(1, perf.ms("panel_open_ms") // max(1, perf.ms("panel_poll_ms")))
-    for _ in range(rounds):
-        page.wait_for_timeout(perf.ms("panel_poll_ms"))
-        if page.evaluate(_JS_PANEL_VISIBLE):
+    opened = False
+    for attempt in range(2):
+        if attempt > 0 and page.evaluate(_JS_PANEL_VISIBLE):
+            opened = True
             break
-    else:
-        _emit_sticker(trace, "open_panel", "failed", error_class="panel_not_open")
+        btn = page.evaluate(_JS_FIND_EMOJI_BTN)
+        if not btn:
+            _emit_sticker(trace, "find_button", "failed", error_class="no_emoji_btn")
+            return "未找到表情按钮"
+        log(f"[表情] 表情按钮: ({btn['x']},{btn['y']})" + ("" if attempt == 0 else " (第二次点)"))
+        _emit_sticker(
+            trace,
+            "find_button",
+            "ok",
+            extra={"x": btn["x"], "y": btn["y"], "try": attempt + 1},
+        )
+        page.mouse.click(btn["x"], btn["y"])
+
+        # 面板打开等待: 循环内一检测到即 break, 故加大上限只影响「本会失败」的场景,
+        # 对正常好友(<3s 打开)零延迟。2026-10-06 好友A实测: 经 synthetic_click_row
+        # 抢救刚挂载的面板, 其工具栏初始化更慢, 表情面板在点击后 >3s 才渲染出
+        # (截图证实最终打开且 续火花 表情可见), 旧 6×500ms 窗口过早判失败退到文字兜底,
+        # 而兜底又因面板此时刚弹出发起 Enter 被拦截 → 假发送。放宽到 12×500ms=6s。
+        for _ in range(rounds):
+            page.wait_for_timeout(perf.ms("panel_poll_ms"))
+            if page.evaluate(_JS_PANEL_VISIBLE):
+                opened = True
+                break
+        if opened:
+            break
+        _emit_sticker(
+            trace,
+            "open_panel",
+            "failed",
+            error_class="panel_not_open",
+            extra={"try": attempt + 1},
+        )
+        if attempt == 0:
+            log("[表情] 面板没弹出来, 再点一次按钮")
+    if not opened:
         return "表情面板未打开"
 
     try:
@@ -1345,7 +1421,7 @@ def _await_sticker_result(
                         "last_is_self": last_bubble_is_self(page),
                     },
                 )
-                return True, f"表情已发送: {name} ({ev_msg})"
+                return SendResult(True, f"表情已发送: {name} ({ev_msg})", "sent")
             continue
         if ev is None:
             if name in last:
@@ -1360,17 +1436,19 @@ def _await_sticker_result(
                         "last_is_self": last_bubble_is_self(page),
                     },
                 )
-                return (
+                return SendResult(
                     True,
                     f"表情已发送(降级 {ev_msg}): {name} (最新消息匹配 {last[:30]!r})",
+                    "sent",
                 )
             if page.evaluate(_JS_PANEL_CLOSED):
                 _emit_sticker(
                     trace, "verify", "ok", verified=None, extra={"degraded": ev_msg}
                 )
-                return (
+                return SendResult(
                     True,
                     f"表情已发送(降级 {ev_msg}): {name} (面板已关闭, 抖音自动发送)",
+                    "sent",
                 )
             continue
         if page.evaluate(_JS_PANEL_CLOSED):
@@ -1381,10 +1459,18 @@ def _await_sticker_result(
         _emit_sticker(
             trace, "verify", "failed", verified=False, extra={"ev": closed_no_ev}
         )
-        return False, f"表情面板已关闭但{closed_no_ev}, 判未发送"
+        # 2026-12-18 review: 面板关了 ≠ 确证没发 —— 点过表情了, 只能说「不知道有没有发」。
+        # 文案保留旧措辞(strat_stats 按它分桶), 机器判据走 status="uncertain"。
+        return SendResult(
+            False, f"表情面板已关闭但{closed_no_ev}, 判未发送", "uncertain"
+        )
     # 面板没关、窗口用尽: 分不清「没发出」与「发出但面板没关」→ unknown 更诚实
     _emit_sticker(trace, "verify", "unknown", verified=None)
-    return False, f"表情面板未关闭, 发送可能失败 (最新消息 {read_tail(page)[1][:30]!r})"
+    return SendResult(
+        False,
+        f"表情面板未关闭, 发送可能失败 (最新消息 {read_tail(page)[1][:30]!r})",
+        "uncertain",
+    )
 
 
 def send_sticker(
@@ -1404,18 +1490,19 @@ def send_sticker(
     一个 attempt id, 上一层失败的 id 作为下一层的 parent, 才能算出「独立救回」。
     """
     trace = _StickerTrace(friend, account, attempt or events.attempt_id(), parent)
+    clicked = False  # 点过表情项之后出任何岔子都算「可能已发出」, 上层必须停手
     try:
         why = _open_sticker_panel(page, trace)
         if why:
-            return False, why
+            return SendResult(False, why, "not_sent")
         target, why = _pick_sticker(page, sticker_name, trace)
         if why:
-            return False, why
+            return SendResult(False, why, "not_sent")
         # 基线必须在**点击表情之前**取: 文案固定为「续火花」, 昨晚那条表情还挂在列表
         # 尾部, 只比文本会把残留读成本次发送。
         base = read_tail(page)
-        tally0 = net_sniff.counts(page)
         page.mouse.click(target["x"], target["y"])
+        clicked = True
         # 点击本身不是证据(没抛异常≠发出去了), verified 只能是 None
         _emit_sticker(
             trace,
@@ -1424,13 +1511,16 @@ def send_sticker(
             verified=None,
             extra={"x": target["x"], "y": target["y"], "n0": base[0]},
         )
-        result = _await_sticker_result(page, sticker_name, base, trace)
-        # 网络旁证: 只写日志, 不改 result —— 界面证据仍是唯一结论来源
-        net_sniff.note_send_window(page, tally0, friend)
-        return result
+        return _await_sticker_result(page, sticker_name, base, trace)
     except Exception as exc:
         _emit_sticker(trace, "verify", "failed", error_class=type(exc).__name__)
-        return False, f"表情发送异常: {exc}"
+        # 2026-12-18 review: 点完才抛异常 = 可能已经发出去了, 再走文字兜底就是双发
+        # (旧代码这条例外不带「判未发送/发送可能失败」, 上层认不得 → 照样兜底)。
+        return SendResult(
+            False,
+            f"表情发送异常: {exc}",
+            "uncertain" if clicked else "not_sent",
+        )
 
 
 _JS_EDITABLE_RECT = """() => {

@@ -155,7 +155,8 @@ scp -q "$NEW_TGZ" "$HOST:$NEW_TGZ"
 # 注意整段是 `set -euo pipefail` 的一条链, 任何一步失败都会让 ssh 返回非 0 从而回滚;
 # 千万不要再用 `;` 把 chmod 和 tar 拆成互不相关的独立命令。
 ssh "$HOST" "REMOTE_DIR='$REMOTE_DIR' REMOTE_USER='$REMOTE_USER' \
-    NEW_TGZ='$NEW_TGZ' NEW_LIST='$NEW_LIST' bash -s" <<'SH' || rollback
+    NEW_TGZ='$NEW_TGZ' NEW_LIST='$NEW_LIST' PREV_LIST='$PREV_LIST' \
+    bash -s" <<'SH' || rollback
 set -euo pipefail
 cd "$REMOTE_DIR"
 # 先出清单, 后解包 —— 顺序反了的话, 解包中途失败(磁盘满/中途断连)时
@@ -163,6 +164,19 @@ cd "$REMOTE_DIR"
 # 残留新文件"的混合工作区被留在板上, 而回滚还报成功。
 tar -tzf "$NEW_TGZ" | sort >"$NEW_LIST"
 tar -xzf "$NEW_TGZ"
+# 本地删掉的文件不会因为 tar 解包而消失: 2026-12-18 删 src/vision.py 后板上
+# 还留着它和 tests/test_vision.py, 板端 pytest 直接 3 失败。这里按「上一版有、
+# 这一版没有」清掉源码文件; 只清 .py/.sh, 板上的 runtime/、config.json、*.bak、
+# board-backups 等生产产物不在 NEW_LIST 里, 绝不能碰。
+if [ -f "$PREV_LIST" ]; then
+    # grep 无匹配会返回 1, 在 set -euo pipefail 下整条管道会失败 —— 必须兜住。
+    { comm -23 "$PREV_LIST" "$NEW_LIST" || true; } \
+        | { grep -E '^\./(src|tests|tools)/[^/]+\.(py|sh)$|^\./[^/]+\.py$' || true; } \
+        | while IFS= read -r f; do
+            [ -n "$f" ] || continue
+            rm -f -- "${f#./}" && echo "removed stale: ${f#./}"
+        done
+fi
 find . -path ./.venv -prune -o -name '*.py' -exec chmod a-x {} +
 for f in run_cron.sh run_dev.sh; do
     [ -f "$f" ] && chmod +x "$f"

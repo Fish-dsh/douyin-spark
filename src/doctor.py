@@ -25,7 +25,8 @@ from pathlib import Path
 from . import runtime_lock
 from .config import BASE_DIR, CONFIG_FILE, RUNTIME_DIR
 
-# cookie 37 天过期, 抖音还会主动踢登录态; 30 天没落盘就该人肉复查一次。
+# storage_state 每晚跑完发送链路都会重新落盘续期; 超过 30 天没更新, 要么任务早就停了,
+# 要么登录态被抖音踢了。这只是预警线, 不是 cookie 的到期日。
 # 2026-11-01 那次「未登录」就是被踢, 不是超期, 所以这只是预警线不是硬线。
 _STORAGE_STALE_DAYS = 30
 # 截图与日志会缓慢涨; 低于这个余量时 pip/浏览器都可能写失败。
@@ -185,7 +186,7 @@ def _check_login(raw: dict, now: datetime) -> list[Check]:
                 Check(
                     f"登录态 {name}",
                     _WARN,
-                    f"{path.name} 已经 {days:.0f} 天没更新(cookie 37 天过期, 也可能被踢)",
+                    f"{path.name} 已经 {days:.0f} 天没更新(超过 {_STORAGE_STALE_DAYS} 天预警线, 可能被踢或任务没跑)",
                     "有头环境重跑 python login.py 扫码",
                 )
             )
@@ -285,7 +286,10 @@ def _check_display(raw: dict) -> Check:
         "显示",
         _FAIL,
         f"DISPLAY={display} 但 {sock} 不在, 浏览器会起不来",
-        f"启动 Xvfb: Xvfb {display} -screen 0 1280x800x24 &(或 systemctl start xvfb)",
+        # 分辨率与 deploy/xvfb.service 一致(800x600): login.py viewport 与
+        # vision_cv.py 模板都按 800x600 定标, 提示里写别的数会让照着做的人
+        # 把坐标点击和视觉兜底一起跑偏。tests/test_xvfb_geometry.py 守着。
+        f"启动 Xvfb: Xvfb {display} -screen 0 800x600x24 &(或 systemctl start xvfb)",
     )
 
 

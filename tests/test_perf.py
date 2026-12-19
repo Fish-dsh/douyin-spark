@@ -263,8 +263,6 @@ class TestLowLocksProductionLiterals(unittest.TestCase):
         "streak_wait_ms": 20000,
         "streak_poll_ms": 1000,  # 原 spark_status 裸 1000ms
         "streak_scan_ms": 60000,
-        "vision_budget_ms": 45000,  # vision 原 _BUDGET_SEC
-        "vision_http_ms": 20000,  # vision 原 _HTTP_TIMEOUT_SEC
         "screenshot_ms": 15000,
     }
 
@@ -313,9 +311,9 @@ class TestOverrides(unittest.TestCase):
         self.assertEqual(perf.send_gap_range_sec(), (0.5, 1.2))
 
     def test_sec_converts(self):
-        self.assertEqual(perf.sec("vision_budget_ms"), 45.0)
+        self.assertEqual(perf.sec("panel_open_ms"), 6.0)
         perf.set_profile("high")
-        self.assertEqual(perf.sec("vision_budget_ms"), 20.0)
+        self.assertEqual(perf.sec("panel_open_ms"), 3.0)
 
 
 class TestDescribe(unittest.TestCase):

@@ -14,7 +14,7 @@ from playwright.sync_api import sync_playwright
 
 from logutil import _offline_entry, log
 
-from . import events, net_sniff, perf, recovery, runtime_lock, streak_history
+from . import events, perf, recovery, runtime_lock, streak_history
 from .config import (
     CHAT_URL,
     DEFAULT_BROWSER_RECYCLE_MB,
@@ -489,7 +489,7 @@ def process_friend(
     # 固定发送"续火花": 优先表情包, 失败以文字兜底。
     log(f"[发送] 模式: 表情包 ({SEND_STICKER})")
     a_sticker = events.attempt_id()
-    sent, method = send_sticker(
+    sticker_res = send_sticker(
         page,
         SEND_STICKER,
         attempt=a_sticker,
@@ -497,6 +497,10 @@ def process_friend(
         friend=name,
         account=acc_name,
     )
+    sent, method = sticker_res
+    # 机器可读状态(2026-12-18 review): SendResult.status ∈ sent/uncertain/not_sent。
+    # 老返回形态(纯 tuple / 测试桩)没有 status → 回落到原来的中文子串判据。
+    sticker_status = getattr(sticker_res, "status", None)
     log(f"[发送] 生效策略: {method}")
     _mark("表情")
     events.emit(
@@ -512,6 +516,16 @@ def process_friend(
     if sent:
         _timing()
         return "ok", True
+    # 「结果不确定」≠「没发出」: 表情面板关了但气泡还没渲染出来时, 表情很可能已经
+    # 发出去(2026-12-18 板端现场). 此时再走文字兜底 = 表情+文字双发, 故到此为止,
+    # 返回 unconfirmed 让 _send_phase 既不补扫也不本地重试。
+    if sticker_status == "uncertain" or (
+        sticker_status is None
+        and ("判未发送" in method or "发送可能失败" in method)
+    ):
+        log(f"[失败] 『{name}』表情发送结果不确定({method[:60]}), 不再文字兜底")
+        _timing()
+        return "unconfirmed", False
     log(f"[失败] 『{name}』表情发送失败, 以文字兜底『{SEND_STICKER}』")
 
     log(f"[发送] 文案: {SEND_STICKER}")
@@ -521,7 +535,6 @@ def process_friend(
     base = read_tail(page)
     log(f"[确认] 文字层基线: 气泡数={base[0]}, 尾部={base[1][:24]!r}")
     a_text = events.attempt_id()
-    tally0 = net_sniff.counts(page)
     sent, method = send_message(
         page,
         SEND_STICKER,
@@ -531,7 +544,7 @@ def process_friend(
         account=acc_name,
     )
     log(f"[发送] 生效策略: {method}, sent={sent}")
-    okc, detail = confirm_send(
+    confirm_res = confirm_send(
         page,
         SEND_STICKER,
         baseline=base,
@@ -539,9 +552,9 @@ def process_friend(
         friend=name,
         account=acc_name,
     )
+    okc, detail = confirm_res
+    confirm_status = getattr(confirm_res, "status", None)
     log(f"[确认] {detail}")
-    # 网络旁证: 只写日志, 不参与判定(与表情层同口径)
-    net_sniff.note_send_window(page, tally0, name)
     _mark("文字确认")
     # 与 confirm_send 共用 a_text: 先报 ok 又被否掉 = false_positive(谎报)
     events.emit(
@@ -560,6 +573,15 @@ def process_friend(
         _timing()
         return "ok", True
     log(f"[失败] 『{name}』发送未确认成功")
+    # 输入框被清空 = 抖音很可能已经收下这条, 只是气泡证据没跟上(2026-12-18 板端:
+    # Enter 已发出, 5 拍「输入框已空但无任何新增」→ 视觉兜底又点了一次 → 两条一模一样的
+    # 「续火花」). 此状态禁止再点发送, 交给人工确认。
+    if confirm_status == "uncertain" or (
+        confirm_status is None and "输入框已空" in detail
+    ):
+        log(f"[失败] 『{name}』文字可能已发出(输入框已清空但未确认), 不再视觉兜底")
+        _timing()
+        return "unconfirmed", False
     # Emergency Visual Fallback: 表情+文字各发送层全失败(=本来就要失败)时,
     # OpenCV 定位红色↑按钮抢救一次。正常好友不经过这里, 零回归。
     a_cv = events.attempt_id()
@@ -640,7 +662,6 @@ def _discover_with_hang_retry(
                 )
             pending = discover_pending_friends(page, cfg, state, today, force, dry_run)
             _heartbeat("discover_done", account.get("name", "?"))
-            net_sniff.sniff_report(page)
             if pending:
                 save_session_state(context, account, tag=" (发现阶段)")
                 memory_report("discovery-handoff")
@@ -981,6 +1002,11 @@ def _send_phase(
         elif status == "ok":
             ok_count += 1
             log(f"【{fname}】定位链路通过(未真正发送)")
+        elif status == "unconfirmed":
+            # 可能已发出也可能没发: 补扫/本地重试都会变成重复消息, 只记账等人工确认。
+            fail_count += 1
+            skipped_names.append(fname)
+            log(f"【{fname}】发送状态未确认(可能已发出), 不补扫不重试, 待人工确认")
         else:
             fail_count += 1
             if not reason:

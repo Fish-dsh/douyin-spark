@@ -16,8 +16,6 @@
 | `browser_recycle_mem_mb` | `300` | 复用模式下，`MemAvailable` 低于该值就回收浏览器实例 |
 | `block_resources` | `true` | 只拦 `media`（视频/音频）。图片与字体**故意放行**：一张图都不加载是极强的机器人特征，且实测对常驻内存（RSS）没有帮助（`src/session.py` 的 `_BLOCKED_TYPES` 注释） |
 | `self_heal` | `true` | 错误分类 → 本地策略恢复（可用 `SPARK_SELF_HEAL=0` 关掉） |
-| `vision_fallback` | `true` | 视觉兜底（`vision_provider` 指定多模态来源；无 key 时自动跳过） |
-| `vision_provider` | `agnes` | 视觉兜底用哪家模型（`src/vision.py` 读；`SPARK_VISION` 可临时覆盖） |
 | `extends` | — | 继承另一份配置，**只支持一层**（`config.dev.json` 靠它 extends 生产配置）；相对路径按本配置文件所在目录解析 |
 | `notify_cmd` | `""` | 失败告警命令，`HEALTH_FAIL_MSG` 环境变量带原因 |
 
@@ -34,7 +32,6 @@
 | `SPARK_SKIP_PID_LOCK` | 跳过 PID 锁（主任务持锁时跑验证子进程专用；**别在线上开**） |
 | `SPARK_LOG_FILE` | 指定日志文件（`logutil.py`）；不设时落 `runtime/spark.log` |
 | `SPARK_DISPLAY` | `run_cron.sh` 用它在启动前注入 `DISPLAY`（默认 `:99`）；必须早于浏览器启动，事后改 `os.environ` 对已拉起的驱动无效 |
-| `SPARK_VISION` | 覆盖 `vision_provider` |
 | `PLAYWRIGHT_CHROMIUM_PATH` | 直接指定 chromium 可执行文件；不设时按平台搜 `ms-playwright`（Linux `chrome-linux*/chrome`，Windows `chrome-win/chrome.exe`） |
 
 调试开关（默认行为即生产行为，改它们只是在排查单点时用）：`SPARK_PANEL_WAIT_MS`（表情面板等待）、`SPARK_SEND_GAP`（好友间停顿，如 `"3,15"`）、`SPARK_REUSE_PAGE` / `SPARK_PAGE_REUSE_MAX`（页面复用开关与上限）、`SPARK_SKIP_RELOAD`（跳过会话列表刷新）、`SPARK_PERF_SEND_GAP_MS`（拟人化停顿，归 `perf.py` 管）。
@@ -63,4 +60,4 @@
 
 已消除的不一致（2026-11-20）：`src/health_check.py` 现在跟随 `SPARK_CONFIG` / `SPARK_RUNTIME_DIR`，巡检看的就是当前主任务那份 state/log/config；`runtime-dev/` 里跑出来的东西不再被生产目录的巡检误判。
 
-仍需注意：**不是所有键都由 `src/config.py` 读**：`headless` / `display` / `auto_login` / `notify_cmd` / `vision_*` 由各自的消费方直接读 `cfg`，`config.py` 只负责补默认值与归一（`perf_profile`、`accounts[].*_file`）。加字段时两种路径都有人用，别假设「config.py 里搜不到 = 没人读」。巡检直接读配置文件的那几项（`headless` / `display` / `notify_cmd`）也走这条路径。
+仍需注意：**不是所有键都由 `src/config.py` 读**：`headless` / `display` / `auto_login` / `notify_cmd` 由各自的消费方直接读 `cfg`，`config.py` 只负责补默认值与归一（`perf_profile`、`accounts[].*_file`）。加字段时两种路径都有人用，别假设「config.py 里搜不到 = 没人读」。巡检直接读配置文件的那几项（`headless` / `display` / `notify_cmd`）也走这条路径。

@@ -354,7 +354,7 @@ class TestOpenSessionLoginIsolation(unittest.TestCase):
         p = MagicMock()
         p.chromium.launch.return_value = browser
         context.new_page.return_value = page
-        cfg = {"auto_login": False, "net_sniff": False}
+        cfg = {"auto_login": False}
         account = {"name": "main"}
         with (
             patch("src.session.restore_state", return_value=context),
@@ -392,7 +392,7 @@ class TestOpenSessionTiming(unittest.TestCase):
             patch("src.session.memory_report"),
             patch("src.session.log") as mlog,
         ):
-            open_session(p, {"net_sniff": False}, {"name": "main"}, browser=browser_in)
+            open_session(p, {}, {"name": "main"}, browser=browser_in)
         return p, mlog
 
     def test_emits_one_line_with_three_phases(self):

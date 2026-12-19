@@ -49,7 +49,7 @@ python tools/check_js.py         # src/ 里三引号 JS 常量的语法（需要
 
 - 页面结构看 `src/debug.py` 的截图与 dump。
 - 定位链路卡住时先跑 `spark.py --dry-run`，它会打印每一步选择了哪个元素、为什么放弃。
-- 视觉兜底（`src/vision.py`）默认关掉也不会崩：没有模型 key 时自动跳过。
+- 红按钮兜底（`src/vision_cv.py`）纯 OpenCV 本地算，不走网络；输入框不可见时直接放弃。
 
 ## 提交前自检
 

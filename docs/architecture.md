@@ -55,14 +55,12 @@ cron 01:45 ──► src/health_check.py：日期 / 收尾 / 有头配置 / Xvfb
 | `src/streak_history.py` | 火花历史覆盖门禁（近 3 天该出现的人今天是否还出现） |
 | `src/perf.py` | 三档性能参数表（浏览器参数 + 等待/超时项，可按机器强弱选） |
 | `src/events.py` | 结构化事件流（`runtime/events.jsonl`，与日志解耦） |
-| `src/weekly_report.py` | 周报：只读日志，回看 7 个已结束的夜晚 |
+| `src/weekly_report.py` | 周报：只读日志，回看 7 个已结束的夜晚（`python -m src.weekly_report`，不装 cron） |
 | `src/stealth.py` | 浏览器特征伪装（只伪造自动化标记，不碰滑块/验证码） |
-| `src/vision.py` | 视觉兜底：多模态粗定位 + DOM 现场取证（左栏先打码） |
 | `src/vision_cv.py` | 纯 OpenCV 找红色发送按钮（无网络、无模型，毫秒级） |
-| `src/net_sniff.py` | 被动旁路嗅探：接口改版的诊断金丝雀 + 发送窗口的上行帧旁证（只计数不判定） |
 | `src/debug.py` | 调试截图与页面 dump |
 | `src/config.py` | 配置 / 状态 / 窗口判定 / 环境变量 |
-| `tools/` | 运维脚本（不参与发送主链路）：`verify.py` 自检、`import_browser_cookies.py` 登录态导入、心跳看门狗、策略统计、网络观测 |
+| `tools/` | 运维脚本（不参与发送主链路）：`verify.py` 自检、`import_browser_cookies.py` 登录态导入、心跳看门狗、策略统计 |
 | `tests/` | pytest 全量测试（纯桩数据，不开浏览器） |
 | `docs/` | 本目录：架构、配置、部署、运维、自愈、开发 |
 

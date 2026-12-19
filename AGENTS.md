@@ -11,7 +11,7 @@
 1. **`headless` 必须为 `false`**，跑在 Xvfb `:99` 上。改成无头 = 抖音拦 + 弱机渲染挂死，`src/health_check.py::check_headed_config` 会断言，测试也会失败。配置里**漏写这个键也按 `false`（有头）跑**（`src/session.py` 的 `DEFAULT_HEADLESS`），因为「漏键 = 静默无头」只会在第二天巡检时才发现。
 2. **不要新增 LLM / 外部 API 依赖到发送主链路**。自愈曾经由 LLM 改源码实现，实盘从未成功过一次，已经降级成「错误分类 → 本地策略表 → 告警」。
 3. **不碰验证码**。`src/stealth.py` 只伪装自动化特征（`navigator.webdriver` 之类），撞到滑块就退避等下一晚。
-4. **不做协议逆向**。火花天数走 WebSocket 二进制 protobuf，`src/net_sniff.py` 只是诊断金丝雀，不要把它变成主策略。
+4. **不做协议逆向**。火花天数走 WebSocket 二进制 protobuf，不做网络层抓包/协议解析，只走页面 UI 证据。
 5. **时间预算是三联的**：`run_cron.sh` 的 `timeout 90m` ↔ 硬截止 `_HARD_STOP_MIN=95`（01:35）↔ 巡检 cron 01:45。改一个必须回头看另外两个，否则会出现"任务跑到巡检之后，整晚没人判定"。这三份副本都是**文本常量、没有 Python 代码引用**，由 `tests/test_budget_consistency.py` 断言 `run_cron.sh` 与两份文档的原文守着——改了数字却没改测试，测试会立刻失败。
 6. **退出码是外部契约**：0 完成/无待续/窗口外、1 一般异常、2 未登录、3 需冷启动重跑、4 未拿到 PID 锁（**不得当成功**）、124 超时被杀、130 人工中断。`run_cron.sh` 按它分流，别在 `spark.py` 里随手改。
 7. **判进程存活只能用 `src/runtime_lock.pid_alive()`**。`os.kill(pid, 0)` 在 POSIX 上只是探活，在 **Windows 上会 `TerminateProcess` 掉目标进程**（sig 参数被忽略）——2026-11-19 就是这么把 pytest 自己杀掉的，同一行代码在生产上的含义是「第二个实例杀掉第一个实例」而不是「拒绝启动」。PID 互斥、陈旧锁接管、`SPARK_SKIP_PID_LOCK` 豁免全在 `src/runtime_lock.py` 里，不要往别处复制。

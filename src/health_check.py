@@ -83,7 +83,9 @@ _COMPLETE_MARK = "完成:"
 _NO_PENDING_MARK = "没有需要续火花的好友"
 _COMPLETE_RE = re.compile(r"发送\s*(\d+)\s*个\s*/\s*失败\s*(\d+)\s*个")
 _ACCOUNT_RE = re.compile(r"账号\s+(\S+)\s+完成:")
-_FAIL_NAME_RE = re.compile(r"【(.+?)】处理失败")
+# 2026-12-18: 也算上「发送状态未确认」(unconfirmed) —— 它是可能已发出但没证实, 同样
+# 要人工确认, 体检的漏发名单里得点名。旧写法只认「处理失败」, 这类好友从名单里消失。
+_FAIL_NAME_RE = re.compile(r"【(.+?)】(?:处理失败|发送未确认成功|发送状态未确认)")
 # 另外两种合法收尾(多账号下每种都算"该账号跑完了"):
 #   无待续: 今日(2026-10-04)没有需要续火花的好友, 账号 main 结束
 #   明确跳过: 【账号 main 未配置 account/password 且无登录态, 跳过】

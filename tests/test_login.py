@@ -108,7 +108,11 @@ class TestLoginPageNotMisjudgedAsLoggedIn(unittest.TestCase):
 
 
 class TestWaitForContentBeforeDetect(unittest.TestCase):
-    """骨架阶段不得判定 —— 必须先等页面出现实质内容。"""
+    """骨架阶段不得判定 —— 必须先等页面出现实质内容。
+
+    2026-12-18: 就绪探针从 innerText 换成 textContent 长度(int, 不触发布局,
+    板端 innerText 单次 0.2-0.4s x 24 轮白烧 ~10s)。测试改为数探针长度调用的次数。
+    """
 
     def test_waits_until_content_then_detects_login_page(self):
         page = MagicMock()
@@ -120,10 +124,12 @@ class TestWaitForContentBeforeDetect(unittest.TestCase):
         calls = {"n": 0}
 
         def _eval(script: str):
-            if "innerText" in script:
+            if "cloneNode(true)" in script:
                 i = min(calls["n"], len(texts) - 1)
                 calls["n"] += 1
-                return texts[i]
+                return len(texts[i])
+            if "innerText" in script:
+                return texts[-1]
             if "textContent" in script:
                 return texts[-1]
             return ""
@@ -132,7 +138,7 @@ class TestWaitForContentBeforeDetect(unittest.TestCase):
         page.context.cookies.return_value = [{"name": "sessionid", "value": "x"}]
         with patch.object(login, "_any", return_value=False):
             self.assertFalse(login.is_logged_in(page))
-        self.assertGreaterEqual(calls["n"], 2, "应至少读取两次文本(等待内容)")
+        self.assertGreaterEqual(calls["n"], 2, "骨架文本不足时应继续轮询等待实质内容")
 
 
 class TestPasswordLoginSlowRender(unittest.TestCase):

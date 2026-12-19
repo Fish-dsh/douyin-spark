@@ -102,9 +102,28 @@ class _ProcessFriendSetup(unittest.TestCase):
     def setUp(self):
         self.page = MagicMock()
 
-    def invoke(self, *, sent, okc, identity_ok=True, cv_ok=False):
-        stickers = (False, "未找到表情按钮")
-        confirmed = (okc, "确认结果")
+    def invoke(
+        self,
+        *,
+        sent,
+        okc,
+        identity_ok=True,
+        cv_ok=False,
+        sticker=(False, "未找到表情按钮"),
+        confirm_detail="确认结果",
+        sticker_status=None,
+        confirm_status=None,
+    ):
+        stickers = (
+            sender_mod.SendResult(sticker[0], sticker[1], sticker_status)
+            if sticker_status
+            else sticker
+        )
+        confirmed = (
+            sender_mod.SendResult(okc, confirm_detail, confirm_status)
+            if confirm_status
+            else (okc, confirm_detail)
+        )
         events: list[tuple[tuple[str, ...], dict]] = []
         with (
             patch("src.scheduler.wait_chat_ui", return_value=True),
@@ -195,6 +214,142 @@ class TestProcessFriendGuards(_ProcessFriendSetup):
             a[2] for a, _ in events if len(a) >= 3 and a[:2] == ("text", "send")
         ]
         self.assertEqual(send_events, ["failed"], "视觉兜底不补发 text/send 成功事件")
+
+
+class TestUncertainSendStopsFallback(_ProcessFriendSetup):
+    """结果不确定时停手: 面部/文字已经可能发出, 再兜底就是双发(2026-12-18 现场)。
+
+    板端实测: 表情面板关了但气泡计数没动 → 判未发送 → 文字兜底 → 实际是表情已发;
+    Enter 已发出但 5 拍确认都读不到新气泡 → 视觉兜底又点了一次 → 两条一样的「续火花」。
+    """
+
+    def test_sticker_closed_panel_without_evidence_skips_text_fallback(self):
+        result, send, confirm, cv, _ = self.invoke(
+            sent=False,
+            okc=False,
+            sticker=(
+                False,
+                "表情面板已关闭但无任何新增(数量仍 111, 尾部仍 ''), 判未发送",
+            ),
+        )
+
+        self.assertEqual(result, ("unconfirmed", False))
+        send.assert_not_called()
+        confirm.assert_not_called()
+        cv.assert_not_called()
+
+    def test_sticker_panel_still_open_skips_text_fallback(self):
+        result, send, _, _, _ = self.invoke(
+            sent=False,
+            okc=False,
+            sticker=(False, "表情面板未关闭, 发送可能失败 (最新消息 '')"),
+        )
+
+        self.assertEqual(result, ("unconfirmed", False))
+        send.assert_not_called()
+
+    def test_sticker_hard_failure_still_falls_back_to_text(self):
+        """明确没发(未找到表情按钮)时文字兜底必须保留。"""
+        result, send, _, _, _ = self.invoke(sent=True, okc=True)
+
+        self.assertEqual(result, ("ok", True))
+        send.assert_called_once()
+
+    def test_sticker_status_uncertain_stops_even_without_keywords(self):
+        """状态码优先: 说明里没有任何中文关键词, status=uncertain 也必须停手。"""
+        result, send, confirm, cv, _ = self.invoke(
+            sent=False,
+            okc=False,
+            sticker=(False, "面板关掉了"),
+            sticker_status="uncertain",
+        )
+
+        self.assertEqual(result, ("unconfirmed", False))
+        send.assert_not_called()
+        confirm.assert_not_called()
+        cv.assert_not_called()
+
+    def test_sticker_status_not_sent_falls_back_even_with_keywords(self):
+        """状态码优先: status=not_sent 时, 说明里撞词也不拦文字兜底。"""
+        result, send, _, _, _ = self.invoke(
+            sent=True,
+            okc=True,
+            sticker=(False, "发送可能失败(旧措辞)"),
+            sticker_status="not_sent",
+        )
+
+        self.assertEqual(result, ("ok", True))
+        send.assert_called_once()
+
+    def test_confirm_status_uncertain_stops_even_without_keywords(self):
+        result, _, confirm, cv, _ = self.invoke(
+            sent=True,
+            okc=False,
+            confirm_detail="没看到新气泡",
+            confirm_status="uncertain",
+        )
+
+        self.assertEqual(result, ("unconfirmed", False))
+        confirm.assert_called_once()
+        cv.assert_not_called()
+
+    def test_confirm_status_not_sent_allows_cv_even_with_empty_box_words(self):
+        result, _, _, cv, _ = self.invoke(
+            sent=True,
+            okc=False,
+            confirm_detail="未能确认发送 (旧措辞, 输入框已空)",
+            confirm_status="not_sent",
+            cv_ok=True,
+        )
+
+        self.assertEqual(result, ("ok", True))
+        cv.assert_called_once()
+
+    def test_confirm_failed_with_empty_box_skips_cv_fallback(self):
+        result, _, confirm, cv, _ = self.invoke(
+            sent=True,
+            okc=False,
+            confirm_detail=(
+                "未能确认发送 (无任何新增(数量仍 119, 尾部仍 ''), "
+                "最新消息: '(空)', 输入框已空)"
+            ),
+        )
+
+        self.assertEqual(result, ("unconfirmed", False))
+        confirm.assert_called_once()
+        cv.assert_not_called()
+
+
+class TestSendPhaseUnconfirmedNotRetried(unittest.TestCase):
+    def test_unconfirmed_counts_as_fail_but_never_rescanned_or_healed(self):
+        state = {"date": "2026-12-18", "sent": []}
+        process = MagicMock(return_value=("unconfirmed", False))
+        with (
+            patch("src.scheduler.open_session") as mock_open,
+            patch("src.scheduler.process_friend", process),
+            patch("src.scheduler.self_heal", return_value=True) as mock_heal,
+            patch("src.scheduler.save_session_state"),
+            patch("src.scheduler.close_session"),
+            patch("src.scheduler.free_page_memory"),
+            patch("src.scheduler.memory_report"),
+            patch("src.scheduler.available_mb", return_value=2048),
+            patch("src.scheduler.write_state") as mock_write,
+        ):
+            mock_open.return_value = (MagicMock(), MagicMock(), MagicMock())
+            ok, fail, failed, skipped, halted = _send_phase(
+                None,
+                {"browser_reuse": False},
+                {"name": "main"},
+                state,
+                ["A"],
+                False,
+            )
+
+        self.assertEqual((ok, fail, failed, skipped, halted), (0, 1, [], ["A"], False))
+        self.assertEqual(process.call_count, 1, "不确定不能重试(会双发)")
+        mock_heal.assert_not_called()
+        mock_write.assert_not_called()
+        self.assertEqual(state["sent"], [])
 
 
 class TestSendPhaseSkipsAlreadySent(unittest.TestCase):

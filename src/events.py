@@ -4,7 +4,7 @@
     spark.log 是 health_check.py 的**输入**,它靠中文行(「==== 账号 X 完成」/
     「收尾」)判断当日是否收尾。往里塞 JSONL 会污染那个解析器,等于拿日志格式
     去赌一个老解析器。事件流因此单独落 runtime/events.jsonl,
-    由 tools/strat_stats.py 与 src/weekly_report.py 消费。
+    由 tools/strat_stats.py 消费。
 
 三条设计约束(外部评审两轮之后定下来的):
     1. 写事件**绝不允许**影响发送主流程:任何异常都被吞掉,连目录不可写也算。
@@ -96,73 +96,3 @@ def emit(
             f.flush()
     except Exception:  # 事件写失败绝不阻断发送
         pass
-
-
-def layer_stats(rows: list[dict]) -> dict[str, dict[str, int]]:
-    """按层统计"贡献账单" —— 四个指标都是外部评审点名要的。
-
-    为什么要 unique_recovery 而不只是"成功次数": 某一层"成功过 N 次"完全可能
-    是因为上一层本来就会成功(它只是跟着跑了一遍)。只有「前序全失败、仅它成功」
-    才算独有贡献, 这条链路靠 parent_attempt_id 还原。
-
-    false_positive: 同一次 attempt 先报 ok、后续验证又判否 —— 那是谎报, 比失败更坏。
-    """
-    by_attempt: dict[str, list[dict]] = {}
-    for rec in rows:
-        aid = str(rec.get("attempt_id") or "")
-        if aid:
-            by_attempt.setdefault(aid, []).append(rec)
-
-    stats: dict[str, dict[str, int]] = {}
-
-    def bucket(layer: str) -> dict[str, int]:
-        return stats.setdefault(
-            layer,
-            {
-                "attempts": 0,
-                "verified_success": 0,
-                "unique_recovery": 0,
-                "false_positive": 0,
-            },
-        )
-
-    for rec in rows:
-        layer = str(rec.get("layer") or "?")
-        b = bucket(layer)
-        b["attempts"] += 1
-        if rec.get("verified") is True:
-            b["verified_success"] += 1
-            parent = str(rec.get("parent_attempt_id") or "")
-            if parent and parent in by_attempt:
-                parent_rows = by_attempt[parent]
-                if all(
-                    r.get("verified") is not True and r.get("result") != "ok"
-                    for r in parent_rows
-                ):
-                    b["unique_recovery"] += 1
-        if rec.get("result") == "ok":
-            later = by_attempt.get(str(rec.get("attempt_id") or ""), [])
-            idx = later.index(rec)
-            if any(r.get("verified") is False for r in later[idx + 1 :]):
-                b["false_positive"] += 1
-    return stats
-
-
-def read_events(limit: int | None = None) -> list[dict]:
-    """读回事件(容错:坏行跳过)。周报/统计脚本用。"""
-    out: list[dict] = []
-    try:
-        with EVENTS_FILE.open(encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    out.append(json.loads(line))
-                except ValueError:
-                    continue
-    except OSError:
-        return []
-    if limit is not None:
-        return out[-limit:]
-    return out

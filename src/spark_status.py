@@ -21,7 +21,7 @@ import time
 
 from logutil import log
 
-from . import perf, vision
+from . import perf
 
 
 class SparkDiscoveryError(Exception):
@@ -357,31 +357,10 @@ def _run_discover(page) -> list[dict]:
     return list(seen.values())
 
 
-def _vision_discover(page) -> list[dict]:
-    """视觉兜底: 四条 DOM 策略全失效时, 用模型粗定位 + DOM 取证找回会话行。
-
-    返回视觉/DOM 共同确认的行(真实昵称由 DOM 回填); 未启用/失败返回 `[]`,
-    由调用方决定是否抛出 SparkDiscoveryError(绝不吞掉这个信号)。
-    """
-    if not vision.vision_enabled():
-        log("[spark] 视觉兜底未启用, 跳过")
-        return []
-    rows = vision.locate_rows(page)
-    if not rows:
-        log("[spark] 视觉兜底未取得候选行, 回落原策略")
-        return []
-    log(
-        "[spark] 视觉兜底取得 "
-        f"{len(rows)} 行: {', '.join(str(r.get('name')) for r in rows)}"
-    )
-    return rows
-
-
 def discover_friends_with_spark(page) -> list[dict]:
     all_items: dict[str, dict] = {}
     _wait_for_streaks(page)
     max_scrolls = 20
-    used_vision = False
 
     try:
         items = _run_discover(page)
@@ -389,23 +368,15 @@ def discover_friends_with_spark(page) -> list[dict]:
             if item.get("hasStreak") or item.get("isPinned"):
                 all_items[item["name"]] = item
     except SparkDiscoveryError:
-        # 四条 DOM 策略全失效(疑似改版): 先试视觉兜底; 拿到带火花的行才继续,
-        # 否则如实抛出 —— 视觉只找到行、行内却无火花时也不能假装"发现 0 个"。
-        items = _vision_discover(page)
-        for item in items:
-            if item.get("hasStreak") or item.get("isPinned"):
-                all_items[item["name"]] = item
-        if not all_items:
-            raise
-        used_vision = True
+        # 四条 DOM 策略全失效(疑似改版): 如实抛出, 交调用方走恢复策略/告警。
+        raise
     except Exception as exc:
         log(f"[spark] 初始扫描火花失败: {exc}")
         return []
 
-    # 视觉只覆盖当前视口(且已无类名可复用), 故走视觉时不再滚动补扫
     # 停止条件是「滚到底」而非「本轮无新增火花好友」: 列表中段连续若干排无火花
     # 是常态, 按无新增即停会漏掉更下面待续的好友(2026-10-07 『好友E』漏检)。
-    for scroll_pass in range(0 if used_vision else max_scrolls):
+    for scroll_pass in range(max_scrolls):
         try:
             scrolled = page.evaluate(_JS_SCROLL_LIST)
             if not scrolled:

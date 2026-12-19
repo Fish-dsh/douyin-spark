@@ -76,7 +76,6 @@ _resolve_chromium()
 
 STORAGE = "storage.json"
 
-BASE_URL = "https://www.douyin.com/"
 STORAGE_PATH = RUNTIME_DIR / STORAGE
 
 # 登录弹层候选选择器, 任一可见即认为处于未登录状态。
@@ -145,13 +144,26 @@ def _body_text(page: Page, limit: int = 400) -> str:
 _CONTENT_MIN_CHARS = 80
 
 
+# 就绪探针(int, 不触发布局): innerText 会强制样式/布局, 板端实测单次 0.2-0.4s,
+# 24 轮轮询白烧 ~10s(2026-12-18)。textContent 是纯 DOM 文本读取, 便宜两个数量级。
+# 2026-12-18 review: 要先克隆 body 去掉 script/style/noscript 再数 —— 抖音页面里
+# <script> 的内联 JSON/代码文本动辄上万字符, 直接数 textContent 会让骨架阶段一上来
+# 就「已就绪」, 80 字闸门形同虚设。克隆出来的是游离节点, 不触发布局、不改活页面。
+_JS_BODY_LEN = """() => {
+    if (!document.body) return 0;
+    const clone = document.body.cloneNode(true);
+    clone.querySelectorAll('script, style, noscript').forEach(n => n.remove());
+    return (clone.textContent || '').length;
+}"""
+
+
 def _wait_for_content(page: Page) -> None:
     """等待页面渲染出实质内容; 超时即返回(不阻塞, 交由后续判定兜底)。"""
     # 上限与轮询间隔跟性能档位走(板端 12s/500ms, 桌面档 6s/250ms)。
     _poll = max(1, perf.ms("login_poll_ms"))
     for _ in range(max(1, perf.ms("login_content_ms") // _poll)):
         try:
-            if len(_body_text(page, 4000)) >= _CONTENT_MIN_CHARS:
+            if int(page.evaluate(_JS_BODY_LEN) or 0) >= _CONTENT_MIN_CHARS:
                 return
         except Exception:
             return
@@ -170,16 +182,6 @@ def _raw_text(page: Page, limit: int = 4000) -> str:
     try:
         text = page.evaluate("() => document.body.textContent") or ""
         return " ".join(str(text).split())[:limit] if text else ""
-    except Exception:
-        return ""
-
-
-def _panel_text(page: Page, limit: int = 200) -> str:
-    area = page.query_selector("#login-panel") or page.query_selector("#login")
-    if not area:
-        return ""
-    try:
-        return " ".join(area.inner_text().split())[:limit]
     except Exception:
         return ""
 
@@ -224,14 +226,14 @@ def is_logged_in(page: Page, quick: bool = False) -> bool:
     user_hit = _any(page, USER_INFO_SELECTORS)
     cookies = _session_cookies(page)
 
-    snippet = _body_text(page, 600)
-    text_hit = any(m in snippet for m in LOGIN_TEXT_MARKS)
+    # textContent 先查(纯 DOM 读, 不触发布局): 它包含隐藏/未展开的登录面板文案,
+    # 命中即可直接判未登录, 省掉 innerText 的那次强制布局(板端 0.2-0.4s)。
+    text_hit = any(m in _raw_text(page) for m in LOGIN_TEXT_MARKS)
     if not text_hit:
-        # innerText 看不到隐藏/未展开的登录面板; 用 textContent 复核一次
-        raw_snippet = _raw_text(page)
-        if any(m in raw_snippet for m in LOGIN_TEXT_MARKS):
-            text_hit = True
-            _log("[detect] innerText 未含登录文案, 但 textContent 命中 -> 判为登录页")
+        snippet = _body_text(page, 600)
+        text_hit = any(m in snippet for m in LOGIN_TEXT_MARKS)
+    else:
+        snippet = ""
 
     _log(
         f"[detect] url={url} | login_panel={panel_hit} | qrcode={qr_hit} "
@@ -358,17 +360,6 @@ def restore_state(
     # 所有 context 的统一出口: 注入自动化特征伪装(见 stealth 模块, 2026-10-05)
     apply_stealth(context)
     return context
-
-
-def _open_home(page: Page) -> None:
-    try:
-        page.goto(
-            BASE_URL, wait_until="domcontentloaded", timeout=perf.ms("page_dom_ms")
-        )
-        _log("[page] 已打开 https://www.douyin.com/")
-    except Exception as exc:
-        _log(f"[page] 打开首页失败: {exc}")
-        sys.exit(1)
 
 
 def _open_chat(page: Page) -> None:

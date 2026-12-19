@@ -22,7 +22,7 @@
 | 视口 | **800×600** | `src/login.py:343` 写死。几何点击的坐标、CV 的 ROI 全按它算, 换分辨率等于全偏 |
 | 模式 | 有头 + Xvfb | 无头会被抖音拦, 弱机渲染也容易挂死 |
 | 语言 | `zh-CN` | 下面一半锚点是中文文案（"续火花" "发送" "登录"）, 换语言全废 |
-| 缩放 | 100% | 截图 `scale="css"` 让 1 图像像素 = 1 CSS 像素（`src/vision.py:280`） |
+| 缩放 | 100% | 1 图像像素 = 1 CSS 像素（页面视口 800x600、未设 deviceScaleFactor） |
 
 ---
 
@@ -70,10 +70,9 @@
 
 | 症状（grep 这个） | 位置 | 现在锚的是 | 改法 |
 | --- | --- | --- | --- |
-| 好友找不到, 该好友跳过 | `src/sender.py:939-946` | 三策略: `get_by_text(name, exact=True)` → `xpath=//*[text()=name]` → `[title=name]` / `[data-name=name]` | 名字匹配是精确的。抖音给昵称加后缀（如粉丝数）就会全灭 |
-| 同上 | `src/sender.py:1093-1110` | 合成事件点击: 叶子 `innerText === name`, 行高 40~180、宽 ≥200, 再依次发 `pointerover/pointerdown/mousedown/…/click` | 事件序列少一个, 面板就不挂载。行高限制跟着 UI 改 |
-| 上面全不中 | `src/vision.py` | 视觉兜底（见第 8 节） | 先修前两条, 视觉是最后一道 |
-| 身份核对冲突, 拦截发送 | `src/sender.py:989-1012` | 输入框 `[contenteditable="true"]` → 取最大的面板祖先（宽比 0.4~0.9）→ 面板内叶子文本含昵称 | **读不到就放行**（宁可发出去也不断火）。布局改了会让这道闸门形同不存在 |
+| 好友找不到, 该好友跳过 | `src/sender.py:956-1016` | 三策略: `get_by_text(name, exact=True)` → `xpath=//*[text()=name]` → `[title=name]` / `[data-name=name]` | 名字匹配是精确的。抖音给昵称加后缀（如粉丝数）就会全灭 |
+| 同上 | `src/sender.py:1127-1149` | 合成事件点击: 叶子 `innerText === name`, 行高 40~180、宽 ≥200, 再依次发 `pointerover/pointerdown/mousedown/…/click` | 事件序列少一个, 面板就不挂载。行高限制跟着 UI 改 |
+| 身份核对冲突, 拦截发送 | `src/sender.py:1018-1053` | 输入框 `[contenteditable="true"]` → 取最大的面板祖先（宽比 0.4~0.9）→ 面板内叶子文本含昵称 | **读不到就放行**（宁可发出去也不断火）。布局改了会让这道闸门形同不存在 |
 | 会话打开了但发错人 | 同上 | 上面那条的 `unreadable` 分支 | 若频繁出现, 说明面板祖先的宽比范围不再命中 |
 
 ## 5. 输入框与发送键
@@ -92,10 +91,11 @@
 
 | 症状（grep 这个） | 位置 | 现在锚的是 | 改法 |
 | --- | --- | --- | --- |
-| 尾部证据不可读 | `src/sender.py:217-231` | 消息列表 4 条类名 + 几何兜底（`overflowY` 可滚、高 ≥200、在右半屏） | **全灭 = 判据降级 = 可能假成功**, 优先级最高的锚点之一 |
-| 消息列表读不到气泡 | `src/sender.py:247-250` | 气泡 `messageMessageBox` / `MessageBox` / `bubble` 族 + 子节点 `innerText` 兜底 | 数到 0 个就退回"输入框已清空"这种弱证据 |
-| 表情发出去判不出 | `src/sender.py:236-238` | 气泡 `img[alt]` / `img[title]` | 表情气泡没有 alt 时只能靠"面板已关闭"判成功 |
-| 好友回了同样的表情, 被当我方发出 | `src/sender.py:279-292` `705-706` | 最后气泡中心在列表右半侧 + 尾部窗口是否移动 | 我方/对方靠左右半侧区分, 已知局限。**别当硬判据** |
+| 尾部证据不可读 | `src/sender.py:217-232` | 消息列表 4 条类名 + 几何兜底（`overflowY` 可滚、高 ≥200、在右半屏） | **全灭 = 判据降级 = 可能假成功**, 优先级最高的锚点之一 |
+| 消息列表读不到气泡 | `src/sender.py:261-275` | **真实行 `div[data-message-server-id]`**（2026-12-18 板端实测）；没有才退回 `messageMessageBox` / `MessageBox` / `bubble`（去嵌套，`264-269`）再 `list.children`。**最新一条 = 垂直位置最靠下的行**（板端 DOM 是 index 0 最新，旧代码取末尾拿到的是最老一条，`last` 恒 `''` 就是这么来的） | 数到 0 个就退回"输入框已清空"这种弱证据；`data-message-server-id` 没了就退回旧类名（计数会重复 +10~12，只能当弱证据） |
+| 表情发出去判不出 | `src/sender.py:236-248` | 气泡 `img[alt]` / `img[title]`；**表情气泡是 `img.MessageItemEmojiimage`，alt/title 都是空**，改用 `src` 里的 `im-resource/<资源id>` 认（续火花固定 `1687263281313`），记作 `表情:<id>` | 资源 id 换了（抖音换图）就只认到 `im-resource` 前缀，判不出是哪个表情；仍可靠「面板已关闭」判成功 |
+| 好友回了同样的表情, 被当我方发出 | `src/sender.py:298-322` `705-706` | 最后气泡中心在列表右半侧 + 尾部窗口是否移动 | 我方/对方靠左右半侧区分, 已知局限。**别当硬判据** |
+| 文字发出去了但确认说没确认 | `src/sender.py:715-733` `760-922` `895-902` | `confirm_send` 返回 `SendResult(ok, detail, status)`；末轮无证据且输入框已空（`last_empty`）→ `status='uncertain'`，同时失败说明带 `", 输入框已空"` 后缀 | 调度层**优先读 `result.status == 'uncertain'`** 判「可能已发出」→ `unconfirmed`，**不再视觉兜底、不再补扫**（无 status 的旧元组才回落到 `"输入框已空" in detail` 这个中文子串）；这是 12-18 双发的第二道口子。
 
 ## 7. 表情面板 — 五环链条, 断一环只降级不报错
 
@@ -103,24 +103,21 @@
 
 | 症状（grep 这个） | 位置 | 现在锚的是 | 改法 |
 | --- | --- | --- | --- |
-| 表情面板未打开 | `src/sender.py:1140-1146` | `[title]` / `[aria-label]` / `[data-e2e]` 里匹配 `表情|emoji` | 标签改英文别的词就漏, 落下一环 |
-| 同上 | `src/sender.py:1154-1158` | 类名 `[class*="iconAction"]`, 尺寸 12~48, 排除 `upload|file|publish` | **板端实测唯一活路**。类名改 → 落像素启发 → 常点偏到上传键 |
-| 同上 | `src/sender.py:1167` | 像素启发: `\|r.y - ir.y\| < 60` 且 `r.x > ir.right - 5` 且宽 12~48 | 工具栏移位就点空 |
-| 表情面板中未找到『续火花』 | `src/sender.py:1181-1194` | 面板 `emojiPanel`/`stickerPanel`/`data-e2e*='emoji'`; 项 `emojiItem:not([Desc])`; 项名 `innerText` 含 `name` | **表情改名 = 表情层成功率直接 0**, 只降级到文字。名字来自 `SEND_STICKER`（`src/config.py:47`, 默认"续火花"） |
-| 表情面板未关闭, 发送可能失败 | `src/sender.py:1220-1239` | 面板可见 = 宽高 >100, 或可见项 ≥8 | 面板不再自动关 → 会再打一条文字, 变成重复消息 |
-| 表情面板内容未加载 | `src/sender.py:1284-1286` | `emojiItem` / `stickerItem` 可见 | 超时就走文字 |
+| 表情面板未打开 | `src/sender.py:1176-1186` | `[title]` / `[aria-label]` / `[data-e2e]` 里匹配 `表情|emoji` | 标签改英文别的词就漏, 落下一环 |
+| 同上 | `src/sender.py:1190-1198` | 类名 `[class*="iconAction"]`, 尺寸 12~48, 排除 `upload|file|publish` | **板端实测唯一活路**。类名改 → 落像素启发 → 常点偏到上传键 |
+| 同上 | `src/sender.py:1199-1212` | 像素启发: `\|r.y - ir.y\| < 60` 且 `r.x > ir.right - 5` 且宽 12~48 | 工具栏移位就点空 |
+| 面板点击后 6s 没弹出来 | `src/sender.py:1323-1394` | 同一次 `_open_sticker_panel` 里**重新找按钮再点一次**（每趟各跑一份 `panel_open_ms` 轮询预算、最坏 `2×`；第二趟点击前先回查一次 `_JS_PANEL_VISIBLE`，面板已弹就不再点；每趟日志/事件带 `try: 1|2`） | 板端实测会话第一趟常有「点了按钮、面板没出现」（工具栏刚挂载，点击早于监听器挂上）。面板没弹出 = 一条都没发，重试安全；旧逻辑直接退文字兜底，文字 Enter 又被迟到的面板拦下 → 整晚白跑。只重试「面板没打开」：`未找到表情按钮` 重试也没用，`表情面板内容未加载` 时面板已经开了，离开会把它关掉 |
+| 表情面板中未找到『续火花』 | `src/sender.py:1216-1231` | 面板 `emojiPanel`/`stickerPanel`/`data-e2e*='emoji'`; 项 `emojiItem:not([Desc])`; 项名 `innerText` 含 `name` | **表情改名 = 表情层成功率直接 0**, 只降级到文字。名字来自 `SEND_STICKER`（`src/config.py:47`, 默认"续火花"） |
+| 表情面板未关闭, 发送可能失败 | `src/sender.py:1280-1301` | 面板可见 = 宽高 >100, 或可见项 ≥8 | 这条和「表情面板已关闭但无任何新增, 判未发送」都归为**不确定**（`send_sticker` 返回 `SendResult(..., status='uncertain')`）：调度层 `src/scheduler.py:520-528` 读 `status`、只记日志、**不再文字兜底**，状态返回 `unconfirmed`（不补扫、不重试、待人工看）。**别把它改回「失败→发文字」**，那正是表情+文字双发的来源 |
+| 表情面板内容未加载 | `src/sender.py:1346-1350` | `emojiItem` / `stickerItem` 可见 | 超时就走文字 |
 
-## 8. 视觉兜底 — 不认 DOM, 只认像素
+## 8. 红按钮兜底（vision_cv）— 不认 DOM, 只认像素
 
 | 症状（grep 这个） | 位置 | 现在锚的是 | 改法 |
 | --- | --- | --- | --- |
-| 模型点位全错 / 取证 0 行 | `src/vision.py:71-77` | 提示词里的版式描述（"左侧是会话列表…只有火花图标保持原样"） | 页面版式变了先改这段描述, 模型按它找 |
-| 昵称没打码就外发 | `src/vision.py:83` | `const limitX = vw * 0.45`（左栏比例） | 左栏变宽就要调大, 否则遮不住 |
-| 火花图标被遮罩盖住 | `src/vision.py:98` | 脱敏时保留 `/(flame|fire|streak|spark)/i` 的图标 | 与策略 4 的关键词同源, 一起改 |
-| 取证取不到行 | `src/vision.py:139-168` | 行高 28~140、宽 ≥140、左栏 `left <= vw*0.45`、首行即昵称 | 首行变成时间戳（"昨天 20:31"）昵称就读错, 好在点前还有身份核对挡一次 |
-| 放弃视觉抢救 / 输入框不可见 | `src/sender.py:1436-1441` | 输入框 `getBoundingClientRect()` 算 ROI | ROI 为空就没得救 |
+| 放弃视觉抢救 / 输入框不可见 | `src/sender.py:1569-1572` | 输入框 `getBoundingClientRect()` 算 ROI | ROI 为空就没得救 |
 | ROI 内未找到红色↑按钮 | `src/vision_cv.py:31-35` `74-97` | 面积 200~5000、圆形度 ≥0.7、宽高比 0.8~1.25、HSV 红双区间 `(0,120,120)`~`(10,…)` + `(170,…)`~`(180,…)` | **跨 0° 必须两个区间**。按钮改主题色（非红）就整层失效 |
-| 同上 | `src/sender.py:1523-1530` | 等按钮由灰变红（`perf.btn_ready_ms`）, ROI = 输入框右侧条带 | 等待不够按钮还灰 → 找不到 |
+| 同上 | `src/sender.py:1585-1593` | 等按钮由灰变红（`perf.btn_ready_ms`）, ROI = 输入框右侧条带 | 等待不够按钮还灰 → 找不到 |
 
 ## 9. 错误分类 — 锚的是我们自己的日志文案, 不是页面
 

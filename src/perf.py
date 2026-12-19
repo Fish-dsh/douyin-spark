@@ -97,9 +97,6 @@ _SPECS: dict[str, dict[str, object]] = {
         "streak_wait_ms": 20000,  # 火花图标出现
         "streak_poll_ms": 1000,  # 火花图标轮询间隔
         "streak_scan_ms": 60000,
-        # —— 视觉兜底 ——
-        "vision_budget_ms": 45000,
-        "vision_http_ms": 20000,
         "screenshot_ms": 15000,
         # —— 拟人节奏(好友之间的随机停顿, 毫秒) ——
         "send_gap_ms": (500, 1200),
@@ -153,8 +150,6 @@ _SPECS: dict[str, dict[str, object]] = {
         "streak_wait_ms": 15000,
         "streak_poll_ms": 700,
         "streak_scan_ms": 40000,
-        "vision_budget_ms": 30000,
-        "vision_http_ms": 15000,
         "screenshot_ms": 12000,
         "send_gap_ms": (400, 1000),
     },
@@ -207,8 +202,6 @@ _SPECS: dict[str, dict[str, object]] = {
         "streak_wait_ms": 12000,
         "streak_poll_ms": 500,
         "streak_scan_ms": 30000,
-        "vision_budget_ms": 20000,
-        "vision_http_ms": 10000,
         "screenshot_ms": 10000,
         "send_gap_ms": (300, 800),
     },
@@ -265,8 +258,6 @@ _BOUNDS: dict[str, tuple[int, int]] = {
     "streak_wait_ms": (2000, 120000),
     "streak_poll_ms": (100, 5000),
     "streak_scan_ms": (5000, 300000),
-    "vision_budget_ms": (5000, 180000),
-    "vision_http_ms": (3000, 60000),
     "screenshot_ms": (3000, 60000),
 }
 

@@ -93,7 +93,10 @@ if command -v Xvfb >/dev/null 2>&1; then
   if pgrep -f "Xvfb :99" >/dev/null 2>&1 || pgrep -f "Xvfb.*:99" >/dev/null 2>&1; then
     ok "Xvfb :99 正在跑"
   else
-    warn "Xvfb 装了但 :99 没在跑 —— 起来: sudo Xvfb :99 -screen 0 1280x800x24 &(生产用 systemd unit, 见 docs/deployment.md)"
+    # 分辨率必须与 deploy/xvfb.service 一致(800x600): login.py 的 viewport 与
+    # vision_cv.py 的模板都按 800x600 定标, 这里教人起 1280x800 会让坐标点击和
+    # 视觉兜底一起偏。tests/test_xvfb_geometry.py 守着这三处。
+    warn "Xvfb 装了但 :99 没在跑 —— 起来: sudo Xvfb :99 -screen 0 800x600x24 &(生产用 systemd unit, 见 docs/deployment.md)"
   fi
 else
   bad "没有 Xvfb: apt-get install -y xvfb, 再起 :99"

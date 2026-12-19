@@ -10,8 +10,6 @@
   "headless": false,
   "display": ":99",
   "self_heal": true,
-  "vision_fallback": true,
-  "vision_provider": "agnes",
   "accounts": [
     {
       "name": "main",

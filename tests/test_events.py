@@ -83,18 +83,6 @@ class TestEvents(unittest.TestCase):
         self.events.EVENTS_FILE = Path("/proc/definitely/not/writable/events.jsonl")
         self.events.emit("task", "start", "ok")  # 不抛 = 通过
 
-    def test_read_events_skips_bad_lines(self):
-        self.events.emit("task", "start", "ok")
-        with self.events.EVENTS_FILE.open("a", encoding="utf-8") as f:
-            f.write("{坏行\n")
-        self.events.emit("task", "end", "ok")
-        rows = self.events.read_events()
-        self.assertEqual(len(rows), 2)
-        self.assertEqual(rows[-1]["action"], "end")
-
-    def test_read_events_missing_file(self):
-        self.events.EVENTS_FILE = Path(self._tmp) / "nope.jsonl"
-        self.assertEqual(self.events.read_events(), [])
 
 
 class TestHeartbeatIdentity(unittest.TestCase):

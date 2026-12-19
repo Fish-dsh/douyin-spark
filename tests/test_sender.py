@@ -183,11 +183,14 @@ class TestConfirmSend(unittest.TestCase):
         self.assertTrue(ok)
         self.assertIn("确认成功", detail)
 
-    def test_confirm_success_empty_only(self):
-        self.page.evaluate.side_effect = [True, ""]
-        ok, detail = confirm_send(self.page, "续火花")
-        self.assertTrue(ok)
-        self.assertIn("输入框已清空", detail)
+    def test_confirm_empty_only_without_baseline_is_uncertain(self):
+        """2026-12-18 review: 无基线时「只剩空输入框」证不出新增 → 判不确定, 上层停手。"""
+        self.page.evaluate.side_effect = itertools.cycle([True, ""])
+        res = confirm_send(self.page, "续火花", retries=2)
+        ok, detail = res
+        self.assertFalse(ok)
+        self.assertEqual(res.status, "uncertain")
+        self.assertIn("输入框已空", detail)
 
     def test_confirm_success_match_only(self):
         self.page.evaluate.side_effect = [False, "续火花 7天"]
@@ -236,25 +239,42 @@ class TestConfirmSend(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("无任何新增", detail)
 
-    def test_shrinking_count_degrades(self):
-        """数量收缩 = 列表重渲染, 基线不可比 → 降级而非判失败。"""
+    def test_shrinking_count_with_empty_box_is_uncertain(self):
+        """数量收缩 = 基线不可比; 空框只能说明「可能已发出」→ 判不确定, 不能再点一次。"""
         page = MagicMock()
         page.evaluate.side_effect = _js_fake(
-            [_tail(2, "新尾巴", "")] * 2, box_empty=True
+            [_tail(2, "新尾巴", "")] * 6, box_empty=True
         )
-        ok, detail = confirm_send(page, "续火花", baseline=(7, "旧尾巴", "更早"))
-        self.assertTrue(ok)
-        self.assertIn("降级", detail)
+        res = confirm_send(page, "续火花", retries=2, baseline=(7, "旧尾巴", "更早"))
+        ok, detail = res
+        self.assertFalse(ok)
+        self.assertEqual(res.status, "uncertain")
         self.assertIn("收缩 7->2", detail)
+        self.assertIn("输入框已空", detail)
 
-    def test_unreadable_list_degrades_instead_of_failing(self):
-        """数量恒 0 = 列表容器没定位到 → 只能降级, 绝不能当「没发出去」(会引发重复发送)。"""
+    def test_unreadable_list_and_empty_box_is_uncertain(self):
+        """数量恒 0 + 空框: 既证不出新增、也证不出没发 → 不确定(旧版会当成功放行)。"""
         page = MagicMock()
-        page.evaluate.side_effect = _js_fake([_tail(0)] * 2, box_empty=True)
-        ok, detail = confirm_send(page, "续火花", baseline=(0, "", ""))
-        self.assertTrue(ok)
-        self.assertIn("降级", detail)
+        page.evaluate.side_effect = _js_fake([_tail(0)] * 6, box_empty=True)
+        res = confirm_send(page, "续火花", retries=2, baseline=(0, "", ""))
+        ok, detail = res
+        self.assertFalse(ok)
+        self.assertEqual(res.status, "uncertain")
         self.assertIn("数量恒 0", detail)
+        self.assertIn("输入框已空", detail)
+
+    def test_degraded_confirm_requires_text_match(self):
+        """读不到列表但尾部文案命中: 仍是降级放行(sent, 标注降级)。"""
+        page = MagicMock()
+        page.evaluate.side_effect = _js_fake(
+            [_tail(0, "续火花 NEW", "")] * 6, box_empty=False
+        )
+        res = confirm_send(page, "续火花", retries=2, baseline=(0, "", ""))
+        ok, detail = res
+        self.assertTrue(ok, detail)
+        self.assertEqual(res.status, "sent")
+        self.assertIn("降级", detail)
+        self.assertIn("最新消息包含文案", detail)
 
 
 class TestClickFriend(unittest.TestCase):
@@ -316,15 +336,56 @@ class TestSendSticker(unittest.TestCase):
         self.assertEqual(method, "未找到表情按钮")
 
     def test_panel_not_opened(self):
-        # First call: find emoji button, next 12: panel visible check (range(12))
-        self.page.evaluate.side_effect = [
-            {"x": 100, "y": 200},  # emoji button
-        ] + [False] * 12  # panel visible check x12 (放宽后的等待窗口)
+        # 两趟都放不开: 第一趟 = 找按钮 1 次 + 面板可见检查 12 次(low 档 6000/500);
+        # 第二趟开头先回查面板(False) → 再找按钮 → 面板可见再查 12 次。
+        self.page.evaluate.side_effect = (
+            [{"x": 100, "y": 200}] + [False] * 12
+            + [False] + [{"x": 100, "y": 200}] + [False] * 12
+        )
 
-        sent, method = send_sticker(self.page, "续火花")
+        res = send_sticker(self.page, "续火花")
+        sent, method = res
 
         self.assertFalse(sent)
+        self.assertEqual(res.status, "not_sent")
         self.assertEqual(method, "表情面板未打开")
+        # 面板没弹出 = 一条都没发出去, 必须连点两次按钮
+        self.assertEqual(self.page.mouse.click.call_count, 2)
+
+    def test_panel_not_opened_retries_once_and_succeeds(self):
+        """第一趟 6s 没弹出来 → 再点一次按钮 → 第二趟面板出现并发出表情(不降文字)。"""
+        tail0 = _tail(3, "昨天的话", "更早")
+        tail1 = _tail(4, "续火花", "昨天的话")
+        calls = {"visible": 0, "tail": 0, "btn": 0}
+
+        def fake(js, *args):
+            if "cleaned" in js:
+                return True
+            if "messageMessageList" in js:
+                n = calls["tail"]
+                calls["tail"] += 1
+                return tail0 if n == 0 else tail1
+            if ".test(m)" in js:
+                calls["btn"] += 1
+                return {"x": 100, "y": 200}
+            if "sticker_not_found" in js:
+                return {"x": 476, "y": 335}
+            if ">= 8) return true" in js:
+                calls["visible"] += 1
+                # 第一趟 12 次全 False; 第二趟开头那次回查(第 13 次)也 False,
+                # 第 14 次(重新点按钮后的第一拍)才 True
+                return calls["visible"] > 13
+            if ">= 8) return false" in js:
+                return True
+            raise AssertionError(f"未预期 JS: {js[:60]}")
+
+        self.page.evaluate.side_effect = fake
+        sent, method = send_sticker(self.page, "续火花")
+
+        self.assertTrue(sent, method)
+        self.assertIn("新增气泡 3->4", method)
+        self.assertEqual(calls["btn"], 2)
+        self.assertEqual(self.page.mouse.click.call_count, 3)  # 表情按钮 ×2 + 表情项
 
     def test_panel_content_not_loaded(self):
         self.page.evaluate.side_effect = [
@@ -585,25 +646,27 @@ class TestCvSendFallback(unittest.TestCase):
         cv2.circle(img, circle, 14, (0, 40, 230), -1)
         return cv2.imencode(".png", img)[1].tobytes()
 
-    def _eval(self, identity_ok=True):
+    def _eval(self, identity_ok=True, tails=None):
         identity = {
             "box": True,
             "hits": 1 if identity_ok else 0,
             "panel_len": 300,
             "top_texts": ["测试好友"],
         }
+        rest = list(tails if tails is not None else [_tail(3, "续火花", ""), _tail(4, "续火花", "")])
+        last = rest[-1] if rest else _tail(0)
 
         def fake(js, *args):
             if "panel_len" in js:  # _JS_CHAT_IDENTITY(也含 innerWidth, 必须先判)
                 return identity
+            if "messageMessageList" in js:  # _JS_MSG_TAIL 也含 innerWidth, 必须先判
+                return rest.pop(0) if rest else last
             if "innerWidth" in js:
                 return self.er
             if "inputType" in js:
                 return True
             if "cleaned" in js:
                 return True
-            if "messageMessageList" in js:
-                return "续火花"
             raise AssertionError(f"未预期 JS: {js[:60]}")
 
         return fake

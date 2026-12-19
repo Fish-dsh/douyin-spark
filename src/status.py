@@ -22,7 +22,9 @@ from . import weekly_report
 from .config import CONFIG_FILE, RUNTIME_DIR
 
 _LOOKBACK_DAYS = 7
-_FAIL_RE = re.compile(r"【([^】]{1,40})】(处理失败|发送未确认成功)")
+# 2026-12-18: 补认 unconfirmed 行(`【x】发送状态未确认(可能已发出), 不补扫不重试`) ——
+# 旧正则只有「处理失败|发送未确认成功」, 这类行在 --status 里既不进 failures 也不给建议。
+_FAIL_RE = re.compile(r"【([^】]{1,40})】(处理失败|发送未确认成功|发送状态未确认)")
 _REASON_RE = re.compile(r"[(（]([^()（）]{2,60})[)）]")
 _TIMING_RE = re.compile(r"\[timing\] 本次运行总耗时\s*(\S+)")
 
@@ -86,7 +88,7 @@ def _detail(night: date) -> tuple[list[dict], str]:
             if (friend, text) in seen:
                 continue
             seen.add((friend, text))
-            fails.append({"friend": friend, "reason": text})
+            fails.append({"friend": friend, "reason": text, "kind": kind})
     return fails, timing
 
 
@@ -127,7 +129,10 @@ def _heartbeat(now: datetime) -> dict | None:
 def _advice(fails: list[dict]) -> list[str]:
     out: list[str] = []
     for key, tip in _ADVICE:
-        if any(key in f["reason"] for f in fails) and tip not in out:
+        if (
+            any(key in f["reason"] or key in f.get("kind", "") for f in fails)
+            and tip not in out
+        ):
             out.append(tip)
     return out
 
