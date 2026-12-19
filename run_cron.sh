@@ -12,6 +12,8 @@ export DISPLAY="${SPARK_DISPLAY:-:99}"
 # 挡住 config.json / SPARK_PERF_PROFILE / 环境残留任何一条把档位带偏的路。
 # 本机开发不要改这行, 走 run_dev.sh(它用 config.dev.json 的 perf_profile)。
 export SPARK_PERF_PROFILE=low
+# 板子上不写 .pyc: /opt/douyin-spark 里每天跑一次, __pycache__ 是纯垃圾(2026-12-19)
+export PYTHONDONTWRITEBYTECODE=1
 # 退出码语义:
 #   0 = 成功/无待续好友/窗口外
 #   3 = 本进程内重试仍失败 → 冷却180s冷启动重跑, 最多3次

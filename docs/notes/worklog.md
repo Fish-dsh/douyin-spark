@@ -9,6 +9,7 @@
 > 只放「进行中/待观察」的一两行短句，做完即删行（成果沉淀进时间线）。格式：`- [ ] YYYY-MM-DD · 事项 → 判据/动作 (owner)`。**上限 8 条**：超过 8 条说明其中必有已经收口的，先按「代码侧是否已落地 + 判据是否已被下一夜的日志满足」清一遍再往里加。每条判据必须是一句下一夜能在 `runtime/spark.log` 里 grep 到的原文。
 > **2026-11-19（会话 55）清理**：删掉 4 条已过观察期的当日判据（2026-10-07 的 A/B/C 三缺陷夜、身份核对 root 判据夜、会话45 补丁首夜、2026-10-05 的 session39 smoke——最后一条按「弱通过」收口：生产已跑在放行图/字体逻辑上且无 OOM，不再补测）。成果都在时间线对应条目里，判据不再需要盯。
 
+- [ ] 2026-12-19 · **会话 75 落地项首夜**：`grep '就地重跑' runtime/spark.log`（自愈重试没重建页面）、`grep '发送按钮候选预算已用尽' runtime/spark.log`（总预算真被触发过说明该调大）；`ls -l runtime/events.jsonl*` 看是否已出现 `.1` (owner: 明早核账)
 - [ ] 2026-12-18 · **面板重试首夜**：`grep '面板没弹出来' runtime/spark.log` 应出现；出现后紧跟的应是 `表情发送成功`（而不是 `文字兜底`）；`runtime/events.jsonl` 里 `panel_not_open` 带 `try: 2` 之后应接 `open_panel/ok`。若 `try: 2` 后仍 `panel_not_open` → 说明重试不是真因（是按钮找错/面板被挡），改查 `_JS_FIND_EMOJI_BTN` 命中坐标 (owner: 明早核账)
 - [ ] 2026-11-01 · 兜底/降级路径的候选退役清单（会话 49 ⑤，6 天样本）：发送策略B / 几何点击发送 / xpath-title 定位后备 / text-icon 发现 / heal 另外五类，6 天内 0 次独有贡献；**必留**文字兜底 + CV 兜底（全量 62 次 used/found/clicked、verified 8 次救回，2026-12-18 核）。用户定夺「统计可以做、别直接扔」→ 只标候选未删码；真要减重先补 strat_stats 的命中/成功/被兜底三段看板，再按数据砍层 (owner: 待用户点头)
 - [ ] 2026-11-01 · 周日账单 `src/weekly_report.py` 已上板跑通（10-27~11-01 六晚 / 54 次 / 0 失败），按用户定夺**不装 cron、不推送**：每周日下午直接读 `runtime/weekly_report.txt`。若出现「这几晚完全没有日志」或「👉 某人…补救窗口还剩 N 天」，先人工核是不是假告警（覆盖起点/补签口径已在代码里兜过一轮） (owner: 每周日)
@@ -17,6 +18,14 @@
 
 ## 会话时间线
 
+- **2026-12-19 · 会话 75（激进优化的落地：清垃圾 + 时间预算速赢 + 磁盘治理，未动任何判据）**：
+① 起点：用户「随便帮我清一点垃圾。然后你去改代码。正常维护这个项目吧。最后完成了推到云端仓库」。前一轮评审给了 100x/10x 的激进方案，本轮只做「不碰判据、可量收益」的那几条。
+② 时间预算三刀（都是纯等待，判据一行没改）：(a) `src/scheduler.py` 起始抖动由 `randint(0, 1800)` 收窄为 `randint(600, 1500)`（新增 `_START_JITTER_MIN=600`，上限 1800→1500）—— 实测曾抽到 29 分 5 秒纯等待；(b) `SPARK_PAGE_REUSE_MAX` 默认 3→5（板端每多复用一次省 ~38s，5 个一换仍保守）；(c) `src/sender.py::confirm_send` 默认 `retries` 5→3；另给 `try_send_button_or_enter` 的「几何 3 候选 + 7 条选择器」加 `_SEND_TRIGGER_BUDGET_MS = 20000` 总预算，超了直接退 Enter（不改「输入框没清空=没生效」判据）。
+③ 失败重试就地重跑：`_send_phase` 复用条件去掉 `and not ai_healed`；自愈分支改为「页面还在且 `_page_usable` → `keep_page/cached` 就地重跑，否则退回重建」；异常分支原有 `not retried` / `not ai_healed` 护栏保留，防无限重跑（板端两次重建实测 35.0/39.3s，是纯浪费）。
+④ 磁盘治理：(a) `src/events.py` 新增 `EVENTS_MAX_BYTES = 2*1024*1024` + `_rotate_if_needed()`（超限 `os.replace` 成 `.1`、只留一份、整体 try/except 吞错；一年 ~11MB 的老问题）；(b) `tools/deploy.sh` 成功路径末尾 ssh `rm -f` 板端 /tmp 的 5 个备份/清单文件（回滚还要用，只能校验通过后再清）；(c) `requirements.txt` 摘掉 `ruff`（只在 `requirements-dev.txt`）；(d) `tools/verify.py` 设 `PYTHONPYCACHEPREFIX` 把 compileall 的 `__pycache__` 搬出仓库（**PYTHONDONTWRITEBYTECODE 拦不住 compileall**，实测无效），`run_cron.sh` 加 `PYTHONDONTWRITEBYTECODE=1`。
+⑤ 清理：删 4 个 `__pycache__`（~3MB）、`_pytest_out.txt`、根 `WORKLOG.md`（会话 50 后停更，内容全在 `docs/notes/worklog.md`）；`tools/wlog.py` 的 `WORKLOG` 改指 `docs/notes/worklog.md`，加 `WORKLOG_ALIASES` 兼容历史提交的 files 列表。
+⑥ 测试/文档：新增 4 个用例（events 超限轮转 + 只留一份备份、发送候选总预算用尽退 Enter、起始抖动上下界）；同步 `docs/configuration.md`（`SPARK_PAGE_REUSE_MAX` 默认 5）、`docs/deployment.md`（10–25 分钟抖动）、`docs/development.md`、`docs/architecture.md`（events 轮转）。
+⑦ 验证：`python tools/verify.py` exit 0（**695 passed, 1 skipped**，ruff 全绿）；跑完后 `__pycache__` 目录仍为 0 个。
 - **2026-12-19 · 会话 74（公开线对齐：把 12-18 改动重放到 origin/main 之上并推送，未 force-push）**：
 ① 起点=用户「先push」。本地 main 42019a8（68 提交）与 origin/main 9a55aff（153 提交）`git merge-base` 为空：11-29 板端 150 提交经 git-filter-repo 脱敏后 force-push 覆盖过 main，两条线无关且本地旧对象还带未脱敏内容，不能直接推/强推。
 ② 做法：从 origin/main 建临时 worktree + 分支 merge-1218 → 用脚本把 `git diff bd46854 42019a8` 的 39 个改动文件（除 `docs/notes/worklog.md`）按 42019a8 的 blob 写入（统一 LF；删除 src/vision.py、src/net_sniff.py、tests/test_vision.py、tests/test_net_sniff.py、tools/observe_net.py）→ worklog 手工合并：挂起事项取本地版 5 条，时间线头部插本地会话 69–73，会话 68 及以前整段用 origin/main 的脱敏版（防把未脱敏旧段带回公开仓）→ 扫描敏感词 0 命中 → 保留远端可执行位（100644→100755 的 3 个脚本）。

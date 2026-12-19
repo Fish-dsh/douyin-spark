@@ -54,7 +54,7 @@ cron 01:45 ──► src/health_check.py：日期 / 收尾 / 有头配置 / Xvfb
 | `src/health_check.py` | 每日巡检四件事：state 日期是不是今天、日志里每个账号有没有收尾、`headless`/`display` 配置断言、Xvfb 显示号是否活着（探活用 `_pid_alive`：POSIX 看 `/proc`，Windows 走 `OpenProcess`） |
 | `src/streak_history.py` | 火花历史覆盖门禁（近 3 天该出现的人今天是否还出现） |
 | `src/perf.py` | 三档性能参数表（浏览器参数 + 等待/超时项，可按机器强弱选） |
-| `src/events.py` | 结构化事件流（`runtime/events.jsonl`，与日志解耦） |
+| `src/events.py` | 结构化事件流（`runtime/events.jsonl`，与日志解耦；超 2MB 轮转成 `.1`，只留一份历史） |
 | `src/weekly_report.py` | 周报：只读日志，回看 7 个已结束的夜晚（`python -m src.weekly_report`，不装 cron） |
 | `src/stealth.py` | 浏览器特征伪装（只伪造自动化标记，不碰滑块/验证码） |
 | `src/vision_cv.py` | 纯 OpenCV 找红色发送按钮（无网络、无模型，毫秒级） |

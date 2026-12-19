@@ -1743,5 +1743,16 @@ class TestSendPhasePageReuse(unittest.TestCase):
         self.assertGreaterEqual(open_session.call_count, 2)
 
 
+class TestStartJitterBounds(unittest.TestCase):
+    """2026-12-19: 起始抖动从 0–30 分钟收窄到 10–25 分钟(纯等待, 不推进度)。"""
+
+    def test_bounds(self):
+        from src import scheduler
+
+        self.assertEqual(scheduler._START_JITTER_MIN, 600)
+        self.assertEqual(scheduler._START_JITTER_MAX, 1500)
+        self.assertLess(scheduler._START_JITTER_MIN, scheduler._START_JITTER_MAX)
+
+
 if __name__ == "__main__":
     unittest.main()

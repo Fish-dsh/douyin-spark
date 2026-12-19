@@ -34,7 +34,7 @@
 | `SPARK_DISPLAY` | `run_cron.sh` 用它在启动前注入 `DISPLAY`（默认 `:99`）；必须早于浏览器启动，事后改 `os.environ` 对已拉起的驱动无效 |
 | `PLAYWRIGHT_CHROMIUM_PATH` | 直接指定 chromium 可执行文件；不设时按平台搜 `ms-playwright`（Linux `chrome-linux*/chrome`，Windows `chrome-win/chrome.exe`） |
 
-调试开关（默认行为即生产行为，改它们只是在排查单点时用）：`SPARK_PANEL_WAIT_MS`（表情面板等待）、`SPARK_SEND_GAP`（好友间停顿，如 `"3,15"`）、`SPARK_REUSE_PAGE` / `SPARK_PAGE_REUSE_MAX`（页面复用开关与上限）、`SPARK_SKIP_RELOAD`（跳过会话列表刷新）、`SPARK_PERF_SEND_GAP_MS`（拟人化停顿，归 `perf.py` 管）。
+调试开关（默认行为即生产行为，改它们只是在排查单点时用）：`SPARK_PANEL_WAIT_MS`（表情面板等待）、`SPARK_SEND_GAP`（好友间停顿，如 `"3,15"`）、`SPARK_REUSE_PAGE`（默认开）/ `SPARK_PAGE_REUSE_MAX`（默认 5，一个页面最多连用 5 个好友）、`SPARK_SKIP_RELOAD`（跳过会话列表刷新）、`SPARK_PERF_SEND_GAP_MS`（拟人化停顿，归 `perf.py` 管）。
 
 ## 性能档位
 

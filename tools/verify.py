@@ -169,6 +169,12 @@ def main(argv: list[str] | None = None) -> int:
     os.environ.setdefault(
         "SPARK_RUNTIME_DIR", str(Path(tempfile.gettempdir()) / "spark-verify-runtime")
     )
+    # 2026-12-19: compileall 会往 src/ tests/ tools/ 写 __pycache__, 每跑一次自检
+    # 就复活 ~3MB 垃圾。PYTHONDONTWRITEBYTECODE 拦不住 compileall, 但
+    # PYTHONPYCACHEPREFIX 能把它整棵树搬到临时目录(子进程继承这个 env)。
+    os.environ.setdefault(
+        "PYTHONPYCACHEPREFIX", str(Path(tempfile.gettempdir()) / "spark-verify-pycache")
+    )
 
     rep = Report()
     step_compile(py, rep)

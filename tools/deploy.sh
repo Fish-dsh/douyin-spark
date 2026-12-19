@@ -194,5 +194,10 @@ echo "[deploy] 校验配置与可导入性"
 ssh "$HOST" "cd $REMOTE_DIR && sudo -u $REMOTE_USER .venv/bin/python -" \
     <"$SMOKE" || rollback
 
+# 板端 /tmp 的备份/清单/配置快照没人删: 每部署一次留 5 个文件, 板子 /tmp 是
+# tmpfs(吃内存)。回滚路径要用这些文件, 所以只能在校验通过之后清(2026-12-19)。
+ssh "$HOST" "rm -f '$NEW_TGZ' '$PREV_TGZ' '$PREV_LIST' '$NEW_LIST' '$CONF_BAK'" \
+    || echo "[deploy][WARN] 板端 /tmp 清理失败(不影响部署)"
+
 echo "[deploy] 完成: $STAMP"
 echo "[deploy] 提醒: 登录态(runtime/storage.json)不走这个脚本, 首次部署请单独传(见 docs/deployment.md)"

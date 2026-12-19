@@ -55,11 +55,14 @@ _HEALABLE_ERRORS = (TimeoutError, OSError, ConnectionError, BrokenPipeError)
 
 # 拟人化节奏(2026-10-05): 原先好友之间零间隔连发、整轮只在开头抖 0-5 分钟,
 # 是"定时批量任务"的强特征。改为好友间随机停顿, 起始抖动放宽到 30 分钟。
+# 2026-12-19: 上限收窄到 25 分钟并加下限 10 分钟 —— 0 下限会让同一秒起跑,
+# 25 分钟上限仍足够错开整点特征(原 0–30 分钟, 实测抽到 29 分 5 秒纯等待)。
 # 数值已移入 src/perf.py 的 send_gap_ms(板端 500-1200ms, 桌面档 300-800ms)。
 # 2026-11-01: 原 3.0–15.0s(平均 9s/好友, 一晚 9 个好友≈2 分钟)。用户判断
 # 这个节奏给得过多: 真人连着点几个「续火花」本来就是一两秒一个, 9s 反而
 # 不像人。改为 0.5–1.2s; 需要回退用环境变量 SPARK_SEND_GAP="3,15"。
-_START_JITTER_MAX = 1800  # 每轮起始随机抖动上限(秒)
+_START_JITTER_MIN = 600  # 起始抖动下限(秒): 10 分钟
+_START_JITTER_MAX = 1500  # 每轮起始随机抖动上限(秒): 25 分钟
 
 
 # 业务心跳(ChatGPT 外部评审 round-2 ④): 健康检查原先只认「进程还活着」, 但
@@ -818,13 +821,14 @@ def _send_phase(
     # 性能(2026-11-01): 旧实现每个好友都新建 context + 整页加载 /chat
     # (板端实测约 30s/好友, 9 个好友就是 4-5 分钟)。会话列表本身靠 WS 实时
     # 更新, 同一账号内没有重开的必要; 但也不能无限复用(DOM 会增长), 因此
-    # 上限默认 3 个好友共用一个页面, 且只有「干净成功」才保留。
+    # 上限默认 5 个好友共用一个页面(2026-12-19 由 3 提到 5: 板端实测每多复用
+    # 一次省 ~38s, 5 个一换仍够保守), 且只有「干净成功」才保留。
     # 出问题不用改代码: SPARK_REUSE_PAGE=0 关闭, SPARK_PAGE_REUSE_MAX=N 调上限。
     _page_reuse = os.environ.get("SPARK_REUSE_PAGE", "1") != "0"
     try:
-        _page_reuse_max = max(1, int(os.environ.get("SPARK_PAGE_REUSE_MAX", "3")))
+        _page_reuse_max = max(1, int(os.environ.get("SPARK_PAGE_REUSE_MAX", "5")))
     except ValueError:
-        _page_reuse_max = 3
+        _page_reuse_max = 5
     cached = None  # (browser, ctx, page): 跨好友复用的会话页面
     page_uses = 0
     for idx, fname in enumerate(pending):
@@ -845,12 +849,16 @@ def _send_phase(
             keep_page = False
             try:
                 global _IDENTITY_STRICT
+                # 2026-12-19: 失败自愈后的重试也走同一页(就地重跑) —— 旧实现
+                # 在这里挡一个 not ai_healed, 于是「点一次没发出去 → 本地恢复
+                # 建议重试」变成重建 context/page(板端实测两次重建 35.0/39.3s),
+                # 而 process_friend 开头本就有 SPARK_SKIP_RELOAD + chat_page_ready
+                # 跳过整页 goto。第二道保险: 复用打满或重跑又抛异常 → 走重建。
                 if (
                     _page_reuse
                     and reuse
                     and cached is not None
                     and not retried
-                    and not ai_healed
                     and _page_usable(cached[2])
                 ):
                     fb, fctx, fpage = cached
@@ -917,7 +925,19 @@ def _send_phase(
                     and _heal_after_send_failure(fname, ai_healed, fpage)
                 ):
                     ai_healed = True
-                    log(f"【{fname}】本地恢复策略建议重试, 重启浏览器重试")
+                    # 就地重跑: 本页还在且可用就留着, 这一位重来一次; 不可用才退回
+                    # 重建(finally 里不复用就 close_session)。
+                    if (
+                        _page_reuse
+                        and reuse
+                        and not fpage.is_closed()
+                        and _page_usable(fpage)
+                    ):
+                        keep_page = True
+                        cached = (fb, fctx, fpage)
+                        log(f"【{fname}】本地恢复策略建议重试, 就地重跑(不重建页面)")
+                    else:
+                        log(f"【{fname}】本地恢复策略建议重试, 重建会话重试")
                     continue
             except KeyboardInterrupt:
                 raise
@@ -1302,7 +1322,7 @@ def run() -> None:
         if args.force or args.no_jitter:
             log("[jitter] 跳过随机抖动 (--force/--no-jitter)")
         else:
-            jitter_sec = rng.randint(0, _START_JITTER_MAX)
+            jitter_sec = rng.randint(_START_JITTER_MIN, _START_JITTER_MAX)
             if jitter_sec > 0:
                 log(f"[jitter] 随机延迟 {jitter_sec // 60}分{jitter_sec % 60}秒")
                 time.sleep(jitter_sec)

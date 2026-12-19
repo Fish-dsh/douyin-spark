@@ -83,6 +83,28 @@ class TestEvents(unittest.TestCase):
         self.events.EVENTS_FILE = Path("/proc/definitely/not/writable/events.jsonl")
         self.events.emit("task", "start", "ok")  # 不抛 = 通过
 
+    def test_events_file_rotates_when_over_limit(self):
+        """2026-12-19: 事件流原来只追加不轮转; 超阈值应改名成 .1, 旧的还在。"""
+        # 阈值调成 1 字节: 写第一条后文件就"超限", 第二条写入前触发轮转
+        with mock.patch.object(self.events, "EVENTS_MAX_BYTES", 1):
+            self.events.emit("send_button", "click", "ok", friend="好友A")
+            self.events.emit("send_button", "click", "ok", friend="好友B")
+        backup = self.events.EVENTS_FILE.with_name(self.events.EVENTS_FILE.name + ".1")
+        self.assertTrue(backup.exists(), "超过 EVENTS_MAX_BYTES 后应生成 .1 备份")
+        self.assertIn("好友A", backup.read_text(encoding="utf-8"))
+        cur = self.events.EVENTS_FILE.read_text(encoding="utf-8")
+        self.assertIn("好友B", cur)
+        self.assertNotIn("好友A", cur)
+
+    def test_rotation_keeps_only_one_backup(self):
+        with mock.patch.object(self.events, "EVENTS_MAX_BYTES", 1):
+            for tag in ("A", "B", "C"):
+                self.events.emit("send_button", "click", "ok", friend=tag)
+        names = sorted(p.name for p in self.events.EVENTS_FILE.parent.iterdir())
+        self.assertEqual(names, ["events.jsonl", "events.jsonl.1"])
+        backup = self.events.EVENTS_FILE.with_name(self.events.EVENTS_FILE.name + ".1")
+        self.assertIn("B", backup.read_text(encoding="utf-8"))
+
 
 
 class TestHeartbeatIdentity(unittest.TestCase):

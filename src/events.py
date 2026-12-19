@@ -33,6 +33,27 @@ EVENTS_FILE = RUNTIME_DIR / (
 _TASK_ID = ""
 _seq = 0
 
+# 2026-12-19: 事件流原来只有 append, 一年能长到 ~11MB(≈30KB/夜), 板子磁盘小,
+# 读事件的人也得解析整年。超过阈值就把当前文件改名成 .1(只留一份历史):
+# 改名而不是截断, 上一段还查得到。轮转失败一律静默 —— 事件写不进去都不能
+# 影响发送(见文件头约束 1)。
+EVENTS_MAX_BYTES = 2 * 1024 * 1024
+
+
+def _rotate_if_needed() -> None:
+    """EVENTS_FILE 超过 EVENTS_MAX_BYTES 就轮转成 .1; 失败静默。"""
+    try:
+        if EVENTS_FILE.stat().st_size <= EVENTS_MAX_BYTES:
+            return
+        backup = EVENTS_FILE.with_name(f"{EVENTS_FILE.name}.1")
+        try:
+            backup.unlink()
+        except FileNotFoundError:
+            pass
+        os.replace(EVENTS_FILE, backup)
+    except Exception:
+        pass
+
 
 def start_task() -> str:
     """生成本轮 task_id。必须由任务自己调用,watchdog 只读不生成。"""
@@ -91,6 +112,7 @@ def emit(
         rec.update(extra)
     try:
         EVENTS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        _rotate_if_needed()
         with EVENTS_FILE.open("a", encoding="utf-8") as f:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
             f.flush()

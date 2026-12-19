@@ -27,7 +27,11 @@ import sys
 from pathlib import Path
 
 REPO_DIR = Path(__file__).resolve().parent.parent
-WORKLOG = REPO_DIR / "WORKLOG.md"
+# 2026-12-19: 真账本在 docs/notes/worklog.md(会话 50 之后根 WORKLOG.md 已停更并被删)。
+# 别名表留旧名兼容: 历史 commit 的 files 列表里是 "WORKLOG.md"。
+WORKLOG_REL = "docs/notes/worklog.md"
+WORKLOG_ALIASES = ("WORKLOG.md", WORKLOG_REL)
+WORKLOG = REPO_DIR / WORKLOG_REL
 HEADING = "## 会话时间线"
 
 # 「状态类」= 改变系统实际运行内容的文件(代码/依赖/运行配置), 文档与证据不算。
@@ -62,7 +66,7 @@ def _git(*args: str) -> str:
 def is_state_path(path: str) -> bool:
     """该文件是否属于「改了就得记档」的状态类文件。"""
     p = path.strip().lstrip("./")
-    if not p or p == "WORKLOG.md":
+    if not p or p in WORKLOG_ALIASES:
         return False
     return any(fnmatch.fnmatch(p, pat) for pat in STATE_PATTERNS)
 
@@ -219,7 +223,7 @@ def unrecorded_commits(
             continue
         if not any(is_state_path(f) for f in e["files"]):
             continue
-        if strict and "WORKLOG.md" in e["files"]:
+        if strict and any(f in WORKLOG_ALIASES for f in e["files"]):
             continue  # 代码与记档同一提交 = 理想姿势, 不是欠账
         if strict or e["date"] not in days:
             todo.append(e)
@@ -254,7 +258,7 @@ def cmd_stub(a: argparse.Namespace) -> int:
     date = _git("show", "-s", "--format=%ad", "--date=short", sha).strip()
     state_files = commit_state_files(sha)
     touched = _git("show", "--pretty=format:", "--name-only", sha)
-    if "WORKLOG.md" in [l.strip() for l in touched.split("\n")]:
+    if any(l.strip() in WORKLOG_ALIASES for l in touched.split("\n")):
         print(f"commit {sha} 已含 WORKLOG 改动, 无需留痕")
         return 0
     if not state_files:

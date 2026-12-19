@@ -79,6 +79,22 @@ class TestTrySendButtonOrEnter(unittest.TestCase):
         self.assertTrue(result)
         page.keyboard.press.assert_called_with("Enter")
 
+    def test_selector_stage_has_total_budget(self):
+        """2026-12-19: 几何 3 候选 + 7 条选择器原来没有总预算, 最坏能烧掉近 1 分钟。
+        预算用尽后应直接退到 Enter, 不再一条条等选择器超时。"""
+        page = MagicMock()
+        btn_mock = MagicMock()
+        btn_mock.wait_for.side_effect = Exception("not found")
+        page.locator.return_value.first = btn_mock
+        # 几何定位: 没有候选(第一个 evaluate 返回 {})
+        page.evaluate.return_value = {}
+        # 第一次 monotonic 是算 deadline, 第二次已经超预算
+        with patch("src.sender.time.monotonic", side_effect=[100.0, 200.0]):
+            result = try_send_button_or_enter(page)
+        self.assertIn("Enter", result)
+        page.locator.assert_not_called()
+        page.keyboard.press.assert_called_with("Enter")
+
 
 class TestSendMessage(unittest.TestCase):
     def setUp(self):

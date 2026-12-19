@@ -49,7 +49,7 @@ cron 每天 00:00 调用包装脚本 `run_cron.sh`：
 - **性能档位**：`run_cron.sh` 里 `export SPARK_PERF_PROFILE=low` 把生产档位焊死，不依赖 `config.json` 是否写了 `perf_profile`。**不要**在低配机上配 `mid` / `high` —— 瓶颈在抖音侧渲染而不是本机 CPU，高档位只是把超时改短、更快失败；`list_budget_ms`（150s）和 `login_state_deadline_ms`（45s）已三档统一，改档位省不到这两项。排查时先看 `runtime/spark.log` 里的 `[perf] perf_profile=...` 那一行；若出现 `[perf][warn]`，说明环境变量和 `config.json` 不一致（等待按环境变量、浏览器资源按 `config.json`）。
 - **硬截止 `_HARD_STOP_MIN=95`（01:35，2026-10-04 评审补上）**：90m 的额度只给"从 00:00 起的第一轮"。rc=3 冷启动重跑若发生在 00:16，一轮 90m 就到 01:46，**越过 01:45 的检查点** → health_check 撞上"主任务还在跑"直接退 0 → 整晚没人判定。所以：距 01:35 不足 20 分钟不再起新一轮（日志「不再起第 N 轮」），起得了的轮次 timeout 收窄到剩余分钟数（日志「按硬截止收窄 timeout」）。**被收窄的只是已经烧过一轮的晚上**，正常一晚不受影响——这条与"45m 砍死正常夜"是相反方向的教训，两者一起才把时间预算钉住。
 - **硬截止挂在「逻辑运行日」上，不是墙上今天**：`_now_min()` 把 23:30 记成 `-30`（窗口跨午夜），硬截止也必须跟着取**明天** 00:00 + 95 分钟；照「今天零点」算，23:30 手动补跑时截止时刻已是 22 小时前的过去值，`_budget_left_min()` 返回负数 → 补扫阶段恒放弃（2026-11-20 审查发现，`run_cron.sh` 与 `run_cron.ps1` 同型，两侧一起改）。
-- `spark.py` 自带 ±5 分钟抖动，无需在 cron 里额外 sleep。
+- `spark.py` 自带 10–25 分钟随机抖动（`scheduler._START_JITTER_MIN/MAX`，2026-12-19 从 0–30 分钟收窄；`--no-jitter` 可跳过），无需在 cron 里额外 sleep。
 - 窗口（`send_window`）只约束**开始时刻**：启动时一次性判定是否在窗口内，发送循环不强制截止，实际可能发到窗口结束后一小段时间（允许晚发）。
 - **陷阱**：不要在 crontab 命令里写 `$(( RANDOM % 600 ))`。Debian cron 会把未转义的 `%` 当作换行符（须转义为 `\%`），导致整条命令语法错误、静默失败。shell 逻辑放进 wrapper 脚本即可绕开。
 - `> /dev/null 2>>runtime/spark.log`：`logutil` 已自行写 runtime/spark.log，stdout 再重定向进去会造成每行日志双写；stderr 保留以便捕获崩溃堆栈。

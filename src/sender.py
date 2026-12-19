@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import time
 from collections import namedtuple
 
 from playwright.sync_api import Page
@@ -437,6 +438,13 @@ _JS_INJECT_AND_SEND = r"""
 """
 
 
+# 2026-12-19: 发送键候选循环原来没有总预算 —— 几何 3 个 + 7 条选择器, 每条最坏
+# 要等 btn_visible_ms(3s)+click_small_ms(2s)+ui_quiet_ms+escape_settle_ms, 最坏能烧
+# 掉近 1 分钟, 期间时间预算一直在跑表。这里给整个「几何 + 选择器」阶段一个总预算,
+# 超了就直接退到 Enter 兜底(不改变「点击后输入框没清空 = 没生效」的判据)。
+_SEND_TRIGGER_BUDGET_MS = 20000
+
+
 def press_enter(page: Page) -> None:
     """发送文本后按 Enter 触发发送 (Lightpanda 无可见发送按钮)。"""
     try:
@@ -493,6 +501,7 @@ def try_send_button_or_enter(
     因为它在本项目历史上多次「按了但没发出」。
     """
     aid = attempt or events.attempt_id()
+    deadline = time.monotonic() + _SEND_TRIGGER_BUDGET_MS / 1000.0
     hit = _click_geometry_send_button(page)
     if hit:
         log(f"[发送] 已点击发送按钮(几何命中: {hit})")
@@ -507,6 +516,9 @@ def try_send_button_or_enter(
         )
         return f"已点击发送按钮(几何 {hit})"
     for sel in SEND_BUTTON_SELECTORS:
+        if time.monotonic() > deadline:
+            log("[发送] 发送按钮候选预算已用尽, 改用 Enter")
+            break
         try:
             b = page.locator(sel).first
             b.wait_for(state="visible", timeout=perf.ms("btn_visible_ms"))
@@ -760,7 +772,7 @@ def _evidence(base: tuple, n1, last1: str, prev1: str) -> tuple:
 def confirm_send(
     page: Page,
     text: str,
-    retries: int = 5,
+    retries: int = 3,
     baseline: tuple | None = None,
     *,
     attempt: str | None = None,
@@ -783,8 +795,8 @@ def confirm_send(
     """
     aid = attempt or events.attempt_id()
     # 性能(2026-11-01): 原实现无条件先睡 1.5s 再查, 而判据本身是硬信号(气泡新增/
-    # 尾部窗口移动), 早查一次不会引入误判。改为 300ms 首拍 + 之后每轮 1s,
-    # 总窗口仍覆盖原 5 轮, 只是不再白等。
+    # 尾部窗口移动), 早查一次不会引入误判。改为 300ms 首拍 + 之后每轮 1s。
+    # 2026-12-19: 默认轮次 5 → 3(判据一行没动, 只缩短无证据时的空转)。
     page.wait_for_timeout(perf.ms("confirm_first_ms"))
     last_empty = False  # 末轮观察到的输入框状态(写进失败说明, 供上层判「可能已发」)
     for i in range(retries):
